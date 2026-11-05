@@ -3858,7 +3858,6 @@ proc repo_tab_refresh_groups {} {
 		if {![info exists repo_tab_family($tab)]} continue
 		dict lappend groups [dict get $repo_tab_family($tab) family] $tab
 	}
-	set selected [.repotabs select]
 	set position 0
 	set expandable 0
 	set expanded 0
@@ -3882,9 +3881,7 @@ proc repo_tab_refresh_groups {} {
 			incr position
 		}
 		if {![info exists repo_tab_collapsed($family)]} { set repo_tab_collapsed($family) 0 }
-		if {[lsearch -exact $tabs $selected] >= 0} {
-			set repo_tab_representative($family) $selected
-		} elseif {![info exists repo_tab_representative($family)] ||
+		if {![info exists repo_tab_representative($family)] ||
 			[lsearch -exact $tabs $repo_tab_representative($family)] < 0} {
 			set repo_tab_representative($family) [lindex $tabs 0]
 		}
@@ -3898,7 +3895,9 @@ proc repo_tab_refresh_groups {} {
 		foreach tab $tabs {
 			set label [dict get $repo_tab_family($tab) label]
 			if {$collapsed && $tab eq $representative} {
-				set label [file tail [dict get $repo_tab_family($tab) repository]]
+				if {[lsearch -exact $worktree_tabs $tab] >= 0} {
+					set label "[file tail [dict get $repo_tab_family($tab) repository]] - $label"
+				}
 				append label " (+[expr {$count - 1}])"
 			}
 			if {[.repotabs tab $tab -text] ne $label} { .repotabs tab $tab -text $label }
@@ -3949,7 +3948,7 @@ proc repo_tab_all_tooltip {action} {
 }
 
 proc repo_tab_toggle_at {x y} {
-	global repo_tab_family repo_tab_collapsed
+	global repo_tab_family repo_tab_collapsed repo_tab_representative
 	if {[catch {.repotabs index @$x,$y} index]} { return 0 }
 	set tab [lindex [.repotabs tabs] $index]
 	if {![info exists repo_tab_family($tab)]} { return 0 }
@@ -3968,6 +3967,7 @@ proc repo_tab_toggle_at {x y} {
 	}
 	if {$count < 2} { return 0 }
 	set repo_tab_collapsed($family) [expr {!$repo_tab_collapsed($family)}]
+	if {$repo_tab_collapsed($family)} { set repo_tab_representative($family) $tab }
 	repo_tab_refresh_groups
 	return 1
 }
