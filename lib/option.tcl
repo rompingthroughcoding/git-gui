@@ -362,6 +362,7 @@ proc do_save_config {w} {
 	if {![config_check_encodings]} return
 	if {[catch {save_config} err]} {
 		error_popup [strcat [mc "Failed to completely save options:"] "\n\n$err"]
+		return
 	}
 	save_repo_tab_session
 	diff_map_update

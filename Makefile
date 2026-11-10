@@ -20,6 +20,7 @@ GITGUI_BUILT_INS = git-citool
 ALL_LIBFILES = $(wildcard lib/*.tcl)
 PRELOAD_FILES = lib/class.tcl
 NONTCL_LIBFILES = \
+	lib/story-details.ps1 \
 	lib/git-gui.ico \
 	$(wildcard lib/win32_*.js) \
 #end NONTCL_LIBFILES

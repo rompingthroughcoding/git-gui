@@ -480,6 +480,7 @@ proc is_many_config {name} {
 	switch -glob -- $name {
 	gui.recentrepo -
 	gui.sessionrepo -
+	gui.tabstory -
 	remote.*.fetch -
 	remote.*.push
 		{return 1}
@@ -676,10 +677,13 @@ proc sq {value} {
 }
 
 proc load_current_branch {} {
-	global current_branch is_detached
+	global current_branch is_detached _gitworktree
 
 	set current_branch [git branch --show-current]
 	set is_detached [expr [string length $current_branch] == 0]
+	if {[llength [info commands repo_tab_update_branch]]} {
+		repo_tab_update_branch $_gitworktree $current_branch
+	}
 }
 
 auto_load tk_optionMenu
@@ -1000,6 +1004,7 @@ unset -nocomplain idx fd
 
 # Multi-repo fork spike: per-repo context scaffolding (see lib/repoctx.tcl).
 source [file join $oguilib repoctx.tcl]
+source [file join $oguilib story.tcl]
 
 ######################################################################
 ##
@@ -3738,10 +3743,26 @@ if {![catch {
 }
 .repotabs configure -style Repo.TNotebook
 
-# Rescan All sits in the empty right end of the tab strip; the right tab margin
-# reserves its width so tabs never slide underneath it.
+# Reserve the right end of the tab strip for its shared controls.
 ttk::button .rescan_all -text [mc "Rescan All"] -style Toolbutton \
 	-command do_rescan_all
+set repo_tab_grouping [get_global_config gui.tabgrouping]
+if {$repo_tab_grouping eq {}} { set repo_tab_grouping repository }
+if {$repo_tab_grouping ni {repository story none}} {
+	error_popup [mc "Invalid tab grouping: %s" $repo_tab_grouping]
+	set repo_tab_grouping repository
+}
+ttk::menubutton .tab_controls -text [mc "Tabs"] \
+	-menu .tab_controls.menu
+menu .tab_controls.menu -tearoff 0
+.tab_controls.menu add command -label [mc "Group by"] -state disabled
+foreach {mode label} [list repository [mc "Repository"] story [mc "Story"] none [mc "None"]] {
+	.tab_controls.menu add radiobutton -label $label \
+		-variable repo_tab_grouping_choice -value $mode \
+		-command [list repo_tab_set_grouping $mode]
+}
+set repo_tab_grouping_choice $repo_tab_grouping
+unset mode label
 foreach action {expand collapse} {
 	foreach {suffix color foreground} {normal #555555 white disabled #aaaaaa #dddddd} {
 		set icon repo_tab_${action}_$suffix
@@ -3762,15 +3783,17 @@ lappend rescan_all_buttons .rescan_all
 lappend disable_on_lock [list .rescan_all conf -state]
 set _rescan_all_w [expr {max([winfo reqwidth .rescan_all],
 	[font measure TkDefaultFont [.rescan_all cget -text]] + 24)}]
-ttk::style configure Repo.TNotebook \
-	-tabmargins [list 4 2 [expr {$_rescan_all_w + [winfo reqwidth .group_expand] + [winfo reqwidth .group_collapse] + 28}] 0]
 place .rescan_all -in .repotabs -relx 1.0 -x -4 -y 1 -anchor ne
-place .group_collapse -in .repotabs -relx 1.0 -x [expr {-$_rescan_all_w - 12}] -y 1 -anchor ne
-place .group_expand -in .repotabs -relx 1.0 -x [expr {-$_rescan_all_w - [winfo reqwidth .group_collapse] - 20}] -y 1 -anchor ne
-unset _rescan_all_w
+set _tab_controls_offset [expr {$_rescan_all_w + 12}]
+foreach control {.group_collapse .group_expand .tab_controls} {
+	place $control -in .repotabs -relx 1.0 -x [expr {-$_tab_controls_offset}] -y 1 -anchor ne
+	incr _tab_controls_offset [expr {[winfo reqwidth $control] + 8}]
+	raise $control
+}
+ttk::style configure Repo.TNotebook \
+	-tabmargins [list 4 2 $_tab_controls_offset 0]
+unset _rescan_all_w _tab_controls_offset control
 raise .rescan_all
-raise .group_expand
-raise .group_collapse
 
 set repo_tab_palette {
 	#4e79a7 #59a14f #e15759 #b07aa1 #f28e2b
@@ -3786,6 +3809,21 @@ set repo_tab_load_queue {}
 set repo_tab_load_timer {}
 array set repo_tab_collapsed {}
 array set repo_tab_representative {}
+array set repo_tab_order {}
+array set repo_tab_story_override {}
+array set repo_tab_story_entry {}
+foreach entry [get_global_config gui.tabstory] {
+	if {[catch {llength $entry} length] || $length != 2 ||
+		![regexp {^[1-9][0-9]*$} [lindex $entry 1]]} {
+		error_popup [mc "Invalid tab story assignment: %s" $entry]
+		continue
+	}
+	set path [file normalize [lindex $entry 0]]
+	if {[is_Windows]} { set path [string tolower $path] }
+	set repo_tab_story_override($path) [lindex $entry 1]
+	set repo_tab_story_entry($path) $entry
+}
+unset -nocomplain entry path length
 set repo_tab_hover {}
 set repo_tab_hover_timer {}
 set repo_tab_all_states {}
@@ -3802,14 +3840,121 @@ proc repo_tab_decorate {family} {
 	return $img
 }
 
+proc repo_tab_story {tab} {
+	global repo_tab_family repo_tab_story_override
+	set metadata $repo_tab_family($tab)
+	set path [dict get $metadata path]
+	if {[is_Windows]} { set path [string tolower $path] }
+	if {[info exists repo_tab_story_override($path)]} {
+		return $repo_tab_story_override($path)
+	}
+	if {[regexp {^(t|story|bug|task)/([1-9][0-9]*)([-_/]|$)} \
+		[dict get $metadata branch] -> kind story]} {
+		return $story
+	}
+	return {}
+}
+
+proc repo_tab_group_key {tab} {
+	global repo_tab_grouping repo_tab_family
+	switch -- $repo_tab_grouping {
+	repository { return [list repository [dict get $repo_tab_family($tab) family]] }
+	story {
+		set story [repo_tab_story $tab]
+		if {$story ne {}} { return [list story $story] }
+	}
+	}
+	return [list none $tab]
+}
+
+proc repo_tab_read_branch {gitdir} {
+	set fd [open [file join $gitdir HEAD] r]
+	try {
+		set head [string trim [read $fd 4096]]
+	} finally { close $fd }
+	if {[regexp {^ref: refs/heads/(.+)$} $head -> branch]} { return $branch }
+	if {![regexp {^(ref: refs/.+|[[:xdigit:]]{40}|[[:xdigit:]]{64})$} $head]} {
+		error [mc "Invalid HEAD in %s" $gitdir]
+	}
+	return {}
+}
+
+proc repo_tab_update_branch {path branch} {
+	global repo_tab_family
+	set path [file normalize $path]
+	foreach tab [array names repo_tab_family] {
+		set candidate [dict get $repo_tab_family($tab) path]
+		if {$candidate ne $path &&
+			(![is_Windows] || ![string equal -nocase $candidate $path])} continue
+		if {[dict get $repo_tab_family($tab) branch] eq $branch} return
+		dict set repo_tab_family($tab) branch $branch
+		repo_tab_track_selection
+		repo_tab_refresh_groups
+		return
+	}
+}
+
+proc repo_tab_set_grouping {mode} {
+	global repo_tab_grouping repo_tab_grouping_choice repo_tab_order
+	global repo_tab_family global_config
+	repo_tab_hide_tooltip
+	set repo_tab_grouping_choice $repo_tab_grouping
+	if {$mode ni {repository story none}} { error "Invalid tab grouping: $mode" }
+	if {$mode eq $repo_tab_grouping} return
+	# Read every tab's HEAD without changing the active repository context.
+	set branches [dict create]
+	if {[catch {
+		foreach tab [.repotabs tabs] {
+			dict set branches $tab [repo_tab_read_branch [dict get $repo_tab_family($tab) gitdir]]
+		}
+		exec git config --global gui.tabgrouping $mode
+	} err]} {
+		error_popup [strcat [mc "Unable to change tab grouping"] ":\n\n" $err]
+		return
+	}
+	dict for {tab branch} $branches { dict set repo_tab_family($tab) branch $branch }
+	set repo_tab_order($repo_tab_grouping) [.repotabs tabs]
+	set repo_tab_grouping $mode
+	set repo_tab_grouping_choice $mode
+	set global_config(gui.tabgrouping) $mode
+	if {[info exists repo_tab_order($mode)]} {
+		set position 0
+		foreach tab $repo_tab_order($mode) {
+			if {![info exists repo_tab_family($tab)]} continue
+			.repotabs insert $position $tab
+			incr position
+		}
+	}
+	repo_tab_track_selection
+	repo_tab_refresh_groups
+	save_repo_tab_session
+}
+
+proc repo_tab_track_selection {} {
+	global repo_tab_collapsed repo_tab_representative repo_tab_family
+	set tab [.repotabs select]
+	if {$tab eq {} || ![info exists repo_tab_family($tab)]} return
+	set key [repo_tab_group_key $tab]
+	if {[info exists repo_tab_collapsed($key)] && $repo_tab_collapsed($key)} {
+		set repo_tab_representative($key) $tab
+	}
+}
+
 proc repo_tab_refresh_groups {} {
 	global repo_tab_family repo_tab_images repo_tab_image_state repo_tab_collapsed repo_tab_representative
-	global repo_tab_all_states
+	global repo_tab_all_states repo_tab_grouping
 	set groups [dict create]
+	set unassigned {}
 	foreach tab [.repotabs tabs] {
 		if {![info exists repo_tab_family($tab)]} continue
-		dict lappend groups [dict get $repo_tab_family($tab) family] $tab
+		set key [repo_tab_group_key $tab]
+		if {$repo_tab_grouping eq "story" && [lindex $key 0] eq "none"} {
+			lappend unassigned $tab
+		} else {
+			dict lappend groups $key $tab
+		}
 	}
+	foreach tab $unassigned { dict set groups [list none $tab] [list $tab] }
 	set position 0
 	set expandable 0
 	set expanded 0
@@ -3829,7 +3974,9 @@ proc repo_tab_refresh_groups {} {
 		set main_worktree_present [expr {
 			[llength $main_tabs] > 0 && [file isdirectory $main_worktree]
 		}]
-		set tabs [concat $main_tabs $worktree_tabs]
+		if {$repo_tab_grouping eq "repository"} {
+			set tabs [concat $main_tabs $worktree_tabs]
+		}
 		foreach tab $tabs {
 			if {[.repotabs index $tab] != $position} {
 				.repotabs insert $position $tab
@@ -3848,27 +3995,44 @@ proc repo_tab_refresh_groups {} {
 			incr expandable
 			if {!$collapsed} { incr expanded }
 		}
+		if {$collapsed && [lsearch -exact $tabs [.repotabs select]] >= 0} {
+			.repotabs tab $representative -state normal
+			.repotabs select $representative
+		}
+		set image {}
+		if {[lindex $family 0] ne "none"} { set image [repo_tab_decorate $family] }
 		foreach tab $tabs {
 			set label [dict get $repo_tab_family($tab) label]
-			if {[lsearch -exact $worktree_tabs $tab] >= 0 &&
-				(!$main_worktree_present ||
-				($collapsed && $tab eq $representative))} {
-				set label "[file tail $main_worktree] - $label"
+			set repository [file tail [dict get $repo_tab_family($tab) repository]]
+			if {$repo_tab_grouping eq "repository"} {
+				if {[lsearch -exact $worktree_tabs $tab] >= 0 &&
+					(!$main_worktree_present || ($collapsed && $tab eq $representative))} {
+					set label "$repository - $label"
+				}
+			} else {
+				if {[lsearch -exact $worktree_tabs $tab] >= 0} {
+					set label "$repository - $label"
+				}
+				if {[lindex $family 0] eq "story"} {
+					set label "[lindex $family 1] | $label"
+					if {$collapsed} { set label [lindex $family 1] }
+				}
 			}
 			if {$collapsed && $tab eq $representative} {
 				append label " (+[expr {$count - 1}])"
 			}
 			if {[.repotabs tab $tab -text] ne $label} { .repotabs tab $tab -text $label }
+			if {[.repotabs tab $tab -image] ne $image} { .repotabs tab $tab -image $image }
 			if {!$collapsed || $tab eq $representative} {
 				if {[.repotabs tab $tab -state] ne "normal"} { .repotabs tab $tab -state normal }
 			} else {
 				if {[.repotabs tab $tab -state] ne "hidden"} { .repotabs hide $tab }
 			}
 		}
+		if {$image eq {}} continue
 		set image_state [list [expr {$count > 1}] $collapsed]
 		if {[info exists repo_tab_image_state($family)] &&
 			$repo_tab_image_state($family) eq $image_state} continue
-		set image $repo_tab_images($family)
 		set color [format "#%02x%02x%02x" {*}[$image get 0 0]]
 		$image put $color -to 0 0 22 18
 		if {$count > 1} {
@@ -3882,15 +4046,22 @@ proc repo_tab_refresh_groups {} {
 	if {![info exists repo_tab_all_states] || $states ne $repo_tab_all_states} {
 		set repo_tab_all_states $states
 		foreach action {expand collapse} state $states {
-			if {[winfo exists .group_$action]} { .group_$action configure -state $state }
+			.group_$action configure -state $state
 		}
+	}
+	foreach tab [array names repo_tab_family] {
+		if {[winfo exists $tab.story]} { ado_story_render $tab }
 	}
 }
 
 proc repo_tab_set_all {collapsed} {
-	global repo_tab_collapsed
+	global repo_tab_collapsed repo_tab_family
 	repo_tab_hide_tooltip
-	foreach family [array names repo_tab_collapsed] { set repo_tab_collapsed($family) $collapsed }
+	foreach tab [.repotabs tabs] {
+		if {[info exists repo_tab_family($tab)]} {
+			set repo_tab_collapsed([repo_tab_group_key $tab]) $collapsed
+		}
+	}
 	repo_tab_refresh_groups
 }
 
@@ -3898,9 +4069,9 @@ proc repo_tab_all_tooltip {action} {
 	global repo_tab_hover_timer
 	repo_tab_hide_tooltip
 	if {$action eq "expand"} {
-		set text [mc "Expand All Repository Groups"]
+		set text [mc "Expand All Groups"]
 	} else {
-		set text [mc "Collapse All Repository Groups"]
+		set text [mc "Collapse All Groups"]
 	}
 	set repo_tab_hover_timer [after 600 [list repo_tab_present_tooltip $text]]
 }
@@ -3917,11 +4088,11 @@ proc repo_tab_toggle_at {x y} {
 		incr left -1
 	}
 	if {$x - $left >= 22} { return 0 }
-	set family [dict get $repo_tab_family($tab) family]
+	set family [repo_tab_group_key $tab]
 	set count 0
 	foreach member [.repotabs tabs] {
 		if {[info exists repo_tab_family($member)] &&
-			[dict get $repo_tab_family($member) family] eq $family} { incr count }
+			[repo_tab_group_key $member] eq $family} { incr count }
 	}
 	if {$count < 2} { return 0 }
 	set repo_tab_collapsed($family) [expr {!$repo_tab_collapsed($family)}]
@@ -3972,7 +4143,7 @@ proc repo_tab_discover {family gitdir} {
 }
 
 proc repo_tab_add {widget gitdir worktree name} {
-	global repo_tab_family repo_tab_main repo_tab_discovery
+	global repo_tab_family repo_tab_main repo_tab_discovery repo_tab_grouping
 	set common $gitdir
 	if {[file exists [file join $gitdir commondir]]} {
 		if {[catch {
@@ -3993,15 +4164,20 @@ proc repo_tab_add {widget gitdir worktree name} {
 		set main [file dirname $common]
 	}
 	set label [repo_tab_label $main $worktree $name]
+	set branch {}
+	if {[catch {set branch [repo_tab_read_branch $gitdir]} err]} {
+		error_popup [strcat [mc "Unable to read branch for %s" $worktree] ":\n\n" $err]
+	}
+	set repo_tab_family($widget) [dict create family $family gitdir $gitdir path $worktree label $label repository $main name $name branch $branch]
+	set key [repo_tab_group_key $widget]
 	set neighbor {}
 	foreach tab [.repotabs tabs] {
-		if {[info exists repo_tab_family($tab)] &&
-			[dict get $repo_tab_family($tab) family] eq $family} {
+		if {$repo_tab_grouping ne "none" && [info exists repo_tab_family($tab)] &&
+			[repo_tab_group_key $tab] eq $key} {
 			set neighbor $tab
 		}
 	}
-	set repo_tab_family($widget) [dict create family $family gitdir $gitdir path $worktree label $label repository $main name $name]
-	.repotabs add $widget -text $label -image [repo_tab_decorate $family] -compound left
+	.repotabs add $widget -text $label -compound left
 	if {$neighbor ne {}} {
 		.repotabs insert [expr {[.repotabs index $neighbor] + 1}] $widget
 	}
@@ -4027,7 +4203,7 @@ proc repo_tab_present_tooltip {text} {
 		wm overrideredirect $tooltip 1
 		wm transient $tooltip .
 		catch {wm attributes $tooltip -type tooltip}
-		ttk::label $tooltip.text -padding 6
+		ttk::label $tooltip.text -padding 6 -wraplength 600
 		pack $tooltip.text
 	}
 	$tooltip.text configure -text $text
@@ -4060,17 +4236,27 @@ proc repo_tab_show_tooltip {tab} {
 	set path [dict get $metadata path]
 	if {[is_Windows]} { set path [file nativename $path] }
 	set text "$path\n$branch"
-	set family [dict get $metadata family]
+	ado_story_request $tab
+	set story_text [ado_story_tooltip $tab]
+	if {$story_text ne {}} { append text "\n\n$story_text" }
+	set family [repo_tab_group_key $tab]
 	set count 0
+	set members {}
 	foreach member [.repotabs tabs] {
 		if {[info exists repo_tab_family($member)] &&
-			[dict get $repo_tab_family($member) family] eq $family} { incr count }
+			[repo_tab_group_key $member] eq $family} {
+			incr count
+			lappend members "[file tail [dict get $repo_tab_family($member) repository]] - [dict get $repo_tab_family($member) label]"
+		}
+	}
+	if {[lindex $family 0] eq "story"} {
+		if {$count > 1} { append text "\n" [join $members "\n"] }
 	}
 	if {$count > 1} {
 		if {$::repo_tab_collapsed($family)} {
-			append text "\n" [mc "Expand repository group"]
+			append text "\n" [mc "Expand group"]
 		} else {
-			append text "\n" [mc "Collapse repository group"]
+			append text "\n" [mc "Collapse group"]
 		}
 	}
 	repo_tab_present_tooltip $text
@@ -4105,6 +4291,7 @@ proc build_repo_ui {w} {
 	if {[is_Windows]} { set repository [file nativename $repository] }
 	ttk::label $w.repository -text [mc "Repository: %s" $repository] -anchor w
 	pack $w.repository -side top -fill x -padx 5 -pady 2
+	ado_story_build $w
 	set ui_w $w
 	set ui_vpane $w.vpane
 	set ui_vpane_files $ui_vpane.files
@@ -4921,6 +5108,7 @@ proc set_repo_window_title {} {
 
 proc on_repo_tab_changed {} {
 	global tab_ctx repo_tab_pending
+	repo_tab_track_selection
 	repo_tab_refresh_groups
 	set w [.repotabs select]
 	if {$w ne {} && [info exists repo_tab_pending($w)]} {
@@ -4955,65 +5143,97 @@ bind .repotabs <<NotebookTabChanged>> on_repo_tab_changed
 bind .repotabs <Button-2> {close_repo_tab_at %x %y; break}
 
 proc repo_tab_list_worktrees {tab} {
-	global tab_path
+	global tab_path env
 	if {![info exists tab_path($tab)]} return
 	set path $tab_path($tab)
-	if {[catch {set output [exec git -C $path worktree list]} err]} {
+	set restore_env [dict create]
+	foreach variable {GIT_DIR GIT_WORK_TREE} {
+		if {[info exists env($variable)]} {
+			dict set restore_env $variable $env($variable)
+			unset env($variable)
+		}
+	}
+	try {
+		set failed [catch {set output [exec git -C $path worktree list --porcelain -z]} err]
+	} finally {
+		dict for {variable value} $restore_env { set env($variable) $value }
+	}
+	if {$failed} {
 		error_popup [strcat [mc "Unable to list worktrees"] ":\n\n" $err]
 		return
 	}
 	set rows {}
-	set path_width [string length [mc "Worktree Path"]]
-	set head_width [string length [mc "HEAD"]]
-	foreach line [split $output "\n"] {
-		if {$line eq {}} continue
-		if {[regexp {^(.+)\s+([[:xdigit:]]{7,64})(?:\s+(.*))?$} \
-			$line -> worktree head branch_state]} {
-			if {[regexp {^\[([^\]]+)\](.*)$} $branch_state -> branch suffix]} {
-				set branch_state "$branch$suffix"
+	set worktree {}
+	set head {}
+	set branch_state {}
+	set flags {}
+	foreach field [split $output "\0"] {
+		if {$field eq {}} {
+			if {$worktree ne {}} {
+				if {[is_Windows]} { set worktree [file nativename $worktree] }
+				lappend rows [list $worktree $head $branch_state $flags]
 			}
-		} else {
-			set worktree $line
+			set worktree {}
 			set head {}
 			set branch_state {}
+			set flags {}
+			continue
 		}
-		if {[is_Windows]} { set worktree [file nativename $worktree] }
-		set path_width [expr {max($path_width, [string length $worktree])}]
-		set head_width [expr {max($head_width, [string length $head])}]
-		lappend rows [list $worktree $head $branch_state]
+		set separator [string first " " $field]
+		if {$separator < 0} {
+			set key $field
+			set value {}
+		} else {
+			set key [string range $field 0 [expr {$separator - 1}]]
+			set value [string range $field [expr {$separator + 1}] end]
+		}
+		switch -- $key {
+			worktree { set worktree $value }
+			HEAD { set head [string range $value 0 11] }
+			branch { set branch_state [string range $value 11 end] }
+			detached { set branch_state [mc "Detached HEAD"] }
+			bare { set branch_state [mc "Bare repository"]; lappend flags bare }
+			locked { lappend flags [mc "Locked"] }
+			prunable { lappend flags [mc "Prunable"] }
+		}
 	}
-	set row_format "%-*s  %-*s  %s"
-	set header [format $row_format $path_width [mc "Worktree Path"] \
-		$head_width [mc "HEAD"] [mc "Branch / State"]]
-	set display_output [list $header [string repeat - [string length $header]]]
-	foreach row $rows {
-		lappend display_output [format $row_format $path_width \
-			[lindex $row 0] $head_width [lindex $row 1] [lindex $row 2]]
-	}
-	repo_tab_show_worktrees $path [join $display_output "\n"] $rows
+	repo_tab_show_worktrees $path $rows
 }
 
 proc repo_tab_copy_worktrees_selection {widget} {
-	if {[catch {set selection [$widget get sel.first sel.last]}]} return
+	set selected [$widget selection]
+	if {[llength $selected] != 1} return
+	set selection [lindex [$widget item [lindex $selected 0] -values] 2]
 	clipboard clear -displayof $widget
 	clipboard append -displayof $widget $selection
 }
 
-proc repo_tab_select_worktree {widget x y rows button} {
-	set index [$widget index @$x,$y]
-	set row [expr {[lindex [split $index .] 0] - 3}]
-	$widget mark set worktree_row $index
-	if {$row >= 0 && $row < [llength $rows]} {
+proc repo_tab_select_worktree {widget rows button detail} {
+	$button configure -state disabled -text [mc "Open Selected Worktree"]
+	$detail configure -text {}
+	set selected [$widget selection]
+	if {[llength $selected] != 1} return
+	set row [lindex $selected 0]
+	if {![string is integer -strict $row] || $row < 0 || $row >= [llength $rows]} return
+	set path [lindex [lindex $rows $row] 0]
+	$detail configure -text $path
+	if {[file isdirectory $path] && "bare" ni [lindex [lindex $rows $row] 3]} {
 		$button configure -state normal
-	} else {
-		$button configure -state disabled
+		if {"open" in [$widget item $row -tags]} {
+			$button configure -text [mc "Switch to Selected Tab"]
+		} elseif {$row == 0} {
+			$button configure -text [mc "Open Main Repository"]
+		}
 	}
 }
 
 proc repo_tab_open_worktree {widget rows} {
 	global tab_path
-	set row [expr {[lindex [split [$widget index worktree_row] .] 0] - 3}]
-	if {$row < 0 || $row >= [llength $rows]} return
+	set selected [$widget selection]
+	if {[llength $selected] != 1} return
+	set row [lindex $selected 0]
+	if {![string is integer -strict $row] || $row < 0 || $row >= [llength $rows]} return
+	if {"bare" in [lindex [lindex $rows $row] 3]} return
 	set path [lindex [lindex $rows $row] 0]
 	if {![file isdirectory $path]} {
 		error_popup [mc "Worktree directory does not exist: %s" $path]
@@ -5031,27 +5251,73 @@ proc repo_tab_open_worktree {widget rows} {
 	open_repo_context $path
 }
 
-proc repo_tab_show_worktrees {path output rows} {
+proc repo_tab_activate_worktree {widget x y rows} {
+	if {[$widget identify region $x $y] ni {cell tree}} return
+	set row [$widget identify row $x $y]
+	if {$row eq {}} return
+	$widget selection set $row
+	$widget focus $row
+	repo_tab_open_worktree $widget $rows
+}
+
+proc repo_tab_show_worktrees {path rows} {
+	global tab_path
 	set w .repo_worktrees
 	if {[winfo exists $w]} { destroy $w }
 	toplevel $w
 	if {[is_Windows]} { set path [file nativename $path] }
-	wm title $w [mc "Worktrees for %s" $path]
-	wm geometry $w 960x360
-	wm minsize $w 640 240
+	wm title $w [mc "Repository and Worktrees"]
+	wm geometry $w 1100x420
+	wm minsize $w 720 300
+
+	ttk::frame $w.heading
+	ttk::label $w.heading.title -text [mc "Repository and Worktrees"] -font font_ui
+	ttk::label $w.heading.path -text $path -wraplength 680 -justify left
+	pack $w.heading.title $w.heading.path -side top -anchor w -pady 2
+	pack $w.heading -side top -fill x -padx 12 -pady 8
+	bind $w.heading.path <Configure> {%W configure -wraplength [winfo width %W]}
 
 	ttk::frame $w.contents
-	text $w.contents.output \
-		-background white \
-		-foreground black \
-		-borderwidth 1 \
-		-relief sunken \
-		-width 110 -height 14 \
-		-wrap none \
-		-exportselection 0 \
-		-font font_diff \
+	ttk::treeview $w.contents.output \
+		-columns {kind branch path head status} \
+		-show headings -selectmode browse -height 10 \
 		-xscrollcommand [list $w.contents.sbx set] \
 		-yscrollcommand [list $w.contents.sby set]
+	foreach {column title width stretch} [list \
+		kind [mc "Type"] 130 0 \
+		branch [mc "Branch / State"] 200 0 \
+		path [mc "Worktree Path"] 420 1 \
+		head [mc "HEAD"] 110 0 \
+		status [mc "Tab / Status"] 160 0] {
+		$w.contents.output heading $column -text $title -anchor w
+		$w.contents.output column $column -width $width -minwidth 80 -stretch $stretch
+	}
+	set row_index 0
+	foreach row $rows {
+		lassign $row worktree head branch_state flags
+		set kind [expr {$row_index == 0 ? [mc "Main repository"] : [mc "Linked worktree"]}]
+		set status {}
+		set tags {}
+		if {[file isdirectory $worktree]} {
+			set normalized [file normalize $worktree]
+			foreach tab [.repotabs tabs] {
+				if {![info exists tab_path($tab)]} continue
+				if {$tab_path($tab) eq $normalized ||
+					([is_Windows] && [string equal -nocase $tab_path($tab) $normalized])} {
+					set status [expr {$tab eq [.repotabs select] ? [mc "Current tab"] : [mc "Open in tab"]}]
+					lappend tags open
+					break
+				}
+			}
+		} else {
+			set status [mc "Missing directory"]
+		}
+		set states [lsearch -all -inline -not -exact $flags bare]
+		if {$status ne {}} { set states [linsert $states 0 $status] }
+		$w.contents.output insert {} end -id $row_index \
+			-values [list $kind $branch_state $worktree $head [join $states {, }]] -tags $tags
+		incr row_index
+	}
 	ttk::scrollbar $w.contents.sbx -orient horizontal \
 		-command [list $w.contents.output xview]
 	ttk::scrollbar $w.contents.sby -orient vertical \
@@ -5059,23 +5325,29 @@ proc repo_tab_show_worktrees {path output rows} {
 	pack $w.contents.sby -side right -fill y
 	pack $w.contents.sbx -side bottom -fill x
 	pack $w.contents.output -side left -fill both -expand 1
-	$w.contents.output insert 1.0 $output
-	$w.contents.output configure -state disabled
 	bind $w.contents.output <<Copy>> \
 		"[list repo_tab_copy_worktrees_selection $w.contents.output]\nbreak"
 
+	ttk::frame $w.selection
+	ttk::label $w.selection.title -text [mc "Selected path:"]
+	ttk::label $w.selection.path -text {} -wraplength 680 -justify left
+	pack $w.selection.title -side top -anchor w
+	pack $w.selection.path -side top -anchor w -fill x
+	bind $w.selection.path <Configure> {%W configure -wraplength [winfo width %W]}
+
 	ttk::frame $w.buttons
 	ttk::button $w.buttons.open \
-		-text [mc "Open Worktree"] \
+		-text [mc "Open Selected Worktree"] \
 		-state disabled \
 		-command [list repo_tab_open_worktree $w.contents.output $rows]
-	ttk::button $w.buttons.browse \
-		-text [mc "Open Repository..."] \
-		-command do_open_repo_tab
-	bind $w.contents.output <ButtonRelease-1> \
-		[list repo_tab_select_worktree %W %x %y $rows $w.buttons.open]
+	bind $w.contents.output <<TreeviewSelect>> \
+		[list repo_tab_select_worktree %W $rows $w.buttons.open $w.selection.path]
+	bind $w.contents.output <Double-Button-1> \
+		"[list repo_tab_activate_worktree %W %x %y $rows]\nbreak"
+	bind $w.contents.output <Return> \
+		"[list repo_tab_open_worktree %W $rows]\nbreak"
 	ttk::button $w.buttons.copy \
-		-text [mc "Copy Selection"] \
+		-text [mc "Copy Path"] \
 		-command [list repo_tab_copy_worktrees_selection $w.contents.output]
 	ttk::button $w.buttons.close \
 		-text [mc "Close"] \
@@ -5083,9 +5355,9 @@ proc repo_tab_show_worktrees {path output rows} {
 	pack $w.buttons.close -side right -padx 8 -pady 8
 	pack $w.buttons.copy -side right -padx 8 -pady 8
 	pack $w.buttons.open -side left -padx 8 -pady 8
-	pack $w.buttons.browse -side left -padx 8 -pady 8
-	pack $w.contents -side top -fill both -expand 1 -padx 8 -pady 8
 	pack $w.buttons -side bottom -fill x
+	pack $w.selection -side bottom -fill x -padx 12 -pady 8
+	pack $w.contents -side top -fill both -expand 1 -padx 12 -pady 4
 
 	wm protocol $w WM_DELETE_WINDOW [list destroy $w]
 	bind $w <Escape> [list destroy $w]
@@ -5095,12 +5367,94 @@ proc repo_tab_show_worktrees {path output rows} {
 	focus $w.contents.output
 }
 
+proc repo_tab_save_story {tab story} {
+	global repo_tab_family repo_tab_story_override repo_tab_story_entry global_config
+	if {![info exists repo_tab_family($tab)]} {
+		error_popup [mc "This repository tab is no longer open."]
+		return 0
+	}
+	set story [string trim $story]
+	if {$story ne {} && ![regexp {^[1-9][0-9]*$} $story]} {
+		error_popup [mc "Enter a positive story number, or leave it blank for automatic detection."]
+		return 0
+	}
+	set path [dict get $repo_tab_family($tab) path]
+	if {[is_Windows]} { set path [string tolower $path] }
+	set old {}
+	if {[info exists repo_tab_story_entry($path)]} { set old $repo_tab_story_entry($path) }
+	set entry [list $path $story]
+	if {$story eq {}} { set entry {} }
+	if {$old eq $entry} { return 1 }
+	if {[catch {
+		if {$entry eq {}} {
+			exec git config --global --fixed-value --unset-all gui.tabstory $old
+		} elseif {$old ne {}} {
+			exec git config --global --fixed-value --replace-all gui.tabstory $entry $old
+		} else {
+			exec git config --global --add gui.tabstory $entry
+		}
+	} err]} {
+		error_popup [strcat [mc "Unable to save story assignment"] ":\n\n" $err]
+		return 0
+	}
+	set entries [get_global_config gui.tabstory]
+	if {$old ne {}} { set entries [lsearch -all -inline -not -exact $entries $old] }
+	unset -nocomplain repo_tab_story_override($path) repo_tab_story_entry($path)
+	if {$entry ne {}} {
+		lappend entries $entry
+		set repo_tab_story_override($path) $story
+		set repo_tab_story_entry($path) $entry
+	}
+	set global_config(gui.tabstory) $entries
+	repo_tab_track_selection
+	repo_tab_refresh_groups
+	save_repo_tab_session
+	return 1
+}
+
+proc repo_tab_accept_story {w tab} {
+	if {[repo_tab_save_story $tab [$w.number get]]} { destroy $w }
+}
+
+proc repo_tab_assign_story {tab} {
+	global repo_tab_family repo_tab_story_override
+	if {![info exists repo_tab_family($tab)]} return
+	set w .repo_tab_story
+	if {[winfo exists $w]} { destroy $w }
+	Dialog $w
+	wm title $w [mc "Story assignment"]
+	wm transient $w .
+	set path [dict get $repo_tab_family($tab) path]
+	ttk::label $w.path -text [file nativename $path]
+	ttk::label $w.help -text [mc "Story number (blank = detect from branch):"]
+	ttk::entry $w.number -width 24
+	if {[is_Windows]} { set path [string tolower $path] }
+	if {[info exists repo_tab_story_override($path)]} {
+		$w.number insert 0 $repo_tab_story_override($path)
+	}
+	ttk::frame $w.buttons
+	ttk::button $w.buttons.save -text [mc "Save"] -command [list repo_tab_accept_story $w $tab]
+	ttk::button $w.buttons.cancel -text [mc "Cancel"] -command [list destroy $w]
+	pack $w.path $w.help -anchor w -padx 12 -pady 6
+	pack $w.number -anchor w -padx 12 -pady 6
+	pack $w.buttons.cancel $w.buttons.save -side right -padx 6
+	pack $w.buttons -fill x -padx 6 -pady 12
+	bind $w <Return> [list repo_tab_accept_story $w $tab]
+	bind $w <Escape> [list destroy $w]
+	focus $w.number
+}
+
 proc repo_tab_right_click {x y} {
 	repo_tab_hide_tooltip
 	if {[catch {.repotabs index @$x,$y} idx]} return
 	set tab [lindex [.repotabs tabs] $idx]
 	if {$tab eq {}} return
-	repo_tab_list_worktrees $tab
+	set m .repo_tab_menu
+	if {[winfo exists $m]} { destroy $m }
+	menu $m -tearoff 0
+	$m add command -label [mc "Worktrees..."] -command [list repo_tab_list_worktrees $tab]
+	$m add command -label [mc "Story assignment..."] -command [list repo_tab_assign_story $tab]
+	tk_popup $m [expr {[winfo rootx .repotabs] + $x}] [expr {[winfo rooty .repotabs] + $y}]
 }
 bind .repotabs <Button-3> [list repo_tab_right_click %x %y]
 if {[is_MacOSX]} {
