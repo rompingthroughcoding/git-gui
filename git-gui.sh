@@ -3825,6 +3825,10 @@ proc repo_tab_refresh_groups {} {
 				lappend worktree_tabs $tab
 			}
 		}
+		set main_worktree [dict get $repo_tab_family([lindex $tabs 0]) repository]
+		set main_worktree_present [expr {
+			[llength $main_tabs] > 0 && [file isdirectory $main_worktree]
+		}]
 		set tabs [concat $main_tabs $worktree_tabs]
 		foreach tab $tabs {
 			if {[.repotabs index $tab] != $position} {
@@ -3846,10 +3850,12 @@ proc repo_tab_refresh_groups {} {
 		}
 		foreach tab $tabs {
 			set label [dict get $repo_tab_family($tab) label]
+			if {[lsearch -exact $worktree_tabs $tab] >= 0 &&
+				(!$main_worktree_present ||
+				($collapsed && $tab eq $representative))} {
+				set label "[file tail $main_worktree] - $label"
+			}
 			if {$collapsed && $tab eq $representative} {
-				if {[lsearch -exact $worktree_tabs $tab] >= 0} {
-					set label "[file tail [dict get $repo_tab_family($tab) repository]] - $label"
-				}
 				append label " (+[expr {$count - 1}])"
 			}
 			if {[.repotabs tab $tab -text] ne $label} { .repotabs tab $tab -text $label }
