@@ -26,6 +26,83 @@ lists** in Options (`gui.autosizefilelists`) to use fixed dividers.
 The status bar shows a native progress indicator only while operations are
 active; no empty indicator is displayed when idle.
 
+## Repository tabs
+
+Use **Tabs** at the right of the tab strip to choose one grouping mode:
+
+- **Repository** (the default): group a repository and its linked worktrees.
+- **Story**: group tabs across repositories by their story number. Branches
+  starting with `t/`, `story/`, `bug/`, or `task/`, followed by a positive
+  number and either `-`, `_`, `/`, or the end of the name, are recognized.
+  For example, `t/191750-fix` belongs to story 191750; arbitrary numbers in
+  release or feature branch names are not treated as stories.
+- **None**: show individual tabs without group colors or collapse controls.
+
+The separate **+** (expand all) and **-** (collapse all) buttons beside
+**Tabs** apply only to the current grouping mode. Both are disabled in
+**None** mode. Click a group's colored +/- icon to expand or collapse
+just that group. A collapsed story shows its number and the number of hidden
+tabs; expanded story tabs also identify their repository. Tabs without a
+story remain individually visible at the end of the story view.
+
+Right-click a tab for **Worktrees...** or **Story assignment...**. A story
+assignment applies to that worktree, overriding branch detection; save a
+blank number to return to automatic detection. Detached HEAD tabs have no
+automatic story. Assignments are saved globally by worktree path
+(`gui.tabstory`); the selected grouping mode is saved as `gui.tabgrouping`.
+Branch changes are reflected on rescan, and switching modes rereads all tabs'
+branches without changing the active repository context.
+
+Switching modes preserves the active tab. Each mode remembers its tab order
+and collapsed groups for the current application session; switching back
+restores that view. In **None** mode, drag tabs to arrange them freely.
+
+### ADO story information
+
+For tabs with a story number, the tooltip shows the story title and a short
+description preview. A compact line beneath **Repository** shows the title
+inside the tab in every grouping mode. Click the title to open its ADO card,
+**Details** to expand the description and acceptance criteria, or **Refresh**
+to fetch updated information. Tab labels remain short.
+
+Lookups use the locally installed Azure CLI with its `azure-devops`
+extension and existing authentication. They use the default ADO
+**organization**, not a Git remote, team, or project:
+
+```
+az devops configure --defaults organization=https://dev.azure.com/ORG
+```
+
+There is no separate story-path setting in Git GUI. Restart Git GUI after
+changing the Azure CLI organization default. Work item IDs are looked up at
+organization scope, so a repository can live on GitHub or in another ADO
+project. No credentials are stored by Git GUI. Windows uses Windows
+PowerShell; other platforms require `pwsh` on `PATH`.
+
+Fetches run in the background, sharing an in-memory session cache across
+tabs with the same configured organization and story number. Nothing is
+written to the repository or a metadata cache file. Lookup failures appear
+in the header, tooltip, and Details panel; **Refresh** retries them. Each
+Azure CLI command has a 45-second timeout. Missing CLI/extension,
+authentication, and organization errors do not prevent normal Git use.
+On Windows, a bundled Windows Script Host launcher supplies PowerShell's
+console handles when Git GUI runs under Wish without a console.
+
+### Tab grouping tests
+
+Run `tclsh t/tab-grouping.tcl` with Tk available and Git's runtime commands
+on `PATH` (on Windows, the same Git `usr/bin` and `ucrt64/bin` directories
+used by `run.bat`). The tests use temporary repositories and an isolated
+global Git configuration, including a full application startup and tab
+context-switching check. They require a graphical session.
+
+Run `tclsh t/story-details.tcl` for asynchronous metadata/UI tests with fake
+responses, and `powershell -NoProfile -File t/story-details.ps1` on Windows
+for isolated helper tests using a fake Azure CLI, including an actual desktop
+Wish launch (Git's `wish.exe` must be on `PATH`). These do not contact ADO.
+To explicitly validate the real CLI connection and UI metadata flow, run
+`tclsh t/story-details.tcl --live <work-item-id>` with an accessible work item.
+
 # Building and installing
 
 You need to have the following dependencies installed before you begin:

@@ -34,6 +34,7 @@ libfiles = [
   'spellcheck.tcl',
   'sshkey.tcl',
   'status_bar.tcl',
+  'story.tcl',
   'themed.tcl',
   'tools_dlg.tcl',
   'tools.tcl',
@@ -43,7 +44,9 @@ libfiles = [
 
 nontcl_libfiles = [
   'git-gui.ico',
+  'story-details.ps1',
   'win32_shortcut.js',
+  'win32_story.js',
 ]
 
 foreach file : libfiles + nontcl_libfiles
