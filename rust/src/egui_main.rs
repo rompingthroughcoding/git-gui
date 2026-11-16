@@ -3,7 +3,7 @@
 use eframe::egui;
 use git_gui_rust_core::{
     CommitSummary, DiffOptions, FileStatus, MergeResult, Repository, RepositorySnapshot,
-    WorktreeInfo, background_command,
+    UpstreamStatus, WorktreeInfo, background_command,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -106,6 +106,11 @@ enum Confirmation {
     },
     DeleteBranch(String),
     AbortMerge,
+    Push {
+        remote: String,
+        branch: String,
+        set_upstream: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +419,9 @@ enum Action {
     UnstageAll,
     AskDiscard(PathBuf),
     Commit,
+    Fetch,
+    Pull,
+    AskPush,
 }
 
 /// Git work that runs on the per-tab operation worker, followed by a status snapshot.
@@ -450,6 +458,15 @@ enum GitOperation {
         message: String,
         amend: bool,
     },
+    Fetch {
+        remote: String,
+        prune: bool,
+    },
+    Pull,
+    Push {
+        remote: String,
+        set_upstream: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -463,8 +480,13 @@ struct OperationEffects {
 
 struct RefreshData {
     snapshot: RepositorySnapshot,
-    /// Present only for full refreshes, which also reload history and ADO metadata.
-    ado_organization: Option<Result<Option<String>, String>>,
+    /// Present only for full refreshes, which also reload history and repository metadata.
+    full: Option<FullRefreshData>,
+}
+
+struct FullRefreshData {
+    ado_organization: Result<Option<String>, String>,
+    remotes: Result<Vec<String>, String>,
 }
 
 enum OperationOutcome {
@@ -565,6 +587,22 @@ fn perform_git_operation(
             effects.include_history = true;
             effects.clear_commit_message = true;
         }
+        GitOperation::Fetch { remote, prune } => {
+            repository.fetch(&remote, prune)?;
+            effects.message = Some(format!("Fetched {remote}."));
+        }
+        GitOperation::Pull => {
+            repository.pull_fast_forward()?;
+            effects.message = Some("Pulled (fast-forward).".to_owned());
+            effects.include_history = true;
+        }
+        GitOperation::Push {
+            remote,
+            set_upstream,
+        } => {
+            let branch = repository.push_current_branch(&remote, set_upstream)?;
+            effects.message = Some(format!("Pushed '{branch}' to {remote}."));
+        }
     }
     Ok(effects)
 }
@@ -574,15 +612,42 @@ fn load_refresh_data(
     include_history: bool,
 ) -> Result<RefreshData, String> {
     let snapshot = repository.snapshot().map_err(|error| error.to_string())?;
-    let ado_organization = include_history.then(|| {
-        repository
+    let full = include_history.then(|| FullRefreshData {
+        ado_organization: repository
             .ado_organization()
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string()),
+        remotes: repository.remotes().map_err(|error| error.to_string()),
     });
-    Ok(RefreshData {
-        snapshot,
-        ado_organization,
-    })
+    Ok(RefreshData { snapshot, full })
+}
+
+/// Prefers the remote of the upstream branch, then `origin`, then the first remote.
+fn default_remote(remotes: &[String], upstream: Option<&UpstreamStatus>) -> String {
+    upstream
+        .and_then(|upstream| {
+            remotes
+                .iter()
+                .filter(|remote| upstream.name.starts_with(&format!("{remote}/")))
+                .max_by_key(|remote| remote.len())
+        })
+        .or_else(|| remotes.iter().find(|remote| *remote == "origin"))
+        .or_else(|| remotes.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn upstream_summary(upstream: Option<&UpstreamStatus>) -> String {
+    match upstream {
+        None => "No upstream branch".to_owned(),
+        Some(upstream) if upstream.gone => format!("Upstream {} is gone", upstream.name),
+        Some(upstream) if upstream.ahead == 0 && upstream.behind == 0 => {
+            format!("Up to date with {}", upstream.name)
+        }
+        Some(upstream) => format!(
+            "{}: {} ahead, {} behind",
+            upstream.name, upstream.ahead, upstream.behind
+        ),
+    }
 }
 
 fn run_git_operation(root: PathBuf, operation: GitOperation) -> OperationOutcome {
@@ -636,6 +701,10 @@ struct RepoTab {
     status_message: String,
     confirmation: Option<Confirmation>,
     operation_receiver: Option<Receiver<OperationOutcome>>,
+    remotes: Vec<String>,
+    selected_remote: String,
+    prune_on_fetch: bool,
+    upstream: Option<UpstreamStatus>,
 }
 
 struct GitGuiApp {
@@ -693,6 +762,10 @@ impl RepoTab {
             status_message: String::new(),
             confirmation: None,
             operation_receiver: None,
+            remotes: Vec::new(),
+            selected_remote: String::new(),
+            prune_on_fetch: false,
+            upstream: None,
         };
         tab.start_operation(GitOperation::Refresh);
         tab
@@ -769,7 +842,7 @@ impl RepoTab {
     }
 
     fn apply_refresh(&mut self, data: RefreshData, keep_selection: bool) {
-        let full_refresh = data.ado_organization.is_some();
+        let full_refresh = data.full.is_some();
         let previous_file = match self.selection.as_ref() {
             Some(Selection::File { path, staged, .. }) => self
                 .file_list(*staged)
@@ -784,6 +857,7 @@ impl RepoTab {
         self.selected_branch = self.head.clone();
         self.statuses = snapshot.statuses;
         self.merge_in_progress = snapshot.merge_in_progress;
+        self.upstream = snapshot.upstream;
         self.request_branches();
         let story_id = self
             .story_override
@@ -809,11 +883,11 @@ impl RepoTab {
                 "Select a staged or unstaged file, or choose a commit.".to_owned()
             });
         }
-        if let Some(organization) = data.ado_organization {
+        if let Some(full) = data.full {
             self.worktrees_state = WorktreesState::Idle;
             self.worktrees_receiver = None;
             let ado_organization = if self.story_id.is_some() {
-                match organization {
+                match full.ado_organization {
                     Ok(organization) => organization,
                     Err(error) => {
                         self.status_message = error;
@@ -827,6 +901,15 @@ impl RepoTab {
                 self.reset_story_details();
             }
             self.ado_organization = ado_organization;
+            match full.remotes {
+                Ok(remotes) => {
+                    if !remotes.contains(&self.selected_remote) {
+                        self.selected_remote = default_remote(&remotes, self.upstream.as_ref());
+                    }
+                    self.remotes = remotes;
+                }
+                Err(error) => self.status_message = error,
+            }
             self.request_commits();
         }
     }
@@ -1035,6 +1118,18 @@ impl RepoTab {
                 message: self.commit_message.clone(),
                 amend: self.amend,
             }),
+            Action::Fetch => self.start_operation(GitOperation::Fetch {
+                remote: self.selected_remote.clone(),
+                prune: self.prune_on_fetch,
+            }),
+            Action::Pull => self.start_operation(GitOperation::Pull),
+            Action::AskPush => {
+                self.confirmation = Some(Confirmation::Push {
+                    remote: self.selected_remote.clone(),
+                    branch: self.head.clone(),
+                    set_upstream: self.upstream.is_none(),
+                });
+            }
         }
     }
 
@@ -1417,6 +1512,58 @@ impl RepoTab {
                         ui.spinner();
                         ui.label("Running Git...");
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.remotes.is_empty() {
+                        ui.label("No remotes configured.");
+                        return;
+                    }
+                    ui.label("Remote");
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("remote-selector")
+                            .selected_text(&self.selected_remote)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for remote in &self.remotes {
+                                    ui.selectable_value(
+                                        &mut self.selected_remote,
+                                        remote.clone(),
+                                        remote,
+                                    );
+                                }
+                            });
+                        ui.checkbox(&mut self.prune_on_fetch, "Prune");
+                    });
+                    let remote_selected = !busy && self.remotes.contains(&self.selected_remote);
+                    if ui
+                        .add_enabled(remote_selected, egui::Button::new("Fetch"))
+                        .clicked()
+                    {
+                        actions.push(Action::Fetch);
+                    }
+                    let can_pull = !busy
+                        && !self.merge_in_progress
+                        && self
+                            .upstream
+                            .as_ref()
+                            .is_some_and(|upstream| !upstream.gone);
+                    if ui
+                        .add_enabled(can_pull, egui::Button::new("Pull (fast-forward)"))
+                        .clicked()
+                    {
+                        actions.push(Action::Pull);
+                    }
+                    let can_push = remote_selected
+                        && !self.merge_in_progress
+                        && !self.head.is_empty()
+                        && !self.head.starts_with("HEAD (");
+                    if ui
+                        .add_enabled(can_push, egui::Button::new("Push"))
+                        .clicked()
+                    {
+                        actions.push(Action::AskPush);
+                    }
+                    ui.label(upstream_summary(self.upstream.as_ref()));
                 });
             });
 
@@ -2071,6 +2218,18 @@ impl RepoTab {
                 "Abort the merge on '{}'? This discards conflict-resolution work.",
                 self.head
             ),
+            Confirmation::Push {
+                remote,
+                branch,
+                set_upstream,
+            } => format!(
+                "Push '{branch}' to '{remote}'?{}",
+                if *set_upstream {
+                    format!(" '{remote}/{branch}' will become its upstream branch.")
+                } else {
+                    String::new()
+                }
+            ),
         };
         let mut response = None;
         let busy = self.operation_running();
@@ -2113,6 +2272,14 @@ impl RepoTab {
             },
             Confirmation::DeleteBranch(branch) => GitOperation::DeleteBranch(branch),
             Confirmation::AbortMerge => GitOperation::AbortMerge,
+            Confirmation::Push {
+                remote,
+                set_upstream,
+                ..
+            } => GitOperation::Push {
+                remote,
+                set_upstream,
+            },
         };
         self.start_operation(operation);
     }
@@ -3208,11 +3375,22 @@ mod repo_tab_tests {
         assert_eq!(app.tabs[0].worktrees.len(), 2);
         let linked_tab = app.add_repository_path(Path::new(&linked_path)).unwrap();
         assert_eq!(linked_tab, 1);
+        finish_operation(&mut app.tabs[linked_tab]);
         assert_eq!(
             app.tabs[linked_tab].repository.head_label().unwrap(),
             "feature/linked"
         );
         assert!(app.tabs[linked_tab].worktrees.is_empty());
+        // Windows cannot delete a directory while a worker's Git process is running in it.
+        let linked = &app.tabs[linked_tab];
+        let _ = linked
+            .branches_receiver
+            .as_ref()
+            .map(|receiver| receiver.recv_timeout(Duration::from_secs(10)));
+        let _ = linked
+            .commits_receiver
+            .as_ref()
+            .map(|receiver| receiver.recv_timeout(Duration::from_secs(10)));
 
         main.git(["worktree", "remove", "--force", linked_path.as_str()]);
     }
@@ -3571,6 +3749,62 @@ mod repo_tab_tests {
         assert_eq!(
             tab.diff,
             "Select a staged or unstaged file, or choose a commit."
+        );
+    }
+
+    #[test]
+    fn remote_actions_confirm_push_set_upstream_and_fetch_on_the_worker() {
+        let remote_host = TempRepository::new();
+        let remote_path = remote_host
+            .path
+            .join("remote.git")
+            .to_string_lossy()
+            .into_owned();
+        remote_host.git(["init", "-q", "--bare", remote_path.as_str()]);
+        let temp = TempRepository::new();
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        temp.git(["config", "commit.gpgsign", "false"]);
+        fs::write(temp.path.join("tracked.txt"), "contents\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        temp.git(["remote", "add", "mirror", remote_path.as_str()]);
+        temp.git(["remote", "add", "origin", remote_path.as_str()]);
+        let mut tab = RepoTab::new(Repository::open(&temp.path).unwrap());
+        finish_operation(&mut tab);
+        assert_eq!(tab.remotes, ["mirror", "origin"]);
+        assert_eq!(tab.selected_remote, "origin");
+        assert!(tab.upstream.is_none());
+
+        tab.execute(Action::AskPush);
+        assert!(!tab.operation_running());
+        let confirmation = tab.confirmation.take().unwrap();
+        assert!(matches!(
+            &confirmation,
+            super::Confirmation::Push { remote, set_upstream: true, .. } if remote == "origin"
+        ));
+        tab.confirm(confirmation);
+        finish_operation(&mut tab);
+        let head = tab.head.clone();
+        assert_eq!(tab.status_message, format!("Pushed '{head}' to origin."));
+        assert_eq!(
+            tab.upstream.as_ref().map(|upstream| upstream.name.clone()),
+            Some(format!("origin/{head}"))
+        );
+
+        tab.execute(Action::Fetch);
+        finish_operation(&mut tab);
+        assert_eq!(tab.status_message, "Fetched origin.");
+
+        let mirror_upstream = super::UpstreamStatus {
+            name: "mirror/main".to_owned(),
+            ahead: 0,
+            behind: 0,
+            gone: false,
+        };
+        assert_eq!(
+            super::default_remote(&tab.remotes, Some(&mirror_upstream)),
+            "mirror"
         );
     }
 

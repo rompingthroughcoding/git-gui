@@ -20,6 +20,13 @@ fn git_command() -> Command {
     background_command("git")
 }
 
+/// A Git command for network operations; there is no terminal to answer credential prompts.
+fn network_git_command() -> Command {
+    let mut command = git_command();
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct FileStatus {
     pub path: PathBuf,
@@ -41,6 +48,16 @@ pub struct RepositorySnapshot {
     pub head: String,
     pub statuses: Vec<FileStatus>,
     pub merge_in_progress: bool,
+    pub upstream: Option<UpstreamStatus>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpstreamStatus {
+    pub name: String,
+    pub ahead: usize,
+    pub behind: usize,
+    /// The configured upstream branch no longer exists on the remote.
+    pub gone: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -373,13 +390,84 @@ impl Repository {
             .current_dir(&self.root)
             .output()?;
         let output = checked_output(output, "read repository snapshot")?;
-        let (head, mut statuses) = parse_status_v2(&output.stdout)?;
+        let (head, mut statuses, upstream) = parse_status_v2(&output.stdout)?;
         statuses.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(RepositorySnapshot {
             head,
             statuses,
             merge_in_progress: self.git_dir.join("MERGE_HEAD").is_file(),
+            upstream,
         })
+    }
+
+    pub fn remotes(&self) -> io::Result<Vec<String>> {
+        let output = self.git_output(["remote"])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn require_remote(&self, remote: &str) -> io::Result<()> {
+        if self.remotes()?.iter().any(|name| name == remote) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote is not configured in this repository",
+            ))
+        }
+    }
+
+    pub fn fetch(&self, remote: &str, prune: bool) -> io::Result<()> {
+        self.require_remote(remote)?;
+        let mut command = network_git_command();
+        command.arg("fetch");
+        if prune {
+            command.arg("--prune");
+        }
+        let output = command
+            .arg("--")
+            .arg(remote)
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "fetch").map(|_| ())
+    }
+
+    /// Fetches and merges the upstream branch only when that is a fast-forward.
+    pub fn pull_fast_forward(&self) -> io::Result<()> {
+        let output = network_git_command()
+            .args(["pull", "--ff-only", "--no-rebase"])
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "pull").map(|_| ())
+    }
+
+    /// Pushes the current branch to the branch of the same name on `remote` and returns
+    /// the branch name.
+    pub fn push_current_branch(&self, remote: &str, set_upstream: bool) -> io::Result<String> {
+        self.require_remote(remote)?;
+        let branch = git_command()
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        if !branch.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot push a detached HEAD",
+            ));
+        }
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+        let mut command = network_git_command();
+        command.arg("push");
+        if set_upstream {
+            command.arg("--set-upstream");
+        }
+        let output = command
+            .args(["--", remote, "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "push").map(|_| branch)
     }
 
     pub fn diff(&self, path: impl AsRef<Path>, staged: bool) -> io::Result<String> {
@@ -1048,10 +1136,14 @@ fn parse_status(bytes: &[u8]) -> io::Result<Vec<FileStatus>> {
     Ok(statuses)
 }
 
-fn parse_status_v2(bytes: &[u8]) -> io::Result<(String, Vec<FileStatus>)> {
+type StatusV2 = (String, Vec<FileStatus>, Option<UpstreamStatus>);
+
+fn parse_status_v2(bytes: &[u8]) -> io::Result<StatusV2> {
     let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
     let mut branch_head = None;
     let mut branch_oid = None;
+    let mut upstream_name = None;
+    let mut ahead_behind = None;
     let mut statuses = Vec::new();
     let mut index = 0;
 
@@ -1067,6 +1159,14 @@ fn parse_status_v2(bytes: &[u8]) -> io::Result<(String, Vec<FileStatus>)> {
         }
         if let Some(value) = record.strip_prefix(b"# branch.oid ") {
             branch_oid = Some(String::from_utf8_lossy(value).into_owned());
+            continue;
+        }
+        if let Some(value) = record.strip_prefix(b"# branch.upstream ") {
+            upstream_name = Some(String::from_utf8_lossy(value).into_owned());
+            continue;
+        }
+        if let Some(value) = record.strip_prefix(b"# branch.ab ") {
+            ahead_behind = parse_ahead_behind(&String::from_utf8_lossy(value));
             continue;
         }
         if record.starts_with(b"# ") {
@@ -1130,8 +1230,25 @@ fn parse_status_v2(bytes: &[u8]) -> io::Result<(String, Vec<FileStatus>)> {
     } else {
         branch_head
     };
+    let upstream = upstream_name.map(|name| {
+        let (ahead, behind) = ahead_behind.unwrap_or((0, 0));
+        UpstreamStatus {
+            name,
+            ahead,
+            behind,
+            gone: ahead_behind.is_none(),
+        }
+    });
 
-    Ok((head, statuses))
+    Ok((head, statuses, upstream))
+}
+
+fn parse_ahead_behind(value: &str) -> Option<(usize, usize)> {
+    let (ahead, behind) = value.split_once(' ')?;
+    Some((
+        ahead.strip_prefix('+')?.parse().ok()?,
+        behind.strip_prefix('-')?.parse().ok()?,
+    ))
 }
 
 fn porcelain_status_char(value: u8) -> char {
@@ -2064,6 +2181,71 @@ mod tests {
         assert!(temp.path.join("new file.txt").exists());
     }
 
+    #[test]
+    fn pushes_fetches_and_fast_forward_pulls_with_upstream_tracking() {
+        let remote = TempRepository::new();
+        remote.git(["init", "-q", "--bare"]);
+        let remote_path = remote.path.to_string_lossy().into_owned();
+        let first = TempRepository::new();
+        first.git(["init", "-q"]);
+        first.configure_identity();
+        fs::write(first.path.join("one.txt"), "one\n").unwrap();
+        first.git(["add", "one.txt"]);
+        first.git(["commit", "-qm", "one"]);
+        first.git(["remote", "add", "origin", remote_path.as_str()]);
+        let repository = Repository::open(&first.path).unwrap();
+        assert_eq!(repository.remotes().unwrap(), ["origin"]);
+        assert!(repository.snapshot().unwrap().upstream.is_none());
+        assert!(repository.fetch("missing", false).is_err());
+        assert!(repository.push_current_branch("missing", true).is_err());
+
+        let branch = repository.push_current_branch("origin", true).unwrap();
+        let upstream = repository.snapshot().unwrap().upstream.unwrap();
+        assert_eq!(upstream.name, format!("origin/{branch}"));
+        assert_eq!(
+            (upstream.ahead, upstream.behind, upstream.gone),
+            (0, 0, false)
+        );
+
+        let second = TempRepository::new();
+        second.git([
+            "clone",
+            "-q",
+            "-b",
+            branch.as_str(),
+            remote_path.as_str(),
+            ".",
+        ]);
+        second.configure_identity();
+        fs::write(second.path.join("two.txt"), "two\n").unwrap();
+        second.git(["add", "two.txt"]);
+        second.git(["commit", "-qm", "two"]);
+        second.git(["push", "-q"]);
+
+        repository.fetch("origin", true).unwrap();
+        assert_eq!(repository.snapshot().unwrap().upstream.unwrap().behind, 1);
+        repository.pull_fast_forward().unwrap();
+        assert_eq!(repository.snapshot().unwrap().upstream.unwrap().behind, 0);
+        assert!(first.path.join("two.txt").exists());
+
+        fs::write(first.path.join("local.txt"), "local\n").unwrap();
+        first.git(["add", "local.txt"]);
+        first.git(["commit", "-qm", "local"]);
+        fs::write(second.path.join("three.txt"), "three\n").unwrap();
+        second.git(["add", "three.txt"]);
+        second.git(["commit", "-qm", "three"]);
+        second.git(["push", "-q"]);
+        repository.fetch("origin", false).unwrap();
+        let upstream = repository.snapshot().unwrap().upstream.unwrap();
+        assert_eq!((upstream.ahead, upstream.behind), (1, 1));
+        assert!(repository.pull_fast_forward().is_err());
+        assert!(!first.path.join("three.txt").exists());
+
+        let (_, _, gone) =
+            parse_status_v2(b"# branch.head main\0# branch.upstream origin/main\0").unwrap();
+        assert!(gone.unwrap().gone);
+    }
+
     struct TempRepository {
         path: PathBuf,
     }
@@ -2091,6 +2273,12 @@ mod tests {
                 "git command failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+
+        fn configure_identity(&self) {
+            self.git(["config", "user.name", "Rust Git GUI Test"]);
+            self.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+            self.git(["config", "commit.gpgsign", "false"]);
         }
     }
 
