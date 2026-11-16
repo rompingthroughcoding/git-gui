@@ -2,8 +2,8 @@
 
 use eframe::egui;
 use git_gui_rust_core::{
-    CommitSummary, DiffOptions, FileStatus, MergeResult, Repository, RepositorySnapshot,
-    UpstreamStatus, WorktreeInfo, background_command,
+    CommitSummary, ConflictSide, DiffOptions, FileStatus, MergeResult, Repository,
+    RepositorySnapshot, UpstreamStatus, WorktreeInfo, background_command,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -111,6 +111,12 @@ enum Confirmation {
         branch: String,
         set_upstream: bool,
     },
+    ResolveConflict {
+        path: PathBuf,
+        side: ConflictSide,
+    },
+    StageWithMarkers(PathBuf),
+    StageAllWithConflicts(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,6 +428,10 @@ enum Action {
     Fetch,
     Pull,
     AskPush,
+    AskResolveConflict {
+        path: PathBuf,
+        side: ConflictSide,
+    },
 }
 
 /// Git work that runs on the per-tab operation worker, followed by a status snapshot.
@@ -466,6 +476,10 @@ enum GitOperation {
     Push {
         remote: String,
         set_upstream: bool,
+    },
+    ResolveConflict {
+        path: PathBuf,
+        side: ConflictSide,
     },
 }
 
@@ -603,8 +617,24 @@ fn perform_git_operation(
             let branch = repository.push_current_branch(&remote, set_upstream)?;
             effects.message = Some(format!("Pushed '{branch}' to {remote}."));
         }
+        GitOperation::ResolveConflict { path, side } => {
+            repository.resolve_conflict(&path, side)?;
+            effects.message = Some(format!(
+                "Resolved '{}' using {}.",
+                path.display(),
+                conflict_side_label(side)
+            ));
+            effects.select_file = Some((path, true));
+        }
     }
     Ok(effects)
+}
+
+fn conflict_side_label(side: ConflictSide) -> &'static str {
+    match side {
+        ConflictSide::Ours => "ours (current branch)",
+        ConflictSide::Theirs => "theirs (merged branch)",
+    }
 }
 
 fn load_refresh_data(
@@ -705,6 +735,7 @@ struct RepoTab {
     selected_remote: String,
     prune_on_fetch: bool,
     upstream: Option<UpstreamStatus>,
+    prefilled_merge_message: Option<String>,
 }
 
 struct GitGuiApp {
@@ -766,6 +797,7 @@ impl RepoTab {
             selected_remote: String::new(),
             prune_on_fetch: false,
             upstream: None,
+            prefilled_merge_message: None,
         };
         tab.start_operation(GitOperation::Refresh);
         tab
@@ -853,6 +885,21 @@ impl RepoTab {
         let previous_commit_kept =
             keep_selection && !full_refresh && matches!(self.selection, Some(Selection::Commit(_)));
         let snapshot = data.snapshot;
+        if snapshot.merge_in_progress && !self.merge_in_progress {
+            if self.commit_message.trim().is_empty() {
+                if let Some(message) = snapshot.merge_message.clone() {
+                    self.commit_message = message.clone();
+                    self.prefilled_merge_message = Some(message);
+                }
+            }
+            self.amend = false;
+        } else if !snapshot.merge_in_progress {
+            if let Some(message) = self.prefilled_merge_message.take() {
+                if self.commit_message == message {
+                    self.commit_message.clear();
+                }
+            }
+        }
         self.head = snapshot.head;
         self.selected_branch = self.head.clone();
         self.statuses = snapshot.statuses;
@@ -1107,9 +1154,31 @@ impl RepoTab {
                     expected_line,
                 });
             }
-            Action::Stage(path) => self.start_operation(GitOperation::Stage(path)),
+            Action::Stage(path) => {
+                let unmerged = self
+                    .statuses
+                    .iter()
+                    .any(|status| status.path == path && status.is_unmerged());
+                // A small local file read; Git itself still runs on the worker.
+                if unmerged && self.repository.has_conflict_markers(&path).unwrap_or(false) {
+                    self.confirmation = Some(Confirmation::StageWithMarkers(path));
+                } else {
+                    self.start_operation(GitOperation::Stage(path));
+                }
+            }
             Action::Unstage(path) => self.start_operation(GitOperation::Unstage(path)),
-            Action::StageAll => self.start_operation(GitOperation::StageAll),
+            Action::StageAll => {
+                let conflicts = self
+                    .statuses
+                    .iter()
+                    .filter(|status| status.is_unmerged())
+                    .count();
+                if conflicts > 0 {
+                    self.confirmation = Some(Confirmation::StageAllWithConflicts(conflicts));
+                } else {
+                    self.start_operation(GitOperation::StageAll);
+                }
+            }
             Action::UnstageAll => self.start_operation(GitOperation::UnstageAll),
             Action::AskDiscard(path) => {
                 self.confirmation = Some(Confirmation::Discard(path));
@@ -1129,6 +1198,9 @@ impl RepoTab {
                     branch: self.head.clone(),
                     set_upstream: self.upstream.is_none(),
                 });
+            }
+            Action::AskResolveConflict { path, side } => {
+                self.confirmation = Some(Confirmation::ResolveConflict { path, side });
             }
         }
     }
@@ -1579,14 +1651,22 @@ impl RepoTab {
                                 .hint_text("Commit message"),
                         );
                         ui.vertical(|ui| {
-                            ui.checkbox(&mut self.amend, "Amend");
-                            let can_commit = self.statuses.iter().any(FileStatus::is_staged)
-                                || (self.amend && !self.commits.is_empty());
+                            ui.add_enabled_ui(!self.merge_in_progress, |ui| {
+                                ui.checkbox(&mut self.amend, "Amend");
+                            });
+                            let unresolved = self.statuses.iter().any(FileStatus::is_unmerged);
+                            let can_commit = !unresolved
+                                && (self.statuses.iter().any(FileStatus::is_staged)
+                                    || self.merge_in_progress
+                                    || (self.amend && !self.commits.is_empty()));
                             if ui
                                 .add_enabled(can_commit, egui::Button::new("Commit"))
                                 .clicked()
                             {
                                 actions.push(Action::Commit);
+                            }
+                            if unresolved {
+                                ui.label("Resolve conflicts first");
                             }
                         });
                     });
@@ -1653,12 +1733,18 @@ impl RepoTab {
                                 &self.selection,
                                 Some(Selection::File { path, staged: false, .. }) if path == &status.path
                             );
-                            let code = if status.index_status == '?' {
-                                '?'
+                            let (code, color) = if status.is_unmerged() {
+                                ('U', Some(egui::Color32::from_rgb(235, 110, 90)))
+                            } else if status.index_status == '?' {
+                                ('?', None)
                             } else {
-                                status.worktree_status
+                                (status.worktree_status, None)
                             };
-                            let label = format!("{code}  {}", status.path.display());
+                            let mut label =
+                                egui::RichText::new(format!("{code}  {}", status.path.display()));
+                            if let Some(color) = color {
+                                label = label.color(color);
+                            }
                             if ui.selectable_label(selected, label).clicked() {
                                 actions.push(Action::SelectFile {
                                     path: status.path.clone(),
@@ -1849,8 +1935,40 @@ impl RepoTab {
             let changed_lines = diff_change_lines(&all_rows);
             let hunk_count = diff_hunk_count(&self.diff);
             let change_count = changed_lines.len();
-            let partial_actions_enabled =
-                partial_diff_actions_enabled(self.diff_context_lines, self.ignore_whitespace);
+            let selected_conflict = selected_file
+                .as_ref()
+                .filter(|(_, staged, _)| !*staged)
+                .filter(|(path, _, _)| {
+                    self.statuses
+                        .iter()
+                        .any(|status| status.path == *path && status.is_unmerged())
+                })
+                .map(|(path, _, _)| path.clone());
+            if let Some(path) = selected_conflict.as_ref() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(235, 110, 90), "Merge conflict:");
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.button("Use Ours (current branch)").clicked() {
+                            actions.push(Action::AskResolveConflict {
+                                path: path.clone(),
+                                side: ConflictSide::Ours,
+                            });
+                        }
+                        if ui.button("Use Theirs (merged branch)").clicked() {
+                            actions.push(Action::AskResolveConflict {
+                                path: path.clone(),
+                                side: ConflictSide::Theirs,
+                            });
+                        }
+                        if ui.button("Mark Resolved").clicked() {
+                            actions.push(Action::Stage(path.clone()));
+                        }
+                    });
+                    ui.label("Or edit the file, then Mark Resolved.");
+                });
+            }
+            let partial_actions_enabled = selected_conflict.is_none()
+                && partial_diff_actions_enabled(self.diff_context_lines, self.ignore_whitespace);
             ui.horizontal(|ui| {
                 if let Some((path, staged, index_status)) = selected_file.as_ref() {
                     ui.label(if hunk_count == 0 {
@@ -1902,6 +2020,8 @@ impl RepoTab {
                     }
                     if *index_status == '?' {
                         ui.label("Untracked files can only be staged whole.");
+                    } else if selected_conflict.is_some() {
+                        ui.label("Resolve the conflict before staging hunks or lines.");
                     } else if !partial_actions_enabled {
                         ui.label("Reset diff options to stage or revert hunks and lines.");
                     }
@@ -2088,73 +2208,76 @@ impl RepoTab {
                     });
                 }
                 diff_scroll.show_rows(ui, DIFF_ROW_HEIGHT, diff_rows.len(), |ui, visible_rows| {
-                    for row_index in visible_rows {
-                        let row = &diff_rows[row_index];
-                        let (foreground, background) = match row.kind {
-                            DiffLineKind::Metadata => (
-                                egui::Color32::from_rgb(145, 153, 162),
-                                egui::Color32::TRANSPARENT,
-                            ),
-                            DiffLineKind::Hunk => (
-                                egui::Color32::from_rgb(125, 185, 245),
-                                egui::Color32::from_rgb(38, 50, 68),
-                            ),
-                            DiffLineKind::Context => (
-                                egui::Color32::from_rgb(210, 214, 218),
-                                egui::Color32::TRANSPARENT,
-                            ),
-                            DiffLineKind::Addition => (
-                                egui::Color32::from_rgb(112, 214, 151),
-                                egui::Color32::from_rgb(31, 57, 41),
-                            ),
-                            DiffLineKind::Deletion => (
-                                egui::Color32::from_rgb(244, 137, 137),
-                                egui::Color32::from_rgb(65, 38, 41),
-                            ),
-                        };
-                        let background = if self.search.active_row() == Some(row_index) {
-                            egui::Color32::from_rgb(112, 90, 37)
-                        } else if self.search.match_rows.binary_search(&row_index).is_ok() {
-                            egui::Color32::from_rgb(70, 67, 41)
-                        } else if row.change_index == Some(self.selected_change) {
-                            egui::Color32::from_rgb(82, 75, 38)
-                        } else {
-                            background
-                        };
-                        ui.horizontal(|ui| {
-                            let old_line = row
-                                .old_line
-                                .map(|line| format!("{line:>5}"))
-                                .unwrap_or_else(|| "     ".to_owned());
-                            let new_line = row
-                                .new_line
-                                .map(|line| format!("{line:>5}"))
-                                .unwrap_or_else(|| "     ".to_owned());
-                            let number_color = egui::Color32::from_rgb(132, 141, 150);
-                            ui.add_sized(
-                                [48.0, DIFF_ROW_HEIGHT],
-                                egui::Label::new(
-                                    egui::RichText::new(old_line)
-                                        .monospace()
-                                        .color(number_color),
+                    // The scroll area inherits the surrounding horizontal layout; rows must stack.
+                    ui.vertical(|ui| {
+                        for row_index in visible_rows {
+                            let row = &diff_rows[row_index];
+                            let (foreground, background) = match row.kind {
+                                DiffLineKind::Metadata => (
+                                    egui::Color32::from_rgb(145, 153, 162),
+                                    egui::Color32::TRANSPARENT,
                                 ),
-                            );
-                            ui.add_sized(
-                                [48.0, DIFF_ROW_HEIGHT],
-                                egui::Label::new(
-                                    egui::RichText::new(new_line)
-                                        .monospace()
-                                        .color(number_color),
+                                DiffLineKind::Hunk => (
+                                    egui::Color32::from_rgb(125, 185, 245),
+                                    egui::Color32::from_rgb(38, 50, 68),
                                 ),
-                            );
-                            ui.label(
-                                egui::RichText::new(row.text)
-                                    .monospace()
-                                    .color(foreground)
-                                    .background_color(background),
-                            );
-                        });
-                    }
+                                DiffLineKind::Context => (
+                                    egui::Color32::from_rgb(210, 214, 218),
+                                    egui::Color32::TRANSPARENT,
+                                ),
+                                DiffLineKind::Addition => (
+                                    egui::Color32::from_rgb(112, 214, 151),
+                                    egui::Color32::from_rgb(31, 57, 41),
+                                ),
+                                DiffLineKind::Deletion => (
+                                    egui::Color32::from_rgb(244, 137, 137),
+                                    egui::Color32::from_rgb(65, 38, 41),
+                                ),
+                            };
+                            let background = if self.search.active_row() == Some(row_index) {
+                                egui::Color32::from_rgb(112, 90, 37)
+                            } else if self.search.match_rows.binary_search(&row_index).is_ok() {
+                                egui::Color32::from_rgb(70, 67, 41)
+                            } else if row.change_index == Some(self.selected_change) {
+                                egui::Color32::from_rgb(82, 75, 38)
+                            } else {
+                                background
+                            };
+                            ui.horizontal(|ui| {
+                                let old_line = row
+                                    .old_line
+                                    .map(|line| format!("{line:>5}"))
+                                    .unwrap_or_else(|| "     ".to_owned());
+                                let new_line = row
+                                    .new_line
+                                    .map(|line| format!("{line:>5}"))
+                                    .unwrap_or_else(|| "     ".to_owned());
+                                let number_color = egui::Color32::from_rgb(132, 141, 150);
+                                ui.add_sized(
+                                    [48.0, DIFF_ROW_HEIGHT],
+                                    egui::Label::new(
+                                        egui::RichText::new(old_line)
+                                            .monospace()
+                                            .color(number_color),
+                                    ),
+                                );
+                                ui.add_sized(
+                                    [48.0, DIFF_ROW_HEIGHT],
+                                    egui::Label::new(
+                                        egui::RichText::new(new_line)
+                                            .monospace()
+                                            .color(number_color),
+                                    ),
+                                );
+                                ui.label(
+                                    egui::RichText::new(row.text)
+                                        .monospace()
+                                        .color(foreground)
+                                        .background_color(background),
+                                );
+                            });
+                        }
+                    });
                 });
             });
         });
@@ -2230,6 +2353,18 @@ impl RepoTab {
                     String::new()
                 }
             ),
+            Confirmation::ResolveConflict { path, side } => format!(
+                "Replace '{}' with {}? Edits made to the conflicted file are lost.",
+                path.display(),
+                conflict_side_label(*side)
+            ),
+            Confirmation::StageWithMarkers(path) => format!(
+                "'{}' still contains conflict markers. Stage it and mark the conflict resolved anyway?",
+                path.display()
+            ),
+            Confirmation::StageAllWithConflicts(count) => format!(
+                "Stage all changes? {count} conflicted file(s) will be marked resolved as they are now."
+            ),
         };
         let mut response = None;
         let busy = self.operation_running();
@@ -2280,6 +2415,11 @@ impl RepoTab {
                 remote,
                 set_upstream,
             },
+            Confirmation::ResolveConflict { path, side } => {
+                GitOperation::ResolveConflict { path, side }
+            }
+            Confirmation::StageWithMarkers(path) => GitOperation::Stage(path),
+            Confirmation::StageAllWithConflicts(_) => GitOperation::StageAll,
         };
         self.start_operation(operation);
     }
@@ -2841,12 +2981,46 @@ fn diff_display_lines(diff: &str) -> Vec<DiffDisplayLine<'_>> {
     let mut change_index = 0;
     let mut hunk_index = None;
     let mut hunk_total = 0;
+    let mut in_combined_hunk = false;
 
     for line in diff.lines() {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
             old_line = None;
             new_line = None;
             hunk_index = None;
+            in_combined_hunk = false;
+        }
+        // Conflicted files show Git's combined diff, with one prefix column per parent.
+        if line.starts_with("@@@ ") {
+            in_combined_hunk = true;
+            rows.push(DiffDisplayLine {
+                old_line: None,
+                new_line: None,
+                change_index: None,
+                hunk_index: None,
+                kind: DiffLineKind::Hunk,
+                text: line,
+            });
+            continue;
+        }
+        if in_combined_hunk {
+            let prefix = line.get(..2).unwrap_or(line);
+            let kind = if prefix.contains('+') {
+                DiffLineKind::Addition
+            } else if prefix.contains('-') {
+                DiffLineKind::Deletion
+            } else {
+                DiffLineKind::Context
+            };
+            rows.push(DiffDisplayLine {
+                old_line: None,
+                new_line: None,
+                change_index: None,
+                hunk_index: None,
+                kind,
+                text: line,
+            });
+            continue;
         }
         if line.starts_with("@@ ") {
             (old_line, new_line) = parse_display_hunk_starts(line)
@@ -2949,6 +3123,29 @@ mod diff_display_tests {
         nearest_diff_map_marker, partial_diff_actions_enabled, selected_hunk_rows,
         story_id_from_branch,
     };
+
+    #[test]
+    fn combined_conflict_diffs_color_both_parent_columns_without_change_indices() {
+        let diff = "diff --cc a.txt\nindex 1,2..0\n--- a/a.txt\n+++ b/a.txt\n@@@ -1,3 -1,3 +1,7 @@@\n  line one\n++<<<<<<< HEAD\n +main edit\n- old\n++=======\n";
+        let rows = diff_display_lines(diff);
+        let kinds: Vec<DiffLineKind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DiffLineKind::Metadata,
+                DiffLineKind::Metadata,
+                DiffLineKind::Metadata,
+                DiffLineKind::Metadata,
+                DiffLineKind::Hunk,
+                DiffLineKind::Context,
+                DiffLineKind::Addition,
+                DiffLineKind::Addition,
+                DiffLineKind::Deletion,
+                DiffLineKind::Addition,
+            ]
+        );
+        assert!(rows.iter().all(|row| row.change_index.is_none()));
+    }
 
     #[test]
     fn diff_change_map_covers_all_hunks_and_selects_nearby_file_lines() {
@@ -3805,6 +4002,79 @@ mod repo_tab_tests {
         assert_eq!(
             super::default_remote(&tab.remotes, Some(&mirror_upstream)),
             "mirror"
+        );
+    }
+
+    #[test]
+    fn merge_conflicts_resolve_with_confirmation_and_commit_the_prefilled_merge_message() {
+        let temp = TempRepository::new();
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        temp.git(["config", "commit.gpgsign", "false"]);
+        fs::write(temp.path.join("a.txt"), "base\n").unwrap();
+        fs::write(temp.path.join("b.txt"), "base\n").unwrap();
+        temp.git(["add", "a.txt", "b.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let main_branch = Repository::open(&temp.path).unwrap().head_label().unwrap();
+        temp.git(["switch", "-q", "-c", "feature"]);
+        fs::write(temp.path.join("a.txt"), "feature\n").unwrap();
+        fs::write(temp.path.join("b.txt"), "feature\n").unwrap();
+        temp.git(["commit", "-qam", "feature"]);
+        temp.git(["switch", "-q", main_branch.as_str()]);
+        fs::write(temp.path.join("a.txt"), "main\n").unwrap();
+        fs::write(temp.path.join("b.txt"), "main\n").unwrap();
+        temp.git(["commit", "-qam", "main"]);
+        let mut tab = RepoTab::new(Repository::open(&temp.path).unwrap());
+        finish_operation(&mut tab);
+
+        tab.execute(Action::MergeBranch("feature".to_owned()));
+        finish_operation(&mut tab);
+        assert!(tab.merge_in_progress);
+        assert!(tab.statuses.iter().all(|status| status.is_unmerged()));
+        assert!(tab.commit_message.starts_with("Merge branch 'feature'"));
+
+        tab.execute(Action::Stage(PathBuf::from("a.txt")));
+        assert!(!tab.operation_running());
+        assert!(matches!(
+            tab.confirmation.take(),
+            Some(super::Confirmation::StageWithMarkers(_))
+        ));
+        tab.execute(Action::AskResolveConflict {
+            path: PathBuf::from("a.txt"),
+            side: super::ConflictSide::Theirs,
+        });
+        let confirmation = tab.confirmation.take().unwrap();
+        tab.confirm(confirmation);
+        finish_operation(&mut tab);
+        assert_eq!(
+            tab.status_message,
+            "Resolved 'a.txt' using theirs (merged branch)."
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "feature\n"
+        );
+
+        tab.execute(Action::StageAll);
+        assert!(matches!(
+            tab.confirmation.take(),
+            Some(super::Confirmation::StageAllWithConflicts(1))
+        ));
+        fs::write(temp.path.join("b.txt"), "merged by hand\n").unwrap();
+        tab.execute(Action::Stage(PathBuf::from("b.txt")));
+        assert!(tab.operation_running());
+        finish_operation(&mut tab);
+        assert!(!tab.statuses.iter().any(|status| status.is_unmerged()));
+
+        tab.execute(Action::Commit);
+        finish_operation(&mut tab);
+        assert!(!tab.merge_in_progress);
+        assert!(tab.commit_message.is_empty());
+        assert!(
+            tab.status_message
+                .starts_with("Committed: Merge branch 'feature'")
         );
     }
 

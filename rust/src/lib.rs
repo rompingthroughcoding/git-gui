@@ -49,6 +49,8 @@ pub struct RepositorySnapshot {
     pub statuses: Vec<FileStatus>,
     pub merge_in_progress: bool,
     pub upstream: Option<UpstreamStatus>,
+    /// Git's prepared merge commit message, without comment lines, while a merge is in progress.
+    pub merge_message: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -96,12 +98,28 @@ impl Default for DiffOptions {
 
 impl FileStatus {
     pub fn is_staged(&self) -> bool {
-        self.index_status != ' ' && self.index_status != '?'
+        !self.is_unmerged() && self.index_status != ' ' && self.index_status != '?'
     }
 
     pub fn is_unstaged(&self) -> bool {
-        self.index_status == '?' || self.worktree_status != ' '
+        self.is_unmerged() || self.index_status == '?' || self.worktree_status != ' '
     }
+
+    /// The path has an unresolved merge conflict (XY of DD, AU, UD, UA, DU, AA or UU).
+    pub fn is_unmerged(&self) -> bool {
+        matches!(
+            (self.index_status, self.worktree_status),
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictSide {
+    /// The current branch's version (index stage 2).
+    Ours,
+    /// The merged-in branch's version (index stage 3).
+    Theirs,
 }
 
 pub struct Repository {
@@ -392,12 +410,101 @@ impl Repository {
         let output = checked_output(output, "read repository snapshot")?;
         let (head, mut statuses, upstream) = parse_status_v2(&output.stdout)?;
         statuses.sort_by(|left, right| left.path.cmp(&right.path));
+        let merge_in_progress = self.git_dir.join("MERGE_HEAD").is_file();
+        let merge_message = if merge_in_progress {
+            self.merge_message()
+        } else {
+            None
+        };
         Ok(RepositorySnapshot {
             head,
             statuses,
-            merge_in_progress: self.git_dir.join("MERGE_HEAD").is_file(),
+            merge_in_progress,
             upstream,
+            merge_message,
         })
+    }
+
+    fn merge_message(&self) -> Option<String> {
+        let message = std::fs::read_to_string(self.git_dir.join("MERGE_MSG")).ok()?;
+        let message = message
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = message.trim();
+        (!message.is_empty()).then(|| message.to_owned())
+    }
+
+    /// Resolves a conflicted path with one side's version and marks it resolved. If that
+    /// side deleted the file, the resolution deletes it too.
+    pub fn resolve_conflict(&self, path: impl AsRef<Path>, side: ConflictSide) -> io::Result<()> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let stages = self.unmerged_stages(path)?;
+        if stages.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file has no unresolved conflict",
+            ));
+        }
+        let (stage, flag) = match side {
+            ConflictSide::Ours => (b'2', "--ours"),
+            ConflictSide::Theirs => (b'3', "--theirs"),
+        };
+        if stages.contains(&stage) {
+            let output = git_command()
+                .args(["checkout", flag, "--"])
+                .arg(path)
+                .current_dir(&self.root)
+                .output()?;
+            checked_output(output, "check out conflict version")?;
+            self.git_path_operation("add", path)
+        } else {
+            let output = git_command()
+                .args(["rm", "--quiet", "--"])
+                .arg(path)
+                .current_dir(&self.root)
+                .output()?;
+            checked_output(output, "resolve conflict by deletion").map(|_| ())
+        }
+    }
+
+    /// Returns the index stage numbers (`b'1'` base, `b'2'` ours, `b'3'` theirs) present for
+    /// an unmerged path.
+    fn unmerged_stages(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let output = git_command()
+            .args(["ls-files", "--unmerged", "-z", "--"])
+            .arg(path)
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "list conflict stages")?;
+        let mut stages = Vec::new();
+        for record in output.stdout.split(|byte| *byte == 0) {
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            if path_from_git_bytes(&record[tab + 1..])? != path {
+                continue;
+            }
+            if let Some(stage) = record[..tab].rsplit(|byte| *byte == b' ').next() {
+                stages.extend_from_slice(stage);
+            }
+        }
+        Ok(stages)
+    }
+
+    /// Whether the working-tree file still contains Git conflict markers.
+    pub fn has_conflict_markers(&self, path: impl AsRef<Path>) -> io::Result<bool> {
+        validate_repo_relative(path.as_ref())?;
+        let file = self.root.join(path);
+        if !file.is_file() {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(file)?;
+        Ok(bytes
+            .split(|byte| *byte == b'\n')
+            .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> ")))
     }
 
     pub fn remotes(&self) -> io::Result<Vec<String>> {
@@ -2244,6 +2351,77 @@ mod tests {
         let (_, _, gone) =
             parse_status_v2(b"# branch.head main\0# branch.upstream origin/main\0").unwrap();
         assert!(gone.unwrap().gone);
+    }
+
+    #[test]
+    fn resolves_content_and_delete_conflicts_and_detects_markers() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("shared.txt"), "base\n").unwrap();
+        fs::write(temp.path.join("gone.txt"), "base\n").unwrap();
+        temp.git(["add", "shared.txt", "gone.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let current_branch = repository.head_label().unwrap();
+        temp.git(["switch", "-q", "-c", "feature"]);
+        fs::write(temp.path.join("shared.txt"), "feature version\n").unwrap();
+        temp.git(["rm", "-q", "gone.txt"]);
+        temp.git(["commit", "-qam", "feature update"]);
+        temp.git(["switch", "-q", &current_branch]);
+        fs::write(temp.path.join("shared.txt"), "main version\n").unwrap();
+        fs::write(temp.path.join("gone.txt"), "main change\n").unwrap();
+        temp.git(["commit", "-qam", "main update"]);
+
+        assert_eq!(
+            repository.merge_branch("feature").unwrap(),
+            MergeResult::Conflicts
+        );
+        let snapshot = repository.snapshot().unwrap();
+        assert_eq!(snapshot.statuses.len(), 2);
+        assert!(
+            snapshot
+                .statuses
+                .iter()
+                .all(|status| status.is_unmerged() && status.is_unstaged() && !status.is_staged())
+        );
+        assert!(
+            snapshot
+                .merge_message
+                .unwrap()
+                .starts_with("Merge branch 'feature'")
+        );
+        assert!(repository.has_conflict_markers("shared.txt").unwrap());
+        assert!(!repository.has_conflict_markers("gone.txt").unwrap());
+
+        repository
+            .resolve_conflict("shared.txt", ConflictSide::Theirs)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("shared.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "feature version\n"
+        );
+        repository
+            .resolve_conflict("gone.txt", ConflictSide::Theirs)
+            .unwrap();
+        assert!(!temp.path.join("gone.txt").exists());
+        assert!(
+            repository
+                .resolve_conflict("shared.txt", ConflictSide::Ours)
+                .is_err()
+        );
+        let statuses = repository.snapshot().unwrap().statuses;
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.is_staged() && !status.is_unmerged())
+        );
+
+        repository.commit("Merge feature", false).unwrap();
+        assert!(!repository.merge_in_progress().unwrap());
+        assert!(repository.snapshot().unwrap().merge_message.is_none());
     }
 
     struct TempRepository {
