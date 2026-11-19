@@ -4470,6 +4470,10 @@ proc trace_commit_type {varname args} {
 		append txt "   " [mc "Author:"] " " \
 			[dict get $commit_author name] \
 			" <[dict get $commit_author email]>"
+		lassign [dict get $commit_author date] timestamp timezone
+		append txt "   " [mc "Date:"] " " \
+			[clock format $timestamp -timezone $timezone \
+				-format {%Y-%m-%d %H:%M:%S}] " " $timezone
 	}
 	$ui_coml conf -text $txt
 }
