@@ -7,13 +7,19 @@ edition = "2024"
 path = "src/lib.rs"
 
 [features]
-egui-ui = ["dep:eframe"]
+egui-ui = ["dep:eframe", "dep:rfd", "dep:fontique"]
 
 [dependencies]
 eframe = { version = "0.37", optional = true }
+encoding_rs = "0.8"
 html2text = "0.17"
+rfd = { version = "0.16", optional = true }
+fontique = { version = "0.11", optional = true, features = ["system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_Xps", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [[bin]]
 name = "git-gui-rust"

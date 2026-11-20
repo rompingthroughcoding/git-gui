@@ -1,12 +1,28 @@
-use std::ffi::OsStr;
-use std::io::{self, Write};
+use encoding_rs::{Encoding, UTF_8};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::Child;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 /// Creates a command for a console program that opens no console window when the
 /// caller is a Windows GUI-subsystem process.
 pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
+    #[cfg(test)]
+    if command.get_program() == std::ffi::OsStr::new("git") {
+        command
+            .env("GIT_CONFIG_GLOBAL", test_git_config_path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "0")
+            .env_remove("GIT_CONFIG");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -16,8 +32,491 @@ pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+#[cfg(test)]
+fn test_git_config_path() -> &'static Path {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let directory =
+            std::env::temp_dir().join(format!("git-gui-rust-test-config-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("could not create isolated Git config directory");
+        directory.join("global.gitconfig")
+    })
+}
+
 fn git_command() -> Command {
     background_command("git")
+}
+
+/// Runs `git config <args>` in `root`, or in the current directory when `root` is `None`.
+///
+/// Plain reads (`--get`, `--get-all` or `--get-regexp`, optionally with one scope,
+/// `--null` or `--type=bool`) are answered from a cached `git config --list` snapshot,
+/// like Git GUI's `load_config`, instead of starting one Git process per setting. The
+/// output matches what Git would print. A snapshot is reloaded when any of its
+/// configuration files changes. Every other invocation runs Git, and writes made
+/// through this function discard the cached snapshots.
+pub fn git_config_output(root: Option<&Path>, args: &[&str]) -> io::Result<Output> {
+    if let Some(query) = config_cache::ConfigQuery::parse(args)
+        && let Some(output) = config_cache::answer(root, &query)
+    {
+        return Ok(output);
+    }
+    let mut command = git_command();
+    command.arg("config").args(args);
+    if let Some(root) = root {
+        command.current_dir(root);
+    }
+    let output = command.output();
+    if !config_cache::is_read(args) {
+        config_cache::invalidate();
+    }
+    output
+}
+
+mod config_cache {
+    use super::git_command;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{ExitStatus, Output};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::SystemTime;
+
+    enum Action<'a> {
+        Get(&'a str),
+        GetAll(&'a str),
+        GetRegexp(&'a str),
+    }
+
+    pub(super) struct ConfigQuery<'a> {
+        scope: Option<&'static str>,
+        null: bool,
+        boolean: bool,
+        path: bool,
+        action: Action<'a>,
+    }
+
+    impl<'a> ConfigQuery<'a> {
+        pub(super) fn parse(args: &[&'a str]) -> Option<Self> {
+            let mut scope = None;
+            let mut null = false;
+            let mut boolean = false;
+            let mut path = false;
+            let mut action = None;
+            let mut args = args.iter();
+            while let Some(&arg) = args.next() {
+                match arg {
+                    "--local" if scope.is_none() => scope = Some("local"),
+                    "--global" if scope.is_none() => scope = Some("global"),
+                    "--system" if scope.is_none() => scope = Some("system"),
+                    "--null" | "-z" => null = true,
+                    "--type=bool" | "--bool" => boolean = true,
+                    "--type=path" | "--path" => path = true,
+                    "--get" | "--get-all" | "--get-regexp" if action.is_none() => {
+                        let name = *args.next()?;
+                        action = Some(match arg {
+                            "--get" => Action::Get(name),
+                            "--get-all" => Action::GetAll(name),
+                            _ => Action::GetRegexp(name),
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            let action = action?;
+            if ((boolean || path) && matches!(action, Action::GetRegexp(_))) || (boolean && path) {
+                return None;
+            }
+            Some(Self {
+                scope,
+                null,
+                boolean,
+                path,
+                action,
+            })
+        }
+    }
+
+    pub(super) fn is_read(args: &[&str]) -> bool {
+        args.iter().any(|arg| {
+            matches!(
+                *arg,
+                "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l"
+            )
+        })
+    }
+
+    struct Entry {
+        scope: String,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    }
+
+    type FileStamp = Option<(SystemTime, u64)>;
+
+    struct Snapshot {
+        entries: Vec<Entry>,
+        files: Vec<(PathBuf, FileStamp)>,
+    }
+
+    impl Snapshot {
+        fn is_current(&self) -> bool {
+            self.files
+                .iter()
+                .all(|(path, stamp)| file_stamp(path) == *stamp)
+        }
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        generation: u64,
+        snapshots: HashMap<(Option<PathBuf>, bool), Arc<Snapshot>>,
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    pub(super) fn invalidate() {
+        let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache.generation += 1;
+        cache.snapshots.clear();
+    }
+
+    fn file_stamp(path: &Path) -> FileStamp {
+        let metadata = fs::metadata(path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    #[cfg(test)]
+    fn global_config_candidates() -> Vec<PathBuf> {
+        vec![super::test_git_config_path().to_path_buf()]
+    }
+
+    /// Global files that may appear later and must then invalidate a snapshot.
+    #[cfg(not(test))]
+    fn global_config_candidates() -> Vec<PathBuf> {
+        if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+            return vec![PathBuf::from(path)];
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".config")));
+        home.map(|home| home.join(".gitconfig"))
+            .into_iter()
+            .chain(xdg.map(|xdg| xdg.join("git").join("config")))
+            .collect()
+    }
+
+    fn load(root: Option<&Path>, includes: bool) -> Option<Snapshot> {
+        let mut command = git_command();
+        command.args([
+            "config",
+            "--list",
+            "--null",
+            "--show-scope",
+            "--show-origin",
+        ]);
+        if !includes {
+            command.arg("--no-includes");
+        }
+        if let Some(root) = root {
+            command.current_dir(root);
+        }
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let base = match root {
+            Some(root) => root.to_path_buf(),
+            None => std::env::current_dir().ok()?,
+        };
+        let mut files = global_config_candidates();
+        let mut entries = Vec::new();
+        let mut fields = output.stdout.split(|byte| *byte == 0);
+        while let Some(scope) = fields.next().filter(|scope| !scope.is_empty()) {
+            let origin = fields.next()?;
+            let pair = fields.next()?;
+            if let Some(path) = origin.strip_prefix(b"file:") {
+                let path = base.join(std::str::from_utf8(path).ok()?);
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+            let (key, value) = match pair.iter().position(|byte| *byte == b'\n') {
+                Some(index) => (pair[..index].to_vec(), Some(pair[index + 1..].to_vec())),
+                None => (pair.to_vec(), None),
+            };
+            entries.push(Entry {
+                scope: String::from_utf8_lossy(scope).into_owned(),
+                key,
+                value,
+            });
+        }
+        let files = files
+            .into_iter()
+            .map(|path| {
+                let stamp = file_stamp(&path);
+                (path, stamp)
+            })
+            .collect();
+        Some(Snapshot { entries, files })
+    }
+
+    fn snapshot(root: Option<&Path>, includes: bool) -> Option<Arc<Snapshot>> {
+        let key = (root.map(Path::to_path_buf), includes);
+        let generation = {
+            let cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(snapshot) = cache.snapshots.get(&key)
+                && snapshot.is_current()
+            {
+                return Some(Arc::clone(snapshot));
+            }
+            cache.generation
+        };
+        let snapshot = Arc::new(load(root, includes)?);
+        let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
+        // A write that finished while loading may not be reflected in this snapshot.
+        if cache.generation == generation {
+            cache.snapshots.insert(key, Arc::clone(&snapshot));
+        }
+        Some(snapshot)
+    }
+
+    pub(super) fn answer(root: Option<&Path>, query: &ConfigQuery) -> Option<Output> {
+        // Scoped reads ignore include.path, as `git config --local` and friends do.
+        let snapshot = snapshot(root, query.scope.is_none())?;
+        if let Some(scope) = query.scope
+            && !snapshot.entries.iter().any(|entry| entry.scope == scope)
+            && scope == "local"
+        {
+            // Outside a repository Git reports an error rather than a missing key.
+            return None;
+        }
+        let in_scope = |entry: &&Entry| query.scope.is_none_or(|scope| entry.scope == scope);
+        let terminator = if query.null { b'\0' } else { b'\n' };
+        let mut stdout = Vec::new();
+        match query.action {
+            Action::Get(key) | Action::GetAll(key) => {
+                let key = canonical_key(key)?;
+                let mut matches: Vec<&Entry> = snapshot
+                    .entries
+                    .iter()
+                    .filter(in_scope)
+                    .filter(|entry| entry.key == key)
+                    .collect();
+                if matches!(query.action, Action::Get(_)) && matches.len() > 1 {
+                    matches.drain(..matches.len() - 1);
+                }
+                for entry in matches {
+                    if query.boolean {
+                        let value = parse_bool(entry.value.as_deref())?;
+                        stdout.extend_from_slice(if value { b"true" } else { b"false" });
+                    } else if query.path {
+                        // Git expands `~` and `%(prefix)` paths and rejects missing values.
+                        let value = entry.value.as_deref()?;
+                        if matches!(value.first(), Some(b'~' | b'%' | b'/' | b'\\')) {
+                            return None;
+                        }
+                        stdout.extend_from_slice(value);
+                    } else {
+                        stdout.extend_from_slice(entry.value.as_deref().unwrap_or_default());
+                    }
+                    stdout.push(terminator);
+                }
+            }
+            Action::GetRegexp(pattern) => {
+                let pattern = KeyPattern::parse(pattern)?;
+                for entry in snapshot
+                    .entries
+                    .iter()
+                    .filter(in_scope)
+                    .filter(|entry| pattern.is_match(&entry.key))
+                {
+                    stdout.extend_from_slice(&entry.key);
+                    if let Some(value) = &entry.value {
+                        stdout.push(if query.null { b'\n' } else { b' ' });
+                        stdout.extend_from_slice(value);
+                    }
+                    stdout.push(terminator);
+                }
+            }
+        }
+        let code = if stdout.is_empty() { 1 } else { 0 };
+        Some(Output {
+            status: exit_status(code),
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
+    /// Git's canonical key form: section and variable names are case-insensitive,
+    /// subsection names are not. Unusual keys return `None` so Git reports them.
+    fn canonical_key(key: &str) -> Option<Vec<u8>> {
+        let bytes = key.as_bytes();
+        let first = bytes.iter().position(|byte| *byte == b'.')?;
+        let last = bytes.iter().rposition(|byte| *byte == b'.')?;
+        let section = &bytes[..first];
+        let name = &bytes[last + 1..];
+        let valid_name_byte = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
+        if section.is_empty()
+            || !section.iter().all(valid_name_byte)
+            || !name.first().is_some_and(u8::is_ascii_alphabetic)
+            || !name.iter().all(valid_name_byte)
+            || bytes[first..=last].contains(&b'\n')
+        {
+            return None;
+        }
+        let mut canonical = section.to_ascii_lowercase();
+        canonical.extend_from_slice(&bytes[first..=last]);
+        canonical.extend(name.iter().map(u8::to_ascii_lowercase));
+        Some(canonical)
+    }
+
+    /// Git's boolean rules. Values Git would reject return `None` so Git reports them.
+    fn parse_bool(value: Option<&[u8]>) -> Option<bool> {
+        let Some(value) = value else {
+            return Some(true);
+        };
+        let value = value.to_ascii_lowercase();
+        match value.as_slice() {
+            b"" | b"false" | b"no" | b"off" => Some(false),
+            b"true" | b"yes" | b"on" => Some(true),
+            _ => {
+                let digits = value.strip_prefix(b"-").unwrap_or(&value);
+                let digits = digits
+                    .strip_suffix(b"k")
+                    .or_else(|| digits.strip_suffix(b"m"))
+                    .or_else(|| digits.strip_suffix(b"g"))
+                    .unwrap_or(digits);
+                if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                Some(digits.iter().any(|digit| *digit != b'0'))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PatternToken {
+        byte: Option<u8>,
+        repeat: bool,
+    }
+
+    /// The subset of POSIX extended regular expressions used for key lookups:
+    /// literals, escapes, `.`, `*`, and `^`/`$` anchors.
+    struct KeyPattern {
+        tokens: Vec<PatternToken>,
+        anchored_start: bool,
+        anchored_end: bool,
+    }
+
+    impl KeyPattern {
+        fn parse(pattern: &str) -> Option<Self> {
+            // Git lowercases the regexp up to its first and after its last dot.
+            let mut bytes = pattern.as_bytes().to_vec();
+            let first = bytes.iter().position(|byte| *byte == b'.');
+            let last = bytes.iter().rposition(|byte| *byte == b'.');
+            let length = bytes.len();
+            bytes[..first.unwrap_or(length)].make_ascii_lowercase();
+            if let Some(last) = last {
+                bytes[last + 1..].make_ascii_lowercase();
+            }
+            let mut body = bytes.as_slice();
+            let anchored_start = body.first() == Some(&b'^');
+            if anchored_start {
+                body = &body[1..];
+            }
+            let anchored_end = body.last() == Some(&b'$') && !body.ends_with(b"\\$");
+            if anchored_end {
+                body = &body[..body.len() - 1];
+            }
+            let mut tokens: Vec<PatternToken> = Vec::new();
+            let mut index = 0;
+            while index < body.len() {
+                let byte = body[index];
+                index += 1;
+                match byte {
+                    b'\\' => {
+                        let escaped = *body.get(index)?;
+                        if escaped.is_ascii_alphanumeric() {
+                            return None;
+                        }
+                        index += 1;
+                        tokens.push(PatternToken {
+                            byte: Some(escaped),
+                            repeat: false,
+                        });
+                    }
+                    b'.' => tokens.push(PatternToken {
+                        byte: None,
+                        repeat: false,
+                    }),
+                    b'*' => {
+                        let token = tokens.last_mut().filter(|token| !token.repeat)?;
+                        token.repeat = true;
+                    }
+                    b'^' | b'$' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b'+' | b'?' => {
+                        return None;
+                    }
+                    _ => tokens.push(PatternToken {
+                        byte: Some(byte),
+                        repeat: false,
+                    }),
+                }
+            }
+            Some(Self {
+                tokens,
+                anchored_start,
+                anchored_end,
+            })
+        }
+
+        fn is_match(&self, text: &[u8]) -> bool {
+            if self.anchored_start {
+                self.matches_here(&self.tokens, text)
+            } else {
+                (0..=text.len()).any(|start| self.matches_here(&self.tokens, &text[start..]))
+            }
+        }
+
+        fn matches_here(&self, tokens: &[PatternToken], text: &[u8]) -> bool {
+            let Some((token, rest)) = tokens.split_first() else {
+                return !self.anchored_end || text.is_empty();
+            };
+            let accepts = |byte: u8| token.byte.is_none_or(|expected| expected == byte);
+            if !token.repeat {
+                return text.first().is_some_and(|byte| accepts(*byte))
+                    && self.matches_here(rest, &text[1..]);
+            }
+            let mut length = 0;
+            while length < text.len() && accepts(text[length]) {
+                length += 1;
+            }
+            (0..=length)
+                .rev()
+                .any(|taken| self.matches_here(rest, &text[taken..]))
+        }
+    }
+
+    fn exit_status(code: i32) -> ExitStatus {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        }
+    }
 }
 
 /// A Git command for network operations; there is no terminal to answer credential prompts.
@@ -27,11 +526,307 @@ fn network_git_command() -> Command {
     command
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_process_tree(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // The command starts its own process group so helpers are stopped with Git.
+        if unsafe { kill(-(child.id() as i32), 9) } != 0 {
+            let error = io::Error::last_os_error();
+            if child.try_wait()?.is_none() {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    child.kill()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+mod process_job {
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub(super) struct ProcessJob(OwnedHandle);
+
+    impl ProcessJob {
+        pub(super) fn new() -> io::Result<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Self(OwnedHandle::from_raw_handle(handle));
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job.0.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub(super) fn attach_and_resume(&self, child: &Child) -> io::Result<()> {
+            unsafe {
+                if AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Git starts suspended, so it cannot launch helpers outside this job.
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                let snapshot = OwnedHandle::from_raw_handle(snapshot);
+                let mut entry: THREADENTRY32 = zeroed();
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+                let mut resumed = false;
+                while found != 0 {
+                    if entry.th32OwnerProcessID == child.id() {
+                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if thread.is_null() {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let thread = OwnedHandle::from_raw_handle(thread);
+                        if ResumeThread(thread.as_raw_handle()) == u32::MAX {
+                            return Err(io::Error::last_os_error());
+                        }
+                        resumed = true;
+                    }
+                    found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+                }
+                if resumed {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("could not find the suspended Git thread"))
+                }
+            }
+        }
+
+        pub(super) fn stop(&self) -> io::Result<()> {
+            if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cancellable_output(
+    command: &mut Command,
+    cancellation: &CancellationToken,
+) -> io::Result<Output> {
+    if cancellation.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Git operation cancelled before starting",
+        ));
+    }
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        process_job::ProcessJob::new()?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    #[cfg(windows)]
+    if let Err(error) = job.attach_and_resume(&child) {
+        child.kill()?;
+        child.wait()?;
+        return Err(error);
+    }
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let read_output = |reader: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map(|_| bytes)
+    };
+    thread::scope(|scope| {
+        let stdout_reader = scope.spawn(|| read_output(&mut stdout));
+        let stderr_reader = scope.spawn(|| read_output(&mut stderr));
+        let mut cancelled = false;
+        let mut stop_error = None;
+        let mut status = None;
+        let status = loop {
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            if let Some(status) = status {
+                if stdout_reader.is_finished() && stderr_reader.is_finished() {
+                    break status;
+                }
+            }
+            if !cancelled && cancellation.is_cancelled() {
+                cancelled = true;
+                #[cfg(windows)]
+                {
+                    stop_error = job.stop().err();
+                }
+                #[cfg(not(windows))]
+                {
+                    stop_error = stop_process_tree(&mut child).err();
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let stdout = stdout_reader
+            .join()
+            .map_err(|_| io::Error::other("Git stdout reader stopped"))??;
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| io::Error::other("Git stderr reader stopped"))??;
+        // Keep the worker occupied until Git and its output readers have exited,
+        // even if termination failed, so another mutation cannot race it.
+        if let Some(error) = stop_error {
+            return Err(error);
+        }
+        if cancelled {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git operation cancelled",
+            ));
+        }
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct FileStatus {
     pub path: PathBuf,
     pub index_status: char,
     pub worktree_status: char,
+    pub is_submodule: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpellCheckIssue {
+    pub line: usize,
+    pub word: String,
+    pub character_offset: usize,
+    pub suggestions: Vec<String>,
+}
+
+pub fn replace_spelling_issue(
+    message: &str,
+    issue: &SpellCheckIssue,
+    replacement: &str,
+) -> io::Result<String> {
+    let mut lines: Vec<String> = message.split_inclusive('\n').map(str::to_owned).collect();
+    let line = lines.get_mut(issue.line.saturating_sub(1)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "spelling result refers to a missing line",
+        )
+    })?;
+    let content_end = line.trim_end_matches(['\n', '\r']).len();
+    let content = &line[..content_end];
+    let start = content
+        .char_indices()
+        .nth(issue.character_offset.saturating_sub(1))
+        .map(|(index, _)| index)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "spelling result is stale"))?;
+    let end = content
+        .char_indices()
+        .nth(issue.character_offset.saturating_sub(1) + issue.word.chars().count())
+        .map(|(index, _)| index)
+        .unwrap_or(content_end);
+    if start >= end || &content[start..end] != issue.word {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "spelling result is stale",
+        ));
+    }
+    line.replace_range(start..end, replacement);
+    Ok(lines.concat())
+}
+
+pub fn append_signoff(message: &str, identity: &str) -> String {
+    let signoff = format!("Signed-off-by: {identity}");
+    let body = message.trim_end_matches(['\r', '\n']);
+    if body.lines().last() == Some(signoff.as_str()) {
+        return message.to_owned();
+    }
+
+    let mut updated = body.to_owned();
+    if !body.is_empty() {
+        updated.push('\n');
+        let last_line = body.rsplit('\n').next().unwrap_or_default();
+        if !is_message_header(last_line) {
+            updated.push('\n');
+        }
+    }
+    updated.push_str(&signoff);
+    updated
+}
+
+fn is_message_header(line: &str) -> bool {
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    let Some((prefix, suffix)) = name.split_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_uppercase())
+        && prefix
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        && !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|character| character.is_ascii_alphabetic() || character == '-')
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -41,6 +836,112 @@ pub struct CommitSummary {
     pub subject: String,
     pub author: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreeFile {
+    pub path: PathBuf,
+    pub object_id: String,
+    pub commit_id: String,
+    pub is_submodule: bool,
+}
+
+struct UnmergedStage {
+    mode: String,
+    object_id: String,
+    stage: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct RevertUndo {
+    repository: PathBuf,
+    path: PathBuf,
+    patches: Vec<String>,
+    after: RevertFileState,
+}
+
+impl RevertUndo {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RevertFileState {
+    Missing,
+    File(Vec<u8>, std::fs::Permissions),
+    Symlink(PathBuf),
+}
+
+impl RevertFileState {
+    fn read(path: &Path) -> io::Result<Self> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() {
+            std::fs::read_link(path).map(Self::Symlink)
+        } else if metadata.is_file() {
+            Ok(Self::File(std::fs::read(path)?, metadata.permissions()))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "revert undo supports files and symbolic links only",
+            ))
+        }
+    }
+
+    fn restore(&self, path: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "cannot restore a directory as a reverted file",
+                ));
+            }
+            Ok(_) => std::fs::remove_file(path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self {
+            Self::Missing => Ok(()),
+            Self::File(contents, permissions) => {
+                std::fs::write(path, contents)?;
+                std::fs::set_permissions(path, permissions.clone())
+            }
+            #[cfg(unix)]
+            Self::Symlink(target) => std::os::unix::fs::symlink(target, path),
+            #[cfg(windows)]
+            Self::Symlink(target) => std::os::windows::fs::symlink_file(target, path),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlameLine {
+    pub commit_id: String,
+    pub author: String,
+    pub summary: String,
+    pub original_line_number: usize,
+    pub original_path: PathBuf,
+    pub previous: Option<BlameParent>,
+    pub line_number: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlameParent {
+    pub commit_id: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParentBlame {
+    pub commit_id: String,
+    pub path: PathBuf,
+    pub line_number: usize,
+    pub lines: Vec<BlameLine>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -60,6 +961,29 @@ pub struct UpstreamStatus {
     pub behind: usize,
     /// The configured upstream branch no longer exists on the remote.
     pub gone: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuiTool {
+    pub name: String,
+    pub command: String,
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub confirm: bool,
+    pub needs_file: bool,
+    pub no_console: bool,
+    pub no_rescan: bool,
+    pub arg_prompt: Option<String>,
+    pub rev_prompt: Option<String>,
+    pub rev_unmerged: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuiToolConfigScope {
+    pub name: String,
+    pub local: bool,
+    pub global: bool,
+    pub system: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -84,13 +1008,180 @@ pub enum MergeResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiffOptions {
     pub context_lines: u8,
+    pub whole_file: bool,
     pub ignore_whitespace: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuiBehaviorOptions {
+    pub prune_during_fetch: bool,
+    pub trust_modification_time: bool,
+    pub warn_detached_commit: bool,
+    pub diff_context_lines: u8,
+    pub diff_whole_file: bool,
+    pub show_untracked: bool,
+    pub autosize_file_lists: bool,
+    pub textconv: bool,
+    pub user_name: String,
+    pub user_email: String,
+    pub merge_tool: String,
+    pub diff_opts: String,
+    pub browser_command: String,
+    pub new_branch_template: String,
+    pub spelling_dictionary: String,
+    pub commit_message_width: u8,
+    pub merge_summary: bool,
+    pub merge_verbosity: u8,
+    pub merge_diffstat: bool,
+}
+
+/// A Tk-style font from `gui.fontui` or `gui.fontdiff`.
+/// Positive sizes are points and negative sizes are pixels, as in Tk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuiFont {
+    pub family: String,
+    pub size: i16,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl GuiFont {
+    pub fn ui_default() -> Self {
+        Self {
+            family: "Segoe UI".to_owned(),
+            size: 9,
+            bold: false,
+            italic: false,
+        }
+    }
+
+    pub fn diff_default() -> Self {
+        Self {
+            family: "Consolas".to_owned(),
+            size: 10,
+            bold: false,
+            italic: false,
+        }
+    }
+
+    pub fn parse(specification: &str, fallback: Self) -> io::Result<Self> {
+        if specification.trim().is_empty() {
+            return Ok(fallback);
+        }
+        let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+        let mut font = fallback;
+        let mut arguments = parse_tcl_words(specification)
+            .map_err(|error| invalid(format!("invalid font specification: {error}")))?
+            .into_iter();
+        while let Some(option) = arguments.next() {
+            let mut value = || {
+                arguments
+                    .next()
+                    .ok_or_else(|| invalid(format!("font option {option} is missing a value")))
+            };
+            match option.as_str() {
+                "-family" => font.family = value()?,
+                "-size" => {
+                    let raw = value()?;
+                    font.size = raw
+                        .parse::<i16>()
+                        .map_err(|error| invalid(format!("invalid font size '{raw}': {error}")))?;
+                }
+                "-weight" => font.bold = value()?.eq_ignore_ascii_case("bold"),
+                "-slant" => font.italic = value()?.eq_ignore_ascii_case("italic"),
+                other if other.starts_with('-') => {
+                    value()?;
+                }
+                other => return Err(invalid(format!("unexpected font argument '{other}'"))),
+            }
+        }
+        font.validate()?;
+        Ok(font)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if self.family.trim().is_empty() || !(6..=72).contains(&self.size.unsigned_abs()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "font family must be non-empty and size must be between 6 and 72",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn git_config_value(&self) -> String {
+        format!(
+            "-family \"{}\" -size {} -weight {} -slant {} -underline 0 -overstrike 0",
+            self.family.replace('\\', r"\\").replace('"', r#"\""#),
+            self.size,
+            if self.bold { "bold" } else { "normal" },
+            if self.italic { "italic" } else { "roman" },
+        )
+    }
+}
+
+fn parse_tcl_words(value: &str) -> io::Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = false;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+    let mut active = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+        } else if character == '\\' && brace_depth == 0 {
+            escaped = true;
+            active = true;
+        } else if quote {
+            if character == '"' {
+                quote = false;
+            } else {
+                current.push(character);
+            }
+        } else if brace_depth > 0 {
+            match character {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+            if brace_depth > 0 {
+                current.push(character);
+            }
+        } else if character == '"' {
+            quote = true;
+            active = true;
+        } else if character == '{' {
+            brace_depth = 1;
+            active = true;
+        } else if character.is_whitespace() {
+            if active {
+                words.push(std::mem::take(&mut current));
+                active = false;
+            }
+        } else {
+            current.push(character);
+            active = true;
+        }
+    }
+    if escaped || quote || brace_depth > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "incomplete quote, brace, or escape",
+        ));
+    }
+    if active {
+        words.push(current);
+    }
+    Ok(words)
 }
 
 impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             context_lines: 3,
+            whole_file: false,
             ignore_whitespace: false,
         }
     }
@@ -122,43 +1213,702 @@ pub enum ConflictSide {
     Theirs,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloneMode {
+    #[default]
+    Standard,
+    FullCopy,
+    Shared,
+}
+
+#[derive(Clone)]
 pub struct Repository {
     root: PathBuf,
     git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuiWindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuiPaneGeometry {
+    pub file_column: i32,
+    pub staged_height: i32,
 }
 
 impl Repository {
+    pub fn gui_window_geometry(&self) -> io::Result<Option<GuiWindowGeometry>> {
+        let output = git_config_output(Some(&self.root), &["--local", "--get", "gui.geometry"])?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let output = checked_output(output, "read gui.geometry")?;
+        let value = String::from_utf8_lossy(&output.stdout);
+        let first = value
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches(['{', '}']);
+        Ok(Some(Self::parse_gui_window_geometry(first)?))
+    }
+
+    pub fn gui_pane_geometry(&self) -> io::Result<Option<GuiPaneGeometry>> {
+        let output = git_config_output(Some(&self.root), &["--local", "--get", "gui.geometry"])?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let output = checked_output(output, "read gui.geometry panes")?;
+        let value = String::from_utf8_lossy(&output.stdout);
+        let mut values = value.split_whitespace();
+        let _ = values.next();
+        let Some(file_column) = values.next().and_then(|value| value.parse().ok()) else {
+            return Ok(None);
+        };
+        let Some(staged_height) = values.next().and_then(|value| value.parse().ok()) else {
+            return Ok(None);
+        };
+        Ok(Some(GuiPaneGeometry {
+            file_column,
+            staged_height,
+        }))
+    }
+
+    fn parse_gui_window_geometry(value: &str) -> io::Result<GuiWindowGeometry> {
+        let (dimensions, _) = value
+            .split_once(|character: char| matches!(character, '+' | '-'))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry"))?;
+        let (width, height) = dimensions.split_once('x').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid gui.geometry dimensions",
+            )
+        })?;
+        let position = &value[dimensions.len()..];
+        let y_start = position[1..]
+            .find(|character: char| matches!(character, '+' | '-'))
+            .map(|index| index + 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry y"))?;
+        let x = position[..y_start]
+            .trim_start_matches('+')
+            .parse::<i32>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry x"))?;
+        let y = position[y_start..]
+            .trim_start_matches('+')
+            .parse::<i32>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry y"))?;
+        let width = width.parse::<i32>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry width")
+        })?;
+        let height = height.parse::<i32>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid gui.geometry height")
+        })?;
+        if width <= 0 || height <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid gui.geometry",
+            ));
+        }
+        Ok(GuiWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    pub fn gui_window_maximized(&self) -> io::Result<bool> {
+        let output = git_config_output(Some(&self.root), &["--local", "--get", "gui.wmstate"])?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        let output = checked_output(output, "read gui.wmstate")?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim() == "zoomed")
+    }
+
+    pub fn save_gui_window_state(
+        &self,
+        geometry: GuiWindowGeometry,
+        maximized: bool,
+        panes: Option<GuiPaneGeometry>,
+    ) -> io::Result<()> {
+        if geometry.width <= 0 || geometry.height <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "window geometry must have positive dimensions",
+            ));
+        }
+        for (key, value) in [
+            (
+                "gui.geometry",
+                format!(
+                    "{}x{}{}{}{}",
+                    geometry.width,
+                    geometry.height,
+                    if geometry.x >= 0 { "+" } else { "" },
+                    geometry.x,
+                    format!("{}{}", if geometry.y >= 0 { "+" } else { "" }, geometry.y)
+                ) + &panes.map_or_else(String::new, |panes| {
+                    format!(" {} {}", panes.file_column, panes.staged_height)
+                }),
+            ),
+            (
+                "gui.wmstate",
+                if maximized { "zoomed" } else { "normal" }.to_owned(),
+            ),
+        ] {
+            checked_output(
+                git_config_output(Some(&self.root), &["--local", "--replace-all", key, &value])?,
+                "save Git GUI window state",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_commit_draft_backup(&self) -> io::Result<Option<String>> {
+        let message = self.git_dir.join("GITGUI_MSG");
+        let backup = self.git_dir.join("GITGUI_BCK");
+        let mut candidates = [(message, false), (backup, true)];
+        candidates.sort_by_key(|(path, _)| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        });
+        for (path, backup) in candidates.into_iter().rev() {
+            match fs::read_to_string(&path) {
+                Ok(contents) if !contents.trim().is_empty() => {
+                    if backup {
+                        let _ = fs::copy(&path, self.git_dir.join("GITGUI_MSG"));
+                    }
+                    return Ok(Some(contents));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn save_commit_draft_backup(&self, message: &str) -> io::Result<()> {
+        let backup = self.git_dir.join("GITGUI_BCK");
+        let message_path = self.git_dir.join("GITGUI_MSG");
+        if message.trim().is_empty() {
+            for path in [&backup, &message_path] {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(());
+        }
+        if message_path.exists() {
+            fs::copy(&message_path, &backup)?;
+        }
+        fs::write(message_path, message)
+    }
+
+    pub fn gui_behavior_options(&self) -> io::Result<GuiBehaviorOptions> {
+        Ok(GuiBehaviorOptions {
+            prune_during_fetch: self.prune_during_fetch()?,
+            trust_modification_time: self.trust_modification_time()?,
+            warn_detached_commit: self.warn_before_detached_commit()?,
+            diff_context_lines: self.read_u8_config("gui.diffcontext", 3, 99)?,
+            diff_whole_file: self.read_bool_config("gui.diffwholefile", false)?,
+            show_untracked: self.read_bool_config("gui.displayuntracked", true)?,
+            autosize_file_lists: self.autosize_file_lists()?,
+            textconv: self.textconv_enabled()?,
+            user_name: self.config_string("user.name")?.unwrap_or_default(),
+            user_email: self.config_string("user.email")?.unwrap_or_default(),
+            merge_tool: self.config_string("merge.guitool")?.unwrap_or_default(),
+            diff_opts: self.config_string("gui.diffopts")?.unwrap_or_default(),
+            browser_command: self.browser_command()?,
+            new_branch_template: self.new_branch_template()?,
+            spelling_dictionary: self
+                .config_string("gui.spellingdictionary")?
+                .unwrap_or_default(),
+            commit_message_width: self.commit_message_width()?,
+            merge_summary: self.read_bool_config("merge.summary", false)?,
+            merge_verbosity: self.read_u8_config("merge.verbosity", 2, 5)?,
+            merge_diffstat: self.read_bool_config("merge.diffstat", true)?,
+        })
+    }
+
+    pub fn save_gui_behavior_options(&self, options: &GuiBehaviorOptions) -> io::Result<()> {
+        self.save_gui_behavior_options_in_scope(options, "--local")
+    }
+
+    /// Saves the same settings in the user's global Git configuration.
+    pub fn save_global_gui_behavior_options(&self, options: &GuiBehaviorOptions) -> io::Result<()> {
+        self.save_gui_behavior_options_in_scope(options, "--global")
+    }
+
+    /// Reads only global values, using Git GUI's defaults for unset settings.
+    pub fn global_gui_behavior_options(&self) -> io::Result<GuiBehaviorOptions> {
+        Ok(GuiBehaviorOptions {
+            prune_during_fetch: self.global_bool("gui.pruneduringfetch", false)?,
+            trust_modification_time: self.global_bool("gui.trustmtime", false)?,
+            warn_detached_commit: self.global_bool("gui.warndetachedcommit", true)?,
+            diff_context_lines: self.global_u8("gui.diffcontext", 3, 99)?,
+            diff_whole_file: self.global_bool("gui.diffwholefile", false)?,
+            show_untracked: self.global_bool("gui.displayuntracked", true)?,
+            autosize_file_lists: self.global_bool("gui.autosizefilelists", true)?,
+            textconv: self.global_bool("gui.textconv", true)?,
+            user_name: self.global_string("user.name")?.unwrap_or_default(),
+            user_email: self.global_string("user.email")?.unwrap_or_default(),
+            merge_tool: self.global_string("merge.guitool")?.unwrap_or_default(),
+            diff_opts: self.global_string("gui.diffopts")?.unwrap_or_default(),
+            browser_command: self.global_string("gui.browser")?.unwrap_or_default(),
+            new_branch_template: self
+                .global_string("gui.newbranchtemplate")?
+                .unwrap_or_default(),
+            spelling_dictionary: self
+                .global_string("gui.spellingdictionary")?
+                .unwrap_or_default(),
+            commit_message_width: self.global_u8("gui.commitmsgwidth", 75, 99)?,
+            merge_summary: self.global_bool("merge.summary", false)?,
+            merge_verbosity: self.global_u8("merge.verbosity", 2, 5)?,
+            merge_diffstat: self.global_bool("merge.diffstat", true)?,
+        })
+    }
+
+    fn global_string(&self, key: &str) -> io::Result<Option<String>> {
+        let output = git_config_output(Some(&self.root), &["--global", "--get", key])?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        checked_output(output, &format!("read global {key}"))
+            .map(|output| Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
+    fn global_bool(&self, key: &str, default: bool) -> io::Result<bool> {
+        match self.global_string(key)? {
+            None => Ok(default),
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Ok(true),
+                "false" | "no" | "off" | "0" => Ok(false),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid global {key} boolean '{value}'"),
+                )),
+            },
+        }
+    }
+
+    fn global_u8(&self, key: &str, default: u8, maximum: u8) -> io::Result<u8> {
+        let Some(raw) = self.global_string(key)? else {
+            return Ok(default);
+        };
+        let value = raw.parse::<u8>().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid global {key} value '{raw}': {error}"),
+            )
+        })?;
+        if value > maximum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("global {key} must be between 0 and {maximum}, got {value}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Reads `gui.fontui` and `gui.fontdiff`; Git GUI keeps fonts in global config.
+    pub fn gui_fonts(&self) -> io::Result<(GuiFont, GuiFont)> {
+        let read = |key: &str, fallback: GuiFont| match self.global_string(key)? {
+            Some(value) => GuiFont::parse(&value, fallback)
+                .map_err(|error| io::Error::new(error.kind(), format!("{key}: {error}"))),
+            None => Ok(fallback),
+        };
+        Ok((
+            read("gui.fontui", GuiFont::ui_default())?,
+            read("gui.fontdiff", GuiFont::diff_default())?,
+        ))
+    }
+
+    pub fn save_gui_fonts(&self, ui: &GuiFont, diff: &GuiFont) -> io::Result<()> {
+        ui.validate()?;
+        diff.validate()?;
+        for (key, font) in [("gui.fontui", ui), ("gui.fontdiff", diff)] {
+            checked_output(
+                git_command()
+                    .args(["config", "--global", "--replace-all", key])
+                    .arg(font.git_config_value())
+                    .current_dir(&self.root)
+                    .output()?,
+                &format!("write global {key}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn save_gui_behavior_options_in_scope(
+        &self,
+        options: &GuiBehaviorOptions,
+        scope: &str,
+    ) -> io::Result<()> {
+        if options.diff_context_lines > 99 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gui.diffcontext must be between 0 and 99",
+            ));
+        }
+        for (key, value) in [
+            (
+                "gui.pruneduringfetch",
+                options.prune_during_fetch.to_string(),
+            ),
+            (
+                "gui.trustmtime",
+                options.trust_modification_time.to_string(),
+            ),
+            (
+                "gui.warndetachedcommit",
+                options.warn_detached_commit.to_string(),
+            ),
+            ("gui.diffcontext", options.diff_context_lines.to_string()),
+            ("gui.diffwholefile", options.diff_whole_file.to_string()),
+            ("gui.displayuntracked", options.show_untracked.to_string()),
+            (
+                "gui.autosizefilelists",
+                options.autosize_file_lists.to_string(),
+            ),
+            ("gui.textconv", options.textconv.to_string()),
+            ("merge.summary", options.merge_summary.to_string()),
+            ("merge.diffstat", options.merge_diffstat.to_string()),
+        ] {
+            checked_output(
+                git_config_output(Some(&self.root), &[scope, "--replace-all", key, &value])?,
+                "write repository GUI behavior option",
+            )?;
+        }
+        for (key, value) in [
+            ("user.name", options.user_name.trim()),
+            ("user.email", options.user_email.trim()),
+            ("merge.guitool", options.merge_tool.trim()),
+            ("gui.diffopts", options.diff_opts.trim()),
+            ("gui.browser", options.browser_command.trim()),
+            ("gui.newbranchtemplate", options.new_branch_template.trim()),
+            ("gui.spellingdictionary", options.spelling_dictionary.trim()),
+        ] {
+            let mut command = git_command();
+            command.args(["config", scope]);
+            if value.is_empty() {
+                command.args(["--unset-all", key]);
+            } else {
+                command.args(["--replace-all", key, value]);
+            }
+            let output = command.current_dir(&self.root).output()?;
+            if !output.status.success() && output.status.code() != Some(5) {
+                return Err(io::Error::other(format!(
+                    "write repository GUI option '{key}': {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        if !(1..=5).contains(&options.merge_verbosity) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "merge.verbosity must be between 1 and 5",
+            ));
+        }
+        if options.commit_message_width > 99 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gui.commitmsgwidth must be between 0 and 99",
+            ));
+        }
+        for (key, value) in [
+            ("merge.verbosity", options.merge_verbosity.to_string()),
+            (
+                "gui.commitmsgwidth",
+                options.commit_message_width.to_string(),
+            ),
+        ] {
+            checked_output(
+                git_config_output(Some(&self.root), &[scope, "--replace-all", key, &value])?,
+                &format!("write {key}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn config_string(&self, key: &str) -> io::Result<Option<String>> {
+        let output = git_config_output(Some(&self.root), &["--local", "--get", key])?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        checked_output(output, &format!("read local {key}"))
+            .map(|output| Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
+    pub fn diff_options(&self) -> io::Result<DiffOptions> {
+        let options = self.gui_behavior_options()?;
+        Ok(DiffOptions {
+            context_lines: options.diff_context_lines,
+            whole_file: options.diff_whole_file,
+            ignore_whitespace: false,
+        })
+    }
+
+    fn read_bool_config(&self, key: &str, default: bool) -> io::Result<bool> {
+        let output = git_config_output(Some(&self.root), &["--type=bool", "--get", key])?;
+        if output.status.code() == Some(1) {
+            return Ok(default);
+        }
+        let output = checked_output(output, &format!("read {key}"))?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Git returned an invalid {key} boolean"),
+            )),
+        }
+    }
+
+    fn read_u8_config(&self, key: &str, default: u8, maximum: u8) -> io::Result<u8> {
+        let output = git_config_output(Some(&self.root), &["--get", key])?;
+        if output.status.code() == Some(1) {
+            return Ok(default);
+        }
+        let output = checked_output(output, &format!("read {key}"))?;
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let value = raw.trim().parse::<u8>().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid {key} value '{}': {error}", raw.trim()),
+            )
+        })?;
+        if value > maximum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{key} must be between 0 and {maximum}, got {value}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn rename_branch(&self, old_name: &str, new_name: &str) -> io::Result<()> {
+        let old_name = old_name.trim();
+        let new_name = new_name.trim();
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "branch name must not be empty",
+            ));
+        }
+        checked_output(
+            git_command()
+                .args(["check-ref-format", "--branch", new_name])
+                .current_dir(&self.root)
+                .output()?,
+            "validate branch name",
+        )?;
+        checked_output(
+            git_command()
+                .args(["branch", "-m", "--", old_name, new_name])
+                .current_dir(&self.root)
+                .output()?,
+            "rename branch",
+        )
+        .map(|_| ())
+    }
+
+    pub fn count_objects(&self) -> io::Result<String> {
+        checked_output(
+            git_command()
+                .args(["count-objects", "-v"])
+                .current_dir(&self.root)
+                .output()?,
+            "read database statistics",
+        )
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    pub fn compress_database(&self) -> io::Result<String> {
+        for args in [
+            &["pack-refs", "--prune"][..],
+            &["reflog", "expire", "--all"][..],
+            &["repack", "-a", "-d", "-l"][..],
+            &["rerere", "gc"][..],
+        ] {
+            checked_output(
+                git_command().args(args).current_dir(&self.root).output()?,
+                "compress object database",
+            )?;
+        }
+        Ok(self.count_objects()?)
+    }
+
+    pub fn verify_database(&self) -> io::Result<String> {
+        checked_output(
+            git_command()
+                .args(["fsck", "--full", "--cache", "--strict"])
+                .current_dir(&self.root)
+                .output()?,
+            "verify object database",
+        )
+        .map(|output| {
+            let mut text = String::new();
+            if !output.stdout.is_empty() {
+                text.push_str(&String::from_utf8_lossy(&output.stdout));
+            }
+            if !output.stderr.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            if text.trim().is_empty() {
+                "Object database verified successfully.".to_owned()
+            } else {
+                text
+            }
+        })
+    }
+
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "repository directory must be an absolute path",
+            ));
+        }
+        if path.join(".git").try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the directory already contains a Git repository",
+            ));
+        }
+        let output = git_command().arg("init").arg("--").arg(path).output()?;
+        checked_output(output, "create repository")?;
+        Self::open(path)
+    }
+
+    pub fn clone_from(
+        source: &str,
+        path: impl AsRef<Path>,
+        mode: CloneMode,
+        recursive: bool,
+        cancellation: &CancellationToken,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
+        if source.trim().is_empty() || !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "clone requires a source and an absolute destination path",
+            ));
+        }
+        let mut command = network_git_command();
+        command.arg("clone");
+        match mode {
+            CloneMode::Standard => {}
+            CloneMode::FullCopy => {
+                command.args(["--no-hardlinks", "--no-local"]);
+            }
+            CloneMode::Shared => {
+                if !Path::new(source).is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Shared clone requires a local repository directory",
+                    ));
+                }
+                command.arg("--shared");
+            }
+        }
+        if recursive {
+            command.arg("--recurse-submodules");
+        }
+        command.arg("--").arg(source).arg(path);
+        let output = cancellable_output(&mut command, cancellation)?;
+        checked_output(output, "clone repository")?;
+        Self::open(path)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let output = git_command()
-            .args(["rev-parse", "--show-toplevel", "--absolute-git-dir"])
+            .args([
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ])
             .current_dir(path)
             .output()?;
         let output = checked_output(output, "locate repository")?;
         let path_output = String::from_utf8_lossy(&output.stdout);
         let paths: Vec<&str> = path_output.lines().collect();
-        if paths.len() < 2 {
+        if paths.len() < 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Git did not return repository and git directory paths",
+                "Git did not return repository, git directory, and common directory paths",
             ));
         }
         let root = PathBuf::from(paths[0]);
         let git_dir = PathBuf::from(paths[1]);
+        let common_dir = std::fs::canonicalize(paths[2])?;
 
-        Ok(Self { root, git_dir })
+        Ok(Self {
+            root,
+            git_dir,
+            common_dir,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    pub fn open_submodule(&self, path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let root = self.root.join(path);
+        if !root.join(".git").try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Submodule '{}' is not initialized; initialize it with Git before opening it.",
+                    path.display()
+                ),
+            ));
+        }
+        let repository = Self::open(&root)?;
+        if std::fs::canonicalize(repository.root())? != std::fs::canonicalize(&root)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "submodule path is not a repository root",
+            ));
+        }
+        Ok(repository)
+    }
+
     pub fn head_label(&self) -> io::Result<String> {
         let branch = git_command()
-            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .args(["symbolic-ref", "--quiet", "HEAD"])
             .current_dir(&self.root)
             .output()?;
         if branch.status.success() {
-            return Ok(String::from_utf8_lossy(&branch.stdout).trim().to_owned());
+            return Ok(String::from_utf8_lossy(&branch.stdout)
+                .trim()
+                .strip_prefix("refs/heads/")
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "HEAD is not a local branch")
+                })?
+                .to_owned());
         }
 
         let commit = git_command()
@@ -172,10 +1922,442 @@ impl Repository {
         ))
     }
 
+    pub fn warn_before_detached_commit(&self) -> io::Result<bool> {
+        let branch = git_command()
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        if branch.status.success() || self.git_dir.join("rebase-merge/head-name").is_file() {
+            return Ok(false);
+        }
+        if branch.status.code() != Some(1) {
+            return Err(io::Error::other(format!(
+                "could not determine whether HEAD is detached: {}",
+                String::from_utf8_lossy(&branch.stderr).trim()
+            )));
+        }
+
+        let output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.warndetachedcommit"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(true);
+        }
+        let output = checked_output(output, "read gui.warndetachedcommit")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.warndetachedcommit boolean",
+            )),
+        }
+    }
+
+    pub fn prune_during_fetch(&self) -> io::Result<bool> {
+        let output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.pruneduringfetch"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        let output = checked_output(output, "read gui.pruneduringfetch")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.pruneduringfetch boolean",
+            )),
+        }
+    }
+
+    pub fn match_tracking_branch(&self) -> io::Result<bool> {
+        let output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.matchtrackingbranch"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        let output = checked_output(output, "read gui.matchtrackingbranch")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.matchtrackingbranch boolean",
+            )),
+        }
+    }
+
+    pub fn trust_modification_time(&self) -> io::Result<bool> {
+        let output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.trustmtime"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+
+        let output = checked_output(output, "read gui.trustmtime")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.trustmtime boolean",
+            )),
+        }
+    }
+
+    pub fn autosize_file_lists(&self) -> io::Result<bool> {
+        let output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.autosizefilelists"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(true);
+        }
+
+        let output = checked_output(output, "read gui.autosizefilelists")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.autosizefilelists boolean",
+            )),
+        }
+    }
+
+    pub fn tab_size(&self) -> io::Result<u8> {
+        let output = git_config_output(Some(&self.root), &["--get", "gui.tabsize"])?;
+        if output.status.code() == Some(1) {
+            return Ok(8);
+        }
+        let output = checked_output(output, "read gui.tabsize")?;
+        let value = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u8>()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid gui.tabsize: {error}"),
+                )
+            })?;
+        if value == 0 || value > 99 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gui.tabsize must be between 1 and 99, got {value}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn commit_message_width(&self) -> io::Result<u8> {
+        let output = git_config_output(Some(&self.root), &["--get", "gui.commitmsgwidth"])?;
+        if output.status.code() == Some(1) {
+            return Ok(75);
+        }
+        let output = checked_output(output, "read gui.commitmsgwidth")?;
+        let value = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u8>()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid gui.commitmsgwidth: {error}"),
+                )
+            })?;
+        if value > 99 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gui.commitmsgwidth must be between 0 and 99, got {value}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn commit_comment_prefix(&self) -> io::Result<String> {
+        for key in ["core.commentstring", "core.commentchar"] {
+            let output = git_config_output(Some(&self.root), &["--null", "--get", key])?;
+            if output.status.code() == Some(1) {
+                continue;
+            }
+            let output = checked_output(output, key)?;
+            let value = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Git returned malformed {key} output"),
+                )
+            })?;
+            let value = String::from_utf8(value.to_vec())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if !value.is_empty() {
+                return Ok(value);
+            }
+        }
+        Ok("#".to_owned())
+    }
+
+    pub fn new_branch_template(&self) -> io::Result<String> {
+        let output = git_config_output(
+            Some(&self.root),
+            &["--null", "--get", "gui.newbranchtemplate"],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(String::new());
+        }
+        let output = checked_output(output, "read gui.newbranchtemplate")?;
+        let value = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned malformed gui.newbranchtemplate output",
+            )
+        })?;
+        String::from_utf8(value.to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn browser_command(&self) -> io::Result<String> {
+        let output = git_config_output(Some(&self.root), &["--null", "--get", "gui.browser"])?;
+        if output.status.code() == Some(1) {
+            return Ok(String::new());
+        }
+        let output = checked_output(output, "read gui.browser")?;
+        let value = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned malformed gui.browser output",
+            )
+        })?;
+        String::from_utf8(value.to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn blame_copy_options(&self) -> io::Result<(bool, u16)> {
+        let fast_output = git_config_output(
+            Some(&self.root),
+            &["--type=bool", "--get", "gui.fastcopyblame"],
+        )?;
+        let fast = if fast_output.status.code() == Some(1) {
+            false
+        } else {
+            let output = checked_output(fast_output, "read gui.fastcopyblame")?;
+            match output.stdout.as_slice() {
+                b"true\n" => true,
+                b"false\n" => false,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Git returned an invalid gui.fastcopyblame boolean",
+                    ));
+                }
+            }
+        };
+
+        let threshold_output =
+            git_config_output(Some(&self.root), &["--get", "gui.copyblamethreshold"])?;
+        let threshold = if threshold_output.status.code() == Some(1) {
+            40
+        } else {
+            let output = checked_output(threshold_output, "read gui.copyblamethreshold")?;
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid gui.copyblamethreshold: {error}"),
+                    )
+                })?
+        };
+        if !(20..=200).contains(&threshold) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gui.copyblamethreshold must be between 20 and 200, got {threshold}"),
+            ));
+        }
+        Ok((fast, threshold))
+    }
+
+    pub fn blame_history_context(&self) -> io::Result<u16> {
+        let output = git_config_output(Some(&self.root), &["--get", "gui.blamehistoryctx"])?;
+        let value = if output.status.code() == Some(1) {
+            7
+        } else {
+            let output = checked_output(output, "read gui.blamehistoryctx")?;
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid gui.blamehistoryctx: {error}"),
+                    )
+                })?
+        };
+        if value > 300 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gui.blamehistoryctx must be between 0 and 300, got {value}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn blame_history_arguments(&self, commit_id: &str) -> io::Result<Vec<String>> {
+        let (timestamp, radius) = self.blame_history_window(commit_id)?;
+        let mut arguments = vec![format!("--select-commit={commit_id}")];
+        if radius > 0 {
+            let seconds = i64::from(radius) * 86_400;
+            arguments.push(format!("--after=@{}", timestamp.saturating_sub(seconds)));
+            arguments.push(format!("--before=@{}", timestamp.saturating_add(seconds)));
+        }
+        arguments.push(commit_id.to_owned());
+        arguments.push("HEAD".to_owned());
+        Ok(arguments)
+    }
+
+    pub fn blame_history_commits(&self, commit_id: &str) -> io::Result<(u16, Vec<CommitSummary>)> {
+        let (timestamp, radius) = self.blame_history_window(commit_id)?;
+        let mut command = git_command();
+        command
+            .arg("log")
+            .arg("-z")
+            .arg("--format=%H%x00%h%x00%s%x00%an%x00%as");
+        if radius > 0 {
+            let seconds = i64::from(radius) * 86_400;
+            command
+                .arg(format!("--after=@{}", timestamp.saturating_sub(seconds)))
+                .arg(format!("--before=@{}", timestamp.saturating_add(seconds)));
+        }
+        let output = command
+            .arg(commit_id)
+            .arg("HEAD")
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "read blame history commits")?;
+        Ok((radius, parse_commit_summaries(&output.stdout)?))
+    }
+
+    fn blame_history_window(&self, commit_id: &str) -> io::Result<(i64, u16)> {
+        if commit_id.trim().is_empty() || commit_id.starts_with('-') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid commit ID for blame history",
+            ));
+        }
+        let timestamp = checked_output(
+            git_command()
+                .args(["show", "-s", "--format=%ct", commit_id])
+                .current_dir(&self.root)
+                .output()?,
+            "read blamed commit timestamp",
+        )?;
+        let timestamp = String::from_utf8_lossy(&timestamp.stdout)
+            .trim()
+            .parse::<i64>()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid blamed commit timestamp: {error}"),
+                )
+            })?;
+        Ok((timestamp, self.blame_history_context()?))
+    }
+
+    pub fn open_blame_history(&self, commit_id: &str) -> io::Result<()> {
+        background_command("gitk")
+            .args(self.blame_history_arguments(commit_id)?)
+            .args(["--", "--"])
+            .current_dir(&self.root)
+            .spawn()?;
+        Ok(())
+    }
+
+    pub fn explore_working_copy(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            background_command("explorer.exe")
+                .arg(std::fs::canonicalize(&self.root)?)
+                .spawn()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            background_command("open").arg(&self.root).spawn()?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            background_command("xdg-open").arg(&self.root).spawn()?;
+        }
+        Ok(())
+    }
+
+    pub fn open_git_bash(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let install_root = std::env::var_os("ProgramW6432")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("ProgramFiles").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            let git_bash = std::path::Path::new(r"C:\git-bash.exe");
+            if git_bash.exists() {
+                background_command(git_bash)
+                    .current_dir(&self.root)
+                    .spawn()?;
+            } else if let Some(program) = [
+                (install_root.clone(), "Git\\git-bash.exe"),
+                (PathBuf::from(r"C:\Program Files"), "Git\\git-bash.exe"),
+                (
+                    PathBuf::from(r"C:\Program Files (x86)"),
+                    "Git\\git-bash.exe",
+                ),
+            ]
+            .into_iter()
+            .map(|(root, child)| root.join(child))
+            .find(|candidate| candidate.is_file())
+            {
+                background_command(program)
+                    .current_dir(&self.root)
+                    .spawn()?;
+            } else {
+                background_command("cmd.exe")
+                    .args(["/c", "start", "Git Bash"])
+                    .arg("bash")
+                    .args(["--login", "-l"])
+                    .current_dir(&self.root)
+                    .spawn()?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git Bash is available only on Windows",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn visualize_history(&self, revision: Option<&str>) -> io::Result<()> {
+        let mut command = background_command("gitk");
+        if let Some(revision) = revision {
+            command.arg(revision);
+        } else {
+            command.arg("--all");
+        }
+        command.args(["--", "--"]).current_dir(&self.root).spawn()?;
+        Ok(())
+    }
+
     pub fn branches(&self) -> io::Result<Vec<String>> {
         let output = self.git_output([
             OsStr::new("for-each-ref"),
-            OsStr::new("--format=%(refname:short)"),
+            OsStr::new("--format=%(refname:strip=2)"),
             OsStr::new("refs/heads"),
         ])?;
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -184,28 +2366,455 @@ impl Repository {
             .collect())
     }
 
-    pub fn ado_organization(&self) -> io::Result<Option<String>> {
-        let output = git_command()
-            .args(["config", "--get-regexp", r"^remote\..*\.url$"])
-            .current_dir(&self.root)
-            .output()?;
+    pub fn gui_tools(&self) -> io::Result<Vec<GuiTool>> {
+        let output =
+            git_config_output(Some(&self.root), &["--null", "--get-regexp", r"^guitool\."])?;
         if !output.status.success() {
             if output.status.code() == Some(1) {
-                return Ok(None);
+                return Ok(Vec::new());
+            }
+            return Err(io::Error::other(format!(
+                "read Git GUI tool configuration: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let mut values = std::collections::BTreeMap::new();
+        for entry in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let separator = entry
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Git returned malformed GUI tool configuration",
+                    )
+                })?;
+            let (key, value) = entry.split_at(separator);
+            let value = &value[1..];
+            let key_text = String::from_utf8_lossy(key).into_owned();
+            let key_normalized = key_text.to_ascii_lowercase();
+            let value = String::from_utf8_lossy(value).into_owned();
+            values.insert(key_normalized, (key_text, value));
+        }
+        let mut tools = std::collections::BTreeMap::new();
+        for (key, (original_key, command)) in &values {
+            let Some(name) = key
+                .strip_prefix("guitool.")
+                .and_then(|key| key.strip_suffix(".cmd"))
+            else {
+                continue;
+            };
+            let original_name = original_key
+                .strip_prefix("guitool.")
+                .and_then(|key| key.strip_suffix(".cmd"))
+                .unwrap_or(name);
+            let value = |suffix: &str| {
+                values
+                    .get(&format!("guitool.{name}.{suffix}"))
+                    .map(|(_, value)| value.clone())
+            };
+            let boolean = |suffix: &str| -> io::Result<bool> {
+                match value(suffix)
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                {
+                    None => Ok(false),
+                    Some(value) if matches!(value.as_str(), "true" | "yes" | "on" | "1") => {
+                        Ok(true)
+                    }
+                    Some(value) if matches!(value.as_str(), "false" | "no" | "off" | "0") => {
+                        Ok(false)
+                    }
+                    Some(value) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid boolean guitool.{original_name}.{suffix}: {value}"),
+                    )),
+                }
+            };
+            let tool = GuiTool {
+                name: original_name.to_owned(),
+                command: command.clone(),
+                title: value("title"),
+                prompt: value("prompt"),
+                confirm: boolean("confirm")?,
+                needs_file: boolean("needsfile")?,
+                no_console: boolean("noconsole")?,
+                no_rescan: boolean("norescan")?,
+                arg_prompt: value("argprompt").filter(|value| !value.is_empty()),
+                rev_prompt: value("revprompt").filter(|value| !value.is_empty()),
+                rev_unmerged: boolean("revunmerged")?,
+            };
+            tools.insert(name.to_owned(), tool);
+        }
+        Ok(tools.into_values().collect())
+    }
+
+    pub fn gui_tool_config_scopes(&self) -> io::Result<Vec<GuiToolConfigScope>> {
+        let mut scopes = std::collections::BTreeMap::new();
+        for (scope, option) in [
+            ("local", "--local"),
+            ("global", "--global"),
+            ("system", "--system"),
+        ] {
+            let output = git_config_output(
+                Some(&self.root),
+                &[option, "--null", "--get-regexp", r"^guitool\..*\.cmd$"],
+            )?;
+            if !output.status.success() && output.status.code() != Some(1) {
+                return Err(io::Error::other(format!(
+                    "read {scope} Git GUI tool configuration: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            for entry in output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+            {
+                let key = entry.split(|byte| *byte == b'\n').next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Git returned malformed GUI tool configuration",
+                    )
+                })?;
+                let key = String::from_utf8_lossy(key);
+                let Some(name) = key
+                    .strip_prefix("guitool.")
+                    .and_then(|key| key.strip_suffix(".cmd"))
+                else {
+                    continue;
+                };
+                let entry =
+                    scopes
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert_with(|| GuiToolConfigScope {
+                            name: name.to_owned(),
+                            local: false,
+                            global: false,
+                            system: false,
+                        });
+                match scope {
+                    "local" => entry.local = true,
+                    "global" => entry.global = true,
+                    "system" => entry.system = true,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(scopes.into_values().collect())
+    }
+
+    pub fn add_gui_tool(&self, tool: &GuiTool, global: bool) -> io::Result<()> {
+        Self::validate_gui_tool_name(&tool.name)?;
+        if tool.command.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool command cannot be empty",
+            ));
+        }
+        if self
+            .gui_tools()?
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&tool.name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Git GUI tool '{}' already exists", tool.name),
+            ));
+        }
+        let scope = if global { "--global" } else { "--local" };
+        let prefix = format!("guitool.{}", tool.name);
+        let mut values = vec![
+            (format!("{prefix}.cmd"), tool.command.clone()),
+            (format!("{prefix}.confirm"), Self::bool_config(tool.confirm)),
+            (
+                format!("{prefix}.needsfile"),
+                Self::bool_config(tool.needs_file),
+            ),
+            (
+                format!("{prefix}.noconsole"),
+                Self::bool_config(tool.no_console),
+            ),
+            (
+                format!("{prefix}.norescan"),
+                Self::bool_config(tool.no_rescan),
+            ),
+            (
+                format!("{prefix}.revunmerged"),
+                Self::bool_config(tool.rev_unmerged),
+            ),
+        ];
+        for (suffix, value) in [
+            ("title", tool.title.as_deref()),
+            ("prompt", tool.prompt.as_deref()),
+            ("argprompt", tool.arg_prompt.as_deref()),
+            ("revprompt", tool.rev_prompt.as_deref()),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                values.push((format!("{prefix}.{suffix}"), value.to_owned()));
+            }
+        }
+        for (key, value) in values {
+            let output =
+                git_config_output(Some(&self.root), &[scope, "--replace-all", &key, &value])?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!(
+                    "write Git GUI tool setting '{key}': {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove_gui_tool(&self, name: &str) -> io::Result<()> {
+        let scope = self
+            .gui_tool_config_scopes()?
+            .into_iter()
+            .find(|scope| scope.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Git GUI tool '{name}' is not configured"),
+                )
+            })?;
+        if !scope.local && !scope.global {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Git GUI tool '{name}' is defined by system configuration"),
+            ));
+        }
+        let mut options = Vec::new();
+        if scope.local {
+            options.push("--local");
+        }
+        if scope.global {
+            options.push("--global");
+        }
+        for option in options {
+            let output = git_config_output(
+                Some(&self.root),
+                &[option, "--remove-section", &format!("guitool.{name}")],
+            )?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!(
+                    "remove {option} Git GUI tool '{name}': {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn base_branch(&self) -> io::Result<Option<String>> {
+        self.base_branch_among(&self.branches()?)
+    }
+
+    /// Like [`Self::base_branch`], using an already loaded list of local branches.
+    pub fn base_branch_among(&self, branches: &[String]) -> io::Result<Option<String>> {
+        let output = git_config_output(Some(&self.root), &["--get", "gui.basebranches"])?;
+        let candidates = if output.status.success() {
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else if output.status.code() == Some(1) {
+            ["trunk", "production", "master", "main"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            return Err(io::Error::other(format!(
+                "read gui.basebranches: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        };
+        Ok(candidates
+            .into_iter()
+            .find(|candidate| branches.iter().any(|branch| branch == candidate)))
+    }
+
+    pub fn unmerged_revisions(&self) -> io::Result<Vec<String>> {
+        let head = git_command()
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        let has_head = head.status.success();
+        if !has_head {
+            let symbolic_head = git_command()
+                .args(["symbolic-ref", "--quiet", "HEAD"])
+                .current_dir(&self.root)
+                .output()?;
+            if !symbolic_head.status.success() {
+                checked_output(head, "verify current revision")?;
+            }
+        }
+        let mut revisions = git_command();
+        revisions.arg("rev-list").arg("--all");
+        if has_head {
+            revisions.args(["--not", "HEAD"]);
+        }
+        let output = revisions.current_dir(&self.root).output()?;
+        let output = checked_output(output, "list unmerged revisions")?;
+        let unmerged: std::collections::HashSet<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if unmerged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let output = self.git_output([
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname) %(objectname) %(*objectname)"),
+            OsStr::new("refs/heads"),
+            OsStr::new("refs/remotes"),
+            OsStr::new("refs/tags"),
+        ])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let name = fields.next()?;
+                let object = fields.next()?;
+                let peeled = fields.next().unwrap_or_default();
+                let commit = if peeled.is_empty() { object } else { peeled };
+                unmerged.contains(commit).then(|| name.to_owned())
+            })
+            .collect())
+    }
+
+    pub fn run_gui_tool(
+        &self,
+        tool: &GuiTool,
+        command: &str,
+        filename: &str,
+        filenames: &str,
+        current_branch: &str,
+        args: &str,
+        revision: &str,
+    ) -> io::Result<Output> {
+        let alias = format!("alias.git-gui-rust-tool=!{command}");
+        git_command()
+            .arg("-c")
+            .arg(alias)
+            .arg("git-gui-rust-tool")
+            .current_dir(&self.root)
+            .env("GIT_GUITOOL", &tool.name)
+            .env("FILENAME", filename)
+            .env("FILENAMES", filenames)
+            .env("CUR_BRANCH", current_branch)
+            .env("ARGS", args)
+            .env("REVISION", revision)
+            .output()
+    }
+
+    fn validate_gui_tool_name(name: &str) -> io::Result<()> {
+        if name.trim().is_empty()
+            || name
+                .chars()
+                .any(|character| "~?*&[\0\"\\{".contains(character))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool name is empty or contains an unsupported character",
+            ));
+        }
+        Ok(())
+    }
+
+    fn bool_config(value: bool) -> String {
+        if value { "true" } else { "false" }.to_owned()
+    }
+
+    pub fn remote_tracking_branches(&self) -> io::Result<Vec<String>> {
+        let output = self.git_output([
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)"),
+            OsStr::new("refs/remotes"),
+        ])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|branch| !branch.ends_with("/HEAD"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn ado_organization(&self) -> io::Result<Option<String>> {
+        for (_, remote) in self.remote_urls()? {
+            if let Some(organization) = ado_organization_from_remote(&remote) {
+                return Ok(Some(organization));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn ado_repository_web_url(&self) -> io::Result<Option<String>> {
+        let remotes = self.remote_urls()?;
+        if let Some(origin) = remotes.iter().find_map(|(name, url)| {
+            (name == "remote.origin.url")
+                .then(|| ado_repository_web_url_from_remote(url))
+                .flatten()
+        }) {
+            return Ok(Some(origin));
+        }
+        for (_, remote) in &remotes {
+            if let Some(url) = ado_repository_web_url_from_remote(remote) {
+                return Ok(Some(url));
+            }
+        }
+        Ok(None)
+    }
+
+    fn remote_urls(&self) -> io::Result<Vec<(String, String)>> {
+        let output = git_config_output(Some(&self.root), &["--get-regexp", r"^remote\..*\.url$"])?;
+        if !output.status.success() {
+            if output.status.code() == Some(1) {
+                return Ok(Vec::new());
             }
             return Err(io::Error::other(format!(
                 "could not read repository remotes: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some((_, remote)) = line.split_once(' ') {
-                if let Some(organization) = ado_organization_from_remote(remote) {
-                    return Ok(Some(organization));
-                }
-            }
+        let mut remotes: Vec<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (key, remote) = line.split_once(' ')?;
+                Some((key.to_owned(), remote.to_owned()))
+            })
+            .collect();
+        remotes.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(remotes)
+    }
+
+    pub fn head_commit_id(&self) -> io::Result<Option<String>> {
+        let output = git_command()
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        if !output.status.success() {
+            return Ok(None);
         }
-        Ok(None)
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!id.is_empty()).then_some(id))
+    }
+
+    pub fn last_commit_author(&self) -> io::Result<Option<String>> {
+        if self.head_commit_id()?.is_none() {
+            return Ok(None);
+        }
+        let output = self.git_output([
+            OsStr::new("log"),
+            OsStr::new("-1"),
+            OsStr::new("--format=%an <%ae>"),
+        ])?;
+        let author = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!author.is_empty()).then_some(author))
     }
 
     pub fn worktrees(&self) -> io::Result<Vec<WorktreeInfo>> {
@@ -227,34 +2836,11 @@ impl Repository {
             .current_dir(&self.root)
             .output()?;
         let output = checked_output(output, "read commit history")?;
-        let fields: Vec<&[u8]> = output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|field| !field.is_empty())
-            .collect();
-        if fields.len() % 5 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed git log output",
-            ));
-        }
-
-        Ok(fields
-            .chunks_exact(5)
-            .map(|record| CommitSummary {
-                hash: String::from_utf8_lossy(record[0]).into_owned(),
-                short_hash: String::from_utf8_lossy(record[1]).into_owned(),
-                subject: String::from_utf8_lossy(record[2]).into_owned(),
-                author: String::from_utf8_lossy(record[3]).into_owned(),
-                date: String::from_utf8_lossy(record[4]).trim().to_owned(),
-            })
-            .collect())
+        parse_commit_summaries(&output.stdout)
     }
 
     pub fn commit_diff(&self, hash: &str) -> io::Result<String> {
-        let valid_hash =
-            matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
-        if !valid_hash {
+        if !is_full_object_id(hash) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "commit ID must be a full Git object hash",
@@ -262,12 +2848,441 @@ impl Repository {
         }
 
         let output = git_command()
-            .args(["show", "--format=fuller", "--no-ext-diff", "--no-color"])
+            .args([
+                "show",
+                "--format=fuller",
+                "--encoding=UTF-8",
+                "--no-ext-diff",
+                "--no-color",
+            ])
+            .arg(if self.textconv_enabled()? {
+                "--textconv"
+            } else {
+                "--no-textconv"
+            })
             .arg(hash)
             .current_dir(&self.root)
             .output()?;
         let output = checked_output(output, "read commit diff")?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        decode_diff_output(output.stdout)
+    }
+
+    pub fn tree_files(&self, revision: &str) -> io::Result<Vec<TreeFile>> {
+        self.tree_entries(revision).map(|entries| {
+            entries
+                .into_iter()
+                .filter(|entry| !entry.is_submodule)
+                .collect()
+        })
+    }
+
+    pub fn tree_submodules(&self, revision: &str) -> io::Result<Vec<TreeFile>> {
+        self.tree_entries(revision).map(|entries| {
+            entries
+                .into_iter()
+                .filter(|entry| entry.is_submodule)
+                .collect()
+        })
+    }
+
+    fn tree_entries(&self, revision: &str) -> io::Result<Vec<TreeFile>> {
+        let tree = self.git_output([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ])?;
+        let tree = String::from_utf8_lossy(&tree.stdout);
+        let output = self.git_output(["ls-tree", "-r", "-z", "--full-tree", tree.trim()])?;
+        let mut files = Vec::new();
+        for record in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let separator = record
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Git tree record")
+                })?;
+            let header = std::str::from_utf8(&record[..separator])
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let fields: Vec<_> = header.split(' ').collect();
+            if fields.len() != 3 || !is_full_object_id(fields[2]) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Git tree object",
+                ));
+            }
+            if fields[1] == "blob" || fields[1] == "commit" {
+                files.push(TreeFile {
+                    path: path_from_git_bytes(&record[separator + 1..])?,
+                    object_id: fields[2].to_owned(),
+                    commit_id: tree.trim().to_owned(),
+                    is_submodule: fields[1] == "commit",
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn working_tree_files(&self) -> io::Result<Vec<PathBuf>> {
+        let output = git_command()
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ])
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "list working-tree files")?;
+        let mut files = Vec::new();
+        for record in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|r| !r.is_empty())
+        {
+            let path = path_from_git_bytes(record)?;
+            validate_repo_relative(&path)?;
+            match std::fs::symlink_metadata(self.root.join(&path)) {
+                Ok(metadata) if metadata.file_type().is_file() => files.push(path),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    pub fn working_tree_file_contents(&self, path: &Path) -> io::Result<Vec<u8>> {
+        validate_repo_relative(path)?;
+        let full_path = self.root.join(path);
+        let metadata = std::fs::symlink_metadata(&full_path)?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "working-tree preview supports regular files only",
+            ));
+        }
+        std::fs::read(full_path)
+    }
+
+    pub fn blob_contents(&self, object_id: &str) -> io::Result<Vec<u8>> {
+        if !is_full_object_id(object_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blob ID must be a full Git object hash",
+            ));
+        }
+        Ok(self.git_output(["cat-file", "blob", object_id])?.stdout)
+    }
+
+    pub fn blame_file(&self, commit_id: &str, path: &Path) -> io::Result<Vec<BlameLine>> {
+        if !is_full_object_id(commit_id)
+            || path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blame requires a commit ID and a repository-relative file path",
+            ));
+        }
+        let (fast_copy_blame, threshold) = self.blame_copy_options()?;
+        let mut command = git_command();
+        command
+            .args([
+                "--literal-pathspecs",
+                "blame",
+                "--line-porcelain",
+                "--encoding=UTF-8",
+                if self.textconv_enabled()? {
+                    "--textconv"
+                } else {
+                    "--no-textconv"
+                },
+            ])
+            .current_dir(&self.root);
+        if !fast_copy_blame {
+            command.arg("-C");
+        }
+        command
+            .arg(format!("-C{threshold}"))
+            .arg("-w")
+            .arg(commit_id)
+            .arg("--")
+            .arg(path);
+        let output = checked_output(command.output()?, "read blame")?;
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if text.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Blame is available only for UTF-8 text files without NUL bytes.",
+            ));
+        }
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Git blame record");
+        let mut lines = text.split_terminator('\n');
+        let mut result = Vec::new();
+        while let Some(header) = lines.next() {
+            let fields: Vec<_> = header.split(' ').collect();
+            if !(3..=4).contains(&fields.len()) || !is_full_object_id(fields[0]) {
+                return Err(invalid());
+            }
+            let original_line_number = fields[1].parse::<usize>().map_err(|_| invalid())?;
+            let line_number = fields[2].parse::<usize>().map_err(|_| invalid())?;
+            if original_line_number == 0 || line_number == 0 {
+                return Err(invalid());
+            }
+            let mut author = None;
+            let mut summary = None;
+            let mut content = None;
+            let mut original_path = None;
+            let mut previous = None;
+            for line in lines.by_ref() {
+                if let Some(text) = line.strip_prefix('\t') {
+                    content = Some(text.to_owned());
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("author ") {
+                    author = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("summary ") {
+                    summary = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("filename ") {
+                    original_path = Some(parse_blame_path(value)?);
+                } else if let Some(value) = line.strip_prefix("previous ") {
+                    let (commit_id, path) = value.split_once(' ').ok_or_else(invalid)?;
+                    if !is_full_object_id(commit_id) {
+                        return Err(invalid());
+                    }
+                    previous = Some(BlameParent {
+                        commit_id: commit_id.to_owned(),
+                        path: parse_blame_path(path)?,
+                    });
+                }
+            }
+            result.push(BlameLine {
+                commit_id: fields[0].to_owned(),
+                author: author.ok_or_else(invalid)?,
+                summary: summary.ok_or_else(invalid)?,
+                original_line_number,
+                original_path: original_path.ok_or_else(invalid)?,
+                previous,
+                line_number,
+                text: content.ok_or_else(invalid)?,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn blame_parent(&self, line: &BlameLine) -> io::Result<ParentBlame> {
+        let parent = line.previous.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "this line has no earlier file version (the file was introduced by its commit)",
+            )
+        })?;
+        if !is_full_object_id(&line.commit_id)
+            || !is_full_object_id(&parent.commit_id)
+            || line.original_line_number == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid blame location",
+            ));
+        }
+        validate_repo_relative(&line.original_path)?;
+        validate_repo_relative(&parent.path)?;
+        let mut old_blob = OsString::from(format!("{}:", parent.commit_id));
+        old_blob.push(&parent.path);
+        let mut new_blob = OsString::from(format!("{}:", line.commit_id));
+        new_blob.push(&line.original_path);
+        let output = self.git_output([
+            OsStr::new("diff"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new(if self.textconv_enabled()? {
+                "--textconv"
+            } else {
+                "--no-textconv"
+            }),
+            OsStr::new("--no-color"),
+            OsStr::new("--unified=0"),
+            old_blob.as_os_str(),
+            new_blob.as_os_str(),
+            OsStr::new("--"),
+        ])?;
+        let diff = std::str::from_utf8(&output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let lines = self.blame_file(&parent.commit_id, &parent.path)?;
+        let line_number = parent_blame_line(diff, line.original_line_number)
+            .min(lines.len())
+            .max(1);
+        Ok(ParentBlame {
+            commit_id: parent.commit_id.clone(),
+            path: parent.path.clone(),
+            line_number,
+            lines,
+        })
+    }
+
+    pub fn tags(&self) -> io::Result<Vec<String>> {
+        let output =
+            self.git_output(["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn create_tag(&self, name: &str, target: &str, message: Option<&str>) -> io::Result<()> {
+        self.create_tag_inner(name, target, message, false)
+    }
+
+    pub fn create_signed_tag(&self, name: &str, target: &str, message: &str) -> io::Result<()> {
+        self.create_tag_inner(name, target, Some(message), true)
+    }
+
+    fn create_tag_inner(
+        &self,
+        name: &str,
+        target: &str,
+        message: Option<&str>,
+        signed: bool,
+    ) -> io::Result<()> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || target.trim().is_empty()
+            || message.is_some_and(|message| message.trim().is_empty())
+            || (signed && message.is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tag requires a valid name, a target commit, and a nonempty annotation if enabled",
+            ));
+        }
+        self.git_output(["check-ref-format", &format!("refs/tags/{name}")])?;
+        let target = self.git_output([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{target}^{{commit}}"),
+        ])?;
+        let target = String::from_utf8_lossy(&target.stdout);
+        let mut command = git_command();
+        if !signed {
+            command.args(["-c", "tag.gpgSign=false"]);
+        }
+        command.arg("tag");
+        if let Some(message) = message {
+            command.arg(if signed { "--sign" } else { "--annotate" });
+            command.args(["--message", message]);
+        }
+        let output = command
+            .args(["--", name, target.trim()])
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(
+            output,
+            if signed {
+                "create signed tag"
+            } else {
+                "create tag"
+            },
+        )
+        .map(|_| ())
+    }
+
+    pub fn delete_tag(&self, name: &str) -> io::Result<()> {
+        if !self.tags()?.iter().any(|tag| tag == name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tag is not present in this repository",
+            ));
+        }
+        self.git_output(["tag", "--delete", "--", name])?;
+        Ok(())
+    }
+
+    pub fn remote_tags(
+        &self,
+        remote: &str,
+        cancellation: &CancellationToken,
+    ) -> io::Result<Vec<String>> {
+        self.require_remote(remote)?;
+        let output = cancellable_output(
+            network_git_command()
+                .args(["ls-remote", "--tags", "--refs", "--", remote])
+                .current_dir(&self.root),
+            cancellation,
+        )?;
+        let output = checked_output(output, "list remote tags")?;
+        let mut tags = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some((_, name)) = line.split_once('\t') else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git returned an invalid remote tag record",
+                ));
+            };
+            let Some(name) = name.strip_prefix("refs/tags/") else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git returned a non-tag reference while listing remote tags",
+                ));
+            };
+            tags.push(name.to_owned());
+        }
+        tags.sort();
+        tags.dedup();
+        Ok(tags)
+    }
+
+    pub fn push_tag(
+        &self,
+        remote: &str,
+        name: &str,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        self.require_remote(remote)?;
+        if !self.tags()?.iter().any(|tag| tag == name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tag is not present in this repository",
+            ));
+        }
+        let refspec = format!("refs/tags/{name}:refs/tags/{name}");
+        self.push_tag_refspec(remote, &refspec, cancellation)
+    }
+
+    pub fn delete_remote_tag(
+        &self,
+        remote: &str,
+        name: &str,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        self.require_remote(remote)?;
+        self.git_output(["check-ref-format", &format!("refs/tags/{name}")])?;
+        self.push_tag_refspec(remote, &format!(":refs/tags/{name}"), cancellation)
+    }
+
+    fn push_tag_refspec(
+        &self,
+        remote: &str,
+        refspec: &str,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        let output = cancellable_output(
+            network_git_command()
+                .args(["push", "--no-follow-tags", "--", remote, refspec])
+                .current_dir(&self.root),
+            cancellation,
+        )?;
+        checked_output(output, "update remote tag").map(|_| ())
     }
 
     pub fn switch_branch(&self, branch: &str) -> io::Result<()> {
@@ -285,7 +3300,67 @@ impl Repository {
         checked_output(output, "switch branches").map(|_| ())
     }
 
+    pub fn checkout_remote_tracking_branch(&self, branch: &str) -> io::Result<()> {
+        if !branch.starts_with("refs/remotes/")
+            || branch.ends_with("/HEAD")
+            || !self
+                .remote_tracking_branches()?
+                .iter()
+                .any(|name| name == branch)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "branch is not a remote-tracking branch in this repository",
+            ));
+        }
+
+        checked_output(
+            git_command()
+                .args(["switch", "--detach", "--"])
+                .arg(branch)
+                .current_dir(&self.root)
+                .output()?,
+            "checkout remote-tracking branch",
+        )
+        .map(|_| ())
+    }
+
+    pub fn checkout_revision_detached(&self, revision: &str) -> io::Result<()> {
+        let revision = revision.trim();
+        if revision.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "revision expression must not be empty",
+            ));
+        }
+        checked_output(
+            git_command()
+                .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                .arg(format!("{revision}^{{commit}}"))
+                .current_dir(&self.root)
+                .output()?,
+            "validate checkout revision",
+        )?;
+        checked_output(
+            git_command()
+                .args(["switch", "--detach", "--"])
+                .arg(revision)
+                .current_dir(&self.root)
+                .output()?,
+            "checkout revision",
+        )
+        .map(|_| ())
+    }
+
     pub fn create_and_switch_branch(&self, branch: &str) -> io::Result<()> {
+        self.create_and_switch_branch_from(branch, None)
+    }
+
+    pub fn create_and_switch_branch_from(
+        &self,
+        branch: &str,
+        tracking_start: Option<&str>,
+    ) -> io::Result<()> {
         let branch = branch.trim();
         if branch.is_empty() {
             return Err(io::Error::new(
@@ -300,34 +3375,38 @@ impl Repository {
             .output()?;
         checked_output(validation, "validate branch name")?;
 
-        let output = git_command()
-            .arg("switch")
-            .arg(format!("--create={branch}"))
-            .current_dir(&self.root)
-            .output()?;
+        let mut command = git_command();
+        command.arg("switch").arg(format!("--create={branch}"));
+        if let Some(tracking_start) = tracking_start {
+            command.arg("--track").arg("--").arg(tracking_start);
+        }
+        let output = command.current_dir(&self.root).output()?;
         checked_output(output, "create and switch branch").map(|_| ())
     }
 
     pub fn delete_branch(&self, branch: &str) -> io::Result<()> {
-        if self.head_label()? == branch {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot delete the current branch",
-            ));
-        }
-        if !self.branches()?.iter().any(|name| name == branch) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "branch is not a local branch in this repository",
-            ));
-        }
-
         let output = git_command()
             .args(["branch", "-d", "--"])
             .arg(branch)
             .current_dir(&self.root)
             .output()?;
         checked_output(output, "delete branch").map(|_| ())
+    }
+
+    pub fn reset_hard(&self) -> io::Result<()> {
+        if self.merge_in_progress()? {
+            return Err(io::Error::other(
+                "a merge is in progress; use Abort Merge instead",
+            ));
+        }
+        checked_output(
+            git_command()
+                .args(["reset", "--hard", "HEAD"])
+                .current_dir(&self.root)
+                .output()?,
+            "reset working tree and index",
+        )
+        .map(|_| ())
     }
 
     pub fn merge_in_progress(&self) -> io::Result<bool> {
@@ -350,22 +3429,56 @@ impl Repository {
     }
 
     pub fn merge_branch(&self, branch: &str) -> io::Result<MergeResult> {
-        if self.head_label()? == branch {
+        let refs = self.git_output([
+            "for-each-ref",
+            "--format=%(refname)%09%(HEAD)",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        let local_ref = format!("refs/heads/{branch}");
+        let mut local_branch_is_head = false;
+        let mut local_branch_exists = false;
+        let mut remote_branch_exists = false;
+        for line in String::from_utf8_lossy(&refs.stdout).lines() {
+            let (refname, is_head) = line.split_once('\t').ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Git branch reference")
+            })?;
+            if refname == local_ref {
+                local_branch_exists = true;
+                local_branch_is_head = is_head == "*";
+            } else if refname == branch
+                && refname.starts_with("refs/remotes/")
+                && !refname.ends_with("/HEAD")
+            {
+                remote_branch_exists = true;
+            }
+        }
+        if local_branch_is_head {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot merge the current branch into itself",
             ));
         }
-        if !self.branches()?.iter().any(|name| name == branch) {
+        let (target, merge_message) = if local_branch_exists {
+            (local_ref, format!("Merge branch '{branch}'"))
+        } else if remote_branch_exists {
+            (
+                branch.to_owned(),
+                format!(
+                    "Merge remote-tracking branch '{}'",
+                    branch.strip_prefix("refs/remotes/").unwrap_or(branch)
+                ),
+            )
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "branch is not a local branch in this repository",
+                "branch is not a local or remote-tracking branch in this repository",
             ));
-        }
+        };
 
         let output = git_command()
-            .args(["merge", "--no-edit", "--"])
-            .arg(branch)
+            .args(["merge", "--no-edit", "--message", &merge_message, "--"])
+            .arg(target)
             .current_dir(&self.root)
             .output()?;
         if output.status.success() {
@@ -381,17 +3494,30 @@ impl Repository {
     }
 
     pub fn status(&self) -> io::Result<Vec<FileStatus>> {
-        let output = self.git_output([
-            OsStr::new("-c"),
-            OsStr::new("core.quotepath=false"),
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v1"),
-            OsStr::new("-z"),
-            OsStr::new("--untracked-files=all"),
-        ])?;
-        let mut statuses = parse_status(&output.stdout)?;
-        statuses.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(statuses)
+        Ok(self.snapshot()?.statuses)
+    }
+
+    pub fn snapshot_for_gui(&self) -> io::Result<RepositorySnapshot> {
+        if !self.trust_modification_time()? {
+            let output = git_command()
+                .args([
+                    "update-index",
+                    "-q",
+                    "--unmerged",
+                    "--ignore-missing",
+                    "--refresh",
+                ])
+                .current_dir(&self.root)
+                .output()?;
+            if output.status.success() || output.status.code() == Some(1) {
+                return self.snapshot();
+            }
+            return Err(io::Error::other(format!(
+                "refresh repository index: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        self.snapshot()
     }
 
     pub fn snapshot(&self) -> io::Result<RepositorySnapshot> {
@@ -437,11 +3563,29 @@ impl Repository {
     }
 
     /// Resolves a conflicted path with one side's version and marks it resolved. If that
-    /// side deleted the file, the resolution deletes it too.
+    /// side deleted the file, the resolution deletes it too. Gitlinks are resolved
+    /// only in the index, without changing or deleting the nested checkout.
     pub fn resolve_conflict(&self, path: impl AsRef<Path>, side: ConflictSide) -> io::Result<()> {
-        let path = path.as_ref();
+        self.resolve_conflict_inner(path.as_ref(), side, false)
+    }
+
+    /// Resolves only gitlink conflicts, rejecting stale file-type changes without writing.
+    pub fn resolve_submodule_conflict(
+        &self,
+        path: impl AsRef<Path>,
+        side: ConflictSide,
+    ) -> io::Result<()> {
+        self.resolve_conflict_inner(path.as_ref(), side, true)
+    }
+
+    fn resolve_conflict_inner(
+        &self,
+        path: &Path,
+        side: ConflictSide,
+        index_only: bool,
+    ) -> io::Result<()> {
         validate_repo_relative(path)?;
-        let stages = self.unmerged_stages(path)?;
+        let stages = self.unmerged_stage_modes(path)?;
         if stages.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -452,9 +3596,36 @@ impl Repository {
             ConflictSide::Ours => (b'2', "--ours"),
             ConflictSide::Theirs => (b'3', "--theirs"),
         };
-        if stages.contains(&stage) {
+        let selected = stages.iter().find(|entry| entry.stage == stage);
+        if stages.iter().any(|entry| entry.mode == "160000") {
+            if stages.iter().any(|entry| entry.mode != "160000") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "File/submodule type conflicts require manual Git resolution; the index and nested checkout were left unchanged.",
+                ));
+            }
+            // Staging the directory would record its current HEAD, not the chosen side.
+            let mut command = git_command();
+            command.args(["update-index"]);
+            if let Some(selected) = selected {
+                command
+                    .args(["--add", "--cacheinfo", "160000", &selected.object_id])
+                    .arg(path);
+            } else {
+                command.args(["--force-remove", "--"]).arg(path);
+            }
+            let output = command.current_dir(&self.root).output()?;
+            return checked_output(output, "resolve submodule conflict in the index").map(|_| ());
+        }
+        if index_only {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The submodule conflict changed to a file conflict; rescan and review it before resolving. No changes were made.",
+            ));
+        }
+        if selected.is_some() {
             let output = git_command()
-                .args(["checkout", flag, "--"])
+                .args(["--literal-pathspecs", "checkout", flag, "--"])
                 .arg(path)
                 .current_dir(&self.root)
                 .output()?;
@@ -462,7 +3633,7 @@ impl Repository {
             self.git_path_operation("add", path)
         } else {
             let output = git_command()
-                .args(["rm", "--quiet", "--"])
+                .args(["--literal-pathspecs", "rm", "--quiet", "--"])
                 .arg(path)
                 .current_dir(&self.root)
                 .output()?;
@@ -470,11 +3641,100 @@ impl Repository {
         }
     }
 
-    /// Returns the index stage numbers (`b'1'` base, `b'2'` ours, `b'3'` theirs) present for
-    /// an unmerged path.
-    fn unmerged_stages(&self, path: &Path) -> io::Result<Vec<u8>> {
+    pub fn conflict_base_contents(&self, path: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let stages = self.unmerged_stage_modes(path)?;
+        let Some(base) = stages.iter().find(|stage| stage.stage == b'1') else {
+            if stages.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "file has no unresolved conflict",
+                ));
+            }
+            return Ok(None);
+        };
+        if base.mode != "100644" && base.mode != "100755" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "conflict base preview supports regular files only",
+            ));
+        }
+        self.blob_contents(&base.object_id).map(Some)
+    }
+
+    /// Runs the configured GUI merge tool for a regular file with ours/theirs stages.
+    pub fn run_merge_tool(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        if !self.merge_in_progress()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no merge is in progress",
+            ));
+        }
+        let stages = self.unmerged_stage_modes(path)?;
+        let ours = stages.iter().find(|stage| stage.stage == b'2');
+        let theirs = stages.iter().find(|stage| stage.stage == b'3');
+        if stages.iter().any(|stage| stage.mode == "160000") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "submodule conflicts must be resolved in the nested repository or by choosing ours/theirs; GUI merge tools are not supported",
+            ));
+        }
+        if stages.iter().any(|stage| stage.mode == "120000") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symlink conflicts require manual resolution; GUI merge tools are not supported",
+            ));
+        }
+        if ours.is_none() || theirs.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "deletion/modify conflicts require manual resolution; GUI merge tools need both sides",
+            ));
+        }
+        if !ours.is_some_and(|stage| stage.mode == "100644" || stage.mode == "100755")
+            || !theirs.is_some_and(|stage| stage.mode == "100644" || stage.mode == "100755")
+            || !self.root.join(path).is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configured merge tool supports only existing regular files with both sides present",
+            ));
+        }
+        let output = git_config_output(Some(&self.root), &["--get", "merge.guitool"])?;
+        let output = if output.status.code() == Some(1) {
+            let fallback = git_config_output(Some(&self.root), &["--get", "merge.tool"])?;
+            checked_output(fallback, "read configured merge tool")?
+        } else {
+            checked_output(output, "read configured GUI merge tool")?
+        };
+        let tool = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if tool.is_empty() || tool.starts_with('-') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configure merge.guitool or merge.tool before opening the merge tool",
+            ));
+        }
         let output = git_command()
-            .args(["ls-files", "--unmerged", "-z", "--"])
+            .args([
+                "--literal-pathspecs",
+                "mergetool",
+                "--gui",
+                "--no-prompt",
+                &format!("--tool={tool}"),
+                "--",
+            ])
+            .arg(path)
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "run configured GUI merge tool").map(|_| ())
+    }
+
+    fn unmerged_stage_modes(&self, path: &Path) -> io::Result<Vec<UnmergedStage>> {
+        let output = git_command()
+            .args(["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"])
             .arg(path)
             .current_dir(&self.root)
             .output()?;
@@ -487,9 +3747,33 @@ impl Repository {
             if path_from_git_bytes(&record[tab + 1..])? != path {
                 continue;
             }
-            if let Some(stage) = record[..tab].rsplit(|byte| *byte == b' ').next() {
-                stages.extend_from_slice(stage);
+            let mut fields = record[..tab].split(|byte| *byte == b' ');
+            let mode = fields.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid conflict stage mode")
+            })?;
+            let object_id = fields.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid conflict object ID")
+            })?;
+            let stage = fields
+                .next()
+                .and_then(|stage| stage.first())
+                .copied()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid conflict stage number")
+                })?;
+            let object_id = std::str::from_utf8(object_id)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if !is_full_object_id(object_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid conflict object ID",
+                ));
             }
+            stages.push(UnmergedStage {
+                mode: String::from_utf8_lossy(mode).into_owned(),
+                object_id: object_id.to_owned(),
+                stage,
+            });
         }
         Ok(stages)
     }
@@ -515,6 +3799,134 @@ impl Repository {
             .collect())
     }
 
+    pub fn add_remote(&self, name: &str, url: &str) -> io::Result<()> {
+        if name.trim().is_empty() || url.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote requires a name and a URL or local path",
+            ));
+        }
+        self.git_output(["remote", "add", "--", name, url])?;
+        Ok(())
+    }
+
+    pub fn remove_remote(&self, name: &str) -> io::Result<()> {
+        self.require_remote(name)?;
+        self.git_output(["remote", "remove", "--", name])?;
+        Ok(())
+    }
+
+    pub fn delete_remote_branches(
+        &self,
+        remote: &str,
+        branches: &[String],
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        self.delete_remote_branches_with_policy(remote, branches, None, cancellation)
+    }
+
+    pub fn delete_remote_branches_with_policy(
+        &self,
+        remote: &str,
+        branches: &[String],
+        merged_into: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        self.require_remote(remote)?;
+        if branches.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select at least one remote branch",
+            ));
+        }
+        let remote_prefix = format!("refs/remotes/{remote}/");
+        for branch in branches {
+            if !branch.starts_with(&remote_prefix) || branch.ends_with("/HEAD") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{branch}' is not a branch of remote '{remote}'"),
+                ));
+            }
+            if let Some(target) = merged_into {
+                let target_ref = self.require_local_branch_ref(target)?;
+                let mut not_merged = Vec::new();
+                for branch in branches {
+                    let output = git_command()
+                        .args(["merge-base", "--is-ancestor"])
+                        .arg(branch)
+                        .arg(&target_ref)
+                        .current_dir(&self.root)
+                        .output()?;
+                    match output.status.code() {
+                        Some(0) => {}
+                        Some(1) => not_merged.push(
+                            branch
+                                .strip_prefix(&remote_prefix)
+                                .unwrap_or(branch)
+                                .to_owned(),
+                        ),
+                        _ => {
+                            return Err(io::Error::other(format!(
+                                "could not check whether remote branches are merged; fetch the remote and try again: {}",
+                                String::from_utf8_lossy(&output.stderr).trim()
+                            )));
+                        }
+                    }
+                }
+                if !not_merged.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "remote branch deletion refused: {} not merged into '{target}': {}",
+                            if not_merged.len() == 1 {
+                                "branch is"
+                            } else {
+                                "branches are"
+                            },
+                            not_merged.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut command = network_git_command();
+        command.arg("push").arg("--").arg(remote);
+        for branch in branches {
+            let short = branch.strip_prefix(&remote_prefix).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{branch}' is not a branch of remote '{remote}'"),
+                )
+            })?;
+            command.arg(format!(":refs/heads/{short}"));
+        }
+        command.current_dir(&self.root);
+        let output = cancellable_output(&mut command, cancellation)?;
+        checked_output(output, "delete remote branches").map(|_| ())
+    }
+
+    fn require_local_branch_ref(&self, branch: &str) -> io::Result<String> {
+        let output = git_command()
+            .args(["check-ref-format", "--branch"])
+            .arg(branch)
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "validate merged-into branch")?;
+        let reference = format!("refs/heads/{branch}");
+        let output = git_command()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(&reference)
+            .current_dir(&self.root)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("local branch '{branch}' does not exist"),
+            ));
+        }
+        Ok(reference)
+    }
+
     fn require_remote(&self, remote: &str) -> io::Result<()> {
         if self.remotes()?.iter().any(|name| name == remote) {
             Ok(())
@@ -527,32 +3939,65 @@ impl Repository {
     }
 
     pub fn fetch(&self, remote: &str, prune: bool) -> io::Result<()> {
+        self.fetch_cancellable(remote, prune, &CancellationToken::default())
+    }
+
+    pub fn fetch_cancellable(
+        &self,
+        remote: &str,
+        prune: bool,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
         self.require_remote(remote)?;
         let mut command = network_git_command();
         command.arg("fetch");
         if prune {
             command.arg("--prune");
         }
-        let output = command
-            .arg("--")
-            .arg(remote)
-            .current_dir(&self.root)
-            .output()?;
+        command.arg("--").arg(remote).current_dir(&self.root);
+        let output = cancellable_output(&mut command, cancellation)?;
         checked_output(output, "fetch").map(|_| ())
     }
 
     /// Fetches and merges the upstream branch only when that is a fast-forward.
     pub fn pull_fast_forward(&self) -> io::Result<()> {
-        let output = network_git_command()
+        self.pull_fast_forward_cancellable(&CancellationToken::default())
+    }
+
+    pub fn pull_fast_forward_cancellable(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        let mut command = network_git_command();
+        command
             .args(["pull", "--ff-only", "--no-rebase"])
-            .current_dir(&self.root)
-            .output()?;
+            .current_dir(&self.root);
+        let output = cancellable_output(&mut command, cancellation)?;
         checked_output(output, "pull").map(|_| ())
     }
 
     /// Pushes the current branch to the branch of the same name on `remote` and returns
     /// the branch name.
     pub fn push_current_branch(&self, remote: &str, set_upstream: bool) -> io::Result<String> {
+        self.push_current_branch_cancellable(remote, set_upstream, &CancellationToken::default())
+    }
+
+    pub fn push_current_branch_cancellable(
+        &self,
+        remote: &str,
+        set_upstream: bool,
+        cancellation: &CancellationToken,
+    ) -> io::Result<String> {
+        self.push_current_branch_with_options_cancellable(remote, set_upstream, false, cancellation)
+    }
+
+    pub fn push_current_branch_with_options_cancellable(
+        &self,
+        remote: &str,
+        set_upstream: bool,
+        force_with_lease: bool,
+        cancellation: &CancellationToken,
+    ) -> io::Result<String> {
         self.require_remote(remote)?;
         let branch = git_command()
             .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -570,11 +4015,60 @@ impl Repository {
         if set_upstream {
             command.arg("--set-upstream");
         }
-        let output = command
-            .args(["--", remote, "HEAD"])
-            .current_dir(&self.root)
-            .output()?;
+        if force_with_lease {
+            command.arg("--force-with-lease");
+        }
+        command.args(["--", remote, "HEAD"]).current_dir(&self.root);
+        let output = cancellable_output(&mut command, cancellation)?;
         checked_output(output, "push").map(|_| branch)
+    }
+
+    pub fn push_branches_cancellable(
+        &self,
+        destination: &str,
+        branches: &[String],
+        thin: bool,
+        tags: bool,
+        force_with_lease: bool,
+        cancellation: &CancellationToken,
+    ) -> io::Result<()> {
+        let destination = destination.trim();
+        if destination.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "push destination cannot be empty",
+            ));
+        }
+        if branches.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select at least one branch to push",
+            ));
+        }
+        for branch in branches {
+            self.require_local_branch_ref(branch)?;
+        }
+        let mut command = network_git_command();
+        command.arg("push");
+        if thin {
+            command.arg("--thin");
+        }
+        if tags {
+            command.arg("--tags");
+        }
+        if force_with_lease {
+            command.arg("--force-with-lease");
+        }
+        command.arg("--").arg(destination);
+        for branch in branches {
+            command.arg(format!("refs/heads/{branch}:refs/heads/{branch}"));
+        }
+        command.current_dir(&self.root);
+        checked_output(
+            cancellable_output(&mut command, cancellation)?,
+            "push branches",
+        )
+        .map(|_| ())
     }
 
     pub fn diff(&self, path: impl AsRef<Path>, staged: bool) -> io::Result<String> {
@@ -587,21 +4081,248 @@ impl Repository {
         staged: bool,
         options: DiffOptions,
     ) -> io::Result<String> {
-        validate_repo_relative(path.as_ref())?;
+        self.diff_with_encoding(path, staged, options, None)
+    }
+
+    pub fn diff_with_encoding(
+        &self,
+        path: impl AsRef<Path>,
+        staged: bool,
+        options: DiffOptions,
+        encoding_override: Option<&str>,
+    ) -> io::Result<String> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let textconv = self.textconv_enabled()?;
+        let (_, encoding) = self.text_details(path, encoding_override)?;
+        let bytes = self.file_diff_bytes(path, staged, options, textconv)?;
+        decode_file_diff_output(bytes, encoding)
+    }
+
+    fn raw_file_diff(&self, path: &Path, staged: bool, options: DiffOptions) -> io::Result<String> {
+        decode_diff_output(self.file_diff_bytes(path, staged, options, false)?)
+    }
+
+    fn file_diff_bytes(
+        &self,
+        path: &Path,
+        staged: bool,
+        options: DiffOptions,
+        textconv: bool,
+    ) -> io::Result<Vec<u8>> {
         let mut command = git_command();
         command
-            .args(["--no-pager", "diff", "--no-ext-diff", "--no-color"])
+            .args([
+                "--literal-pathspecs",
+                "--no-pager",
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--submodule=log",
+            ])
             .current_dir(&self.root);
-        command.arg(format!("--unified={}", options.context_lines.min(20)));
+        command.arg(if textconv {
+            "--textconv"
+        } else {
+            "--no-textconv"
+        });
+        command.arg(if options.whole_file {
+            "--unified=999999999".to_owned()
+        } else {
+            format!("--unified={}", options.context_lines.min(20))
+        });
+        command.args(self.diff_option_args()?);
         if options.ignore_whitespace {
             command.arg("--ignore-all-space");
         }
         if staged {
             command.arg("--cached");
         }
-        let output = command.arg("--").arg(path.as_ref()).output()?;
+        let output = command.arg("--").arg(path).output()?;
         let output = checked_output(output, "read diff")?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
+    }
+
+    pub fn diff_encoding(&self, path: impl AsRef<Path>) -> io::Result<&'static str> {
+        self.diff_encoding_with_override(path, None)
+    }
+
+    pub fn diff_encoding_with_override(
+        &self,
+        path: impl AsRef<Path>,
+        encoding_override: Option<&str>,
+    ) -> io::Result<&'static str> {
+        Ok(self.diff_text_details(path, encoding_override)?.1)
+    }
+
+    /// Whether `path` is shown through a textconv filter, and the name of the
+    /// encoding its diff is decoded with, read with a single attribute lookup.
+    pub fn diff_text_details(
+        &self,
+        path: impl AsRef<Path>,
+        encoding_override: Option<&str>,
+    ) -> io::Result<(bool, &'static str)> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let (uses_textconv, encoding) = self.text_details(path, encoding_override)?;
+        Ok((uses_textconv, encoding.name()))
+    }
+
+    fn text_details(
+        &self,
+        path: &Path,
+        encoding_override: Option<&str>,
+    ) -> io::Result<(bool, &'static Encoding)> {
+        let textconv = self.textconv_enabled()?;
+        let mut attributes = Vec::new();
+        if textconv {
+            attributes.push("diff");
+        }
+        if encoding_override.is_none() {
+            attributes.push("encoding");
+        }
+        let mut values = if attributes.is_empty() {
+            Vec::new()
+        } else {
+            self.git_attributes(path, &attributes)?
+        }
+        .into_iter();
+        if textconv && self.diff_driver_has_textconv(&values.next().unwrap_or_default())? {
+            return Ok((true, UTF_8));
+        }
+        let encoding = match encoding_override {
+            Some(label) => Self::encoding_from_label(label)?,
+            None => self.encoding_for_attribute(values.next().unwrap_or_default())?,
+        };
+        Ok((false, encoding))
+    }
+
+    fn encoding_for_attribute(&self, attribute: String) -> io::Result<&'static Encoding> {
+        let label = if matches!(attribute.as_str(), "" | "set" | "unset" | "unspecified") {
+            let output = git_config_output(Some(&self.root), &["--null", "--get", "gui.encoding"])?;
+            if output.status.code() == Some(1) {
+                return Ok(UTF_8);
+            }
+            let output = checked_output(output, "read gui.encoding")?;
+            let value = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git returned a malformed gui.encoding value",
+                )
+            })?;
+            std::str::from_utf8(value)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .to_owned()
+        } else {
+            attribute
+        };
+        if label.trim().is_empty() {
+            return Ok(UTF_8);
+        }
+        Self::encoding_from_label(&label)
+    }
+
+    fn encoding_from_label(label: &str) -> io::Result<&'static Encoding> {
+        let encoding = Encoding::for_label_no_replacement(label.trim().as_bytes()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("Unsupported diff encoding '{label}'; choose UTF-8 or an ASCII-compatible legacy encoding."))
+        })?;
+        if !encoding.is_ascii_compatible() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Diff encoding '{}' is not ASCII-compatible; use a UTF-8 textconv converter instead.",
+                    encoding.name()
+                ),
+            ));
+        }
+        Ok(encoding)
+    }
+
+    fn git_attribute(&self, path: &Path, attribute: &str) -> io::Result<String> {
+        Ok(self.git_attributes(path, &[attribute])?.remove(0))
+    }
+
+    fn git_attributes(&self, path: &Path, attributes: &[&str]) -> io::Result<Vec<String>> {
+        let output = git_command()
+            .args(["check-attr", "-z"])
+            .args(attributes)
+            .arg("--")
+            .arg(path)
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "read file attribute")?;
+        let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
+        let malformed = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a malformed file attribute",
+            )
+        };
+        if fields.len() != attributes.len() * 3 + 1 || !fields[attributes.len() * 3].is_empty() {
+            return Err(malformed());
+        }
+        attributes
+            .iter()
+            .zip(fields.chunks_exact(3))
+            .map(|(attribute, field)| {
+                if field[1] != attribute.as_bytes() {
+                    return Err(malformed());
+                }
+                std::str::from_utf8(field[2])
+                    .map(str::to_owned)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })
+            .collect()
+    }
+
+    pub fn diff_uses_textconv(&self, path: impl AsRef<Path>) -> io::Result<bool> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        if !self.textconv_enabled()? {
+            return Ok(false);
+        }
+        let driver = self.git_attribute(path, "diff")?;
+        self.diff_driver_has_textconv(&driver)
+    }
+
+    fn diff_driver_has_textconv(&self, driver: &str) -> io::Result<bool> {
+        if driver.is_empty() {
+            return Ok(false);
+        }
+        // Git prints special attribute states and identically named drivers alike.
+        // A matching converter must conservatively disable partial edits in either case.
+        let output = git_config_output(
+            Some(&self.root),
+            &["--null", "--get", &format!("diff.{driver}.textconv")],
+        )?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        let output = checked_output(output, "read textconv driver")?;
+        let command = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a malformed textconv command",
+            )
+        })?;
+        Ok(!command.is_empty())
+    }
+
+    fn textconv_enabled(&self) -> io::Result<bool> {
+        let output =
+            git_config_output(Some(&self.root), &["--type=bool", "--get", "gui.textconv"])?;
+        if output.status.code() == Some(1) {
+            return Ok(true);
+        }
+        let output = checked_output(output, "read gui.textconv")?;
+        match output.stdout.as_slice() {
+            b"true\n" => Ok(true),
+            b"false\n" => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned an invalid gui.textconv boolean",
+            )),
+        }
     }
 
     pub fn apply_diff_hunk(
@@ -610,26 +4331,45 @@ impl Repository {
         hunk_index: usize,
         unstage: bool,
     ) -> io::Result<()> {
+        self.apply_diff_hunk_with_options(path, hunk_index, unstage, DiffOptions::default())
+    }
+
+    pub fn apply_diff_hunk_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        hunk_index: usize,
+        unstage: bool,
+        options: DiffOptions,
+    ) -> io::Result<()> {
         let path = path.as_ref();
         validate_repo_relative(path)?;
-        if !unstage
-            && self
-                .status()?
-                .iter()
-                .any(|status| status.path == path && status.index_status == '?')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "untracked files must be staged as a whole file",
-            ));
+        let status = self.partial_file_status(path)?;
+        let remove_empty_added_file = unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == 'A');
+        let is_untracked = !unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == '?');
+        let diff = if is_untracked {
+            self.raw_untracked_diff(path, options)?
+        } else {
+            self.raw_file_diff(path, unstage, options)?
+        };
+        let mut patch = diff_hunk_patch(&diff, hunk_index)?;
+        if remove_empty_added_file {
+            patch = patch_for_added_file_reverse(&patch)?;
         }
-
-        let patch = patch_for_hunk(&self.diff(path, unstage)?, hunk_index)?;
         let mut command = git_command();
-        command
-            .args(["apply", "--cached"])
-            .current_dir(&self.root)
-            .stdin(Stdio::piped());
+        command.args(["apply", "--cached"]);
+        if options.context_lines == 0 {
+            command.arg("--unidiff-zero");
+        }
+        if options.ignore_whitespace {
+            command.arg("--ignore-whitespace");
+        }
+        command.current_dir(&self.root).stdin(Stdio::piped());
         if unstage {
             command.arg("--reverse");
         }
@@ -639,7 +4379,8 @@ impl Repository {
             .take()
             .ok_or_else(|| io::Error::other("could not open git apply input"))?
             .write_all(patch.as_bytes())?;
-        checked_output(child.wait_with_output()?, "apply diff hunk to index").map(|_| ())
+        checked_output(child.wait_with_output()?, "apply diff hunk to index")?;
+        self.remove_empty_added_index_file(path, remove_empty_added_file)
     }
 
     pub fn apply_diff_line(
@@ -649,23 +4390,39 @@ impl Repository {
         expected_line: &str,
         unstage: bool,
     ) -> io::Result<()> {
+        self.apply_diff_line_with_options(
+            path,
+            change_index,
+            expected_line,
+            unstage,
+            DiffOptions::default(),
+        )
+    }
+
+    pub fn apply_diff_line_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        change_index: usize,
+        expected_line: &str,
+        unstage: bool,
+        options: DiffOptions,
+    ) -> io::Result<()> {
         let path = path.as_ref();
         validate_repo_relative(path)?;
-        if !unstage
-            && self
-                .status()?
-                .iter()
-                .any(|status| status.path == path && status.index_status == '?')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "untracked files must be staged as a whole file",
-            ));
+        let status = self.partial_file_status(path)?;
+        let remove_empty_added_file = unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == 'A');
+        let is_untracked = status
+            .as_ref()
+            .is_some_and(|status| status.index_status == '?');
+        let diff = self.zero_context_diff(path, unstage, is_untracked, options)?;
+        let mut patch = patch_for_change_line(&diff, change_index, unstage)?;
+        if remove_empty_added_file {
+            patch = patch_for_added_file_reverse(&patch)?;
         }
-
-        let diff = self.zero_context_diff(path, unstage)?;
-        let patch = patch_for_change_line(&diff, change_index, unstage)?;
-        if patch.lines().last() != Some(expected_line) {
+        if patch.lines().rev().find(|line| !line.starts_with("\\ ")) != Some(expected_line) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "selected line changed; refresh the diff and try again",
@@ -677,6 +4434,9 @@ impl Repository {
             .args(["apply", "--cached", "--unidiff-zero"])
             .current_dir(&self.root)
             .stdin(Stdio::piped());
+        if options.ignore_whitespace {
+            command.arg("--ignore-whitespace");
+        }
         if unstage {
             command.arg("--reverse");
         }
@@ -686,7 +4446,32 @@ impl Repository {
             .take()
             .ok_or_else(|| io::Error::other("could not open git apply input"))?
             .write_all(patch.as_bytes())?;
-        checked_output(child.wait_with_output()?, "apply diff line to index").map(|_| ())
+        checked_output(child.wait_with_output()?, "apply diff line to index")?;
+        self.remove_empty_added_index_file(path, remove_empty_added_file)
+    }
+
+    pub fn apply_diff_lines_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        changes: &[(usize, String)],
+        unstage: bool,
+        options: DiffOptions,
+    ) -> io::Result<()> {
+        let mut changes: Vec<_> = changes
+            .iter()
+            .map(|(index, line)| (*index, line.as_str()))
+            .collect();
+        changes.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        for (change_index, expected_line) in changes {
+            self.apply_diff_line_with_options(
+                path.as_ref(),
+                change_index,
+                expected_line,
+                unstage,
+                options,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn revert_diff_line(
@@ -695,39 +4480,207 @@ impl Repository {
         change_index: usize,
         expected_line: &str,
     ) -> io::Result<()> {
+        self.revert_diff_line_with_options(
+            path,
+            change_index,
+            expected_line,
+            DiffOptions::default(),
+        )
+    }
+
+    pub fn revert_diff_line_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        change_index: usize,
+        expected_line: &str,
+        options: DiffOptions,
+    ) -> io::Result<()> {
+        self.revert_diff_line_with_undo(path, change_index, expected_line, options)
+            .map(|_| ())
+    }
+
+    pub fn revert_diff_line_with_undo(
+        &self,
+        path: impl AsRef<Path>,
+        change_index: usize,
+        expected_line: &str,
+        options: DiffOptions,
+    ) -> io::Result<RevertUndo> {
+        self.revert_diff_lines_with_undo(path, &[(change_index, expected_line.to_owned())], options)
+    }
+
+    pub fn revert_diff_lines_with_undo(
+        &self,
+        path: impl AsRef<Path>,
+        changes: &[(usize, String)],
+        options: DiffOptions,
+    ) -> io::Result<RevertUndo> {
         let path = path.as_ref();
         validate_repo_relative(path)?;
-        if self
-            .status()?
-            .iter()
-            .any(|status| status.path == path && status.index_status == '?')
-        {
+        if changes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "untracked files cannot be reverted line by line",
+                "no changed lines were selected",
             ));
         }
+        let is_untracked = self
+            .partial_file_status(path)?
+            .is_some_and(|status| status.index_status == '?');
+        let diff = self.zero_context_diff(path, false, is_untracked, options)?;
 
-        let diff = self.zero_context_diff(path, false)?;
-        let patch = patch_for_change_line(&diff, change_index, true)?;
-        if patch.lines().last() != Some(expected_line) {
+        let mut patches = Vec::with_capacity(changes.len());
+        let mut selected = changes.to_vec();
+        selected.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        for (position, (change_index, expected_line)) in selected.iter().enumerate() {
+            if position > 0 && selected[position - 1].0 == *change_index {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a changed line was selected more than once",
+                ));
+            }
+            let mut patch = patch_for_change_line(&diff, *change_index, true)?;
+            if patch.lines().rev().find(|line| !line.starts_with("\\ ")) != Some(expected_line) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "selected line changed; refresh the diff and try again",
+                ));
+            }
+            if is_untracked {
+                patch = patch_for_added_file_reverse(&patch)?;
+            }
+            patches.push(patch);
+        }
+
+        self.revert_patches_with_undo(path, patches, options.ignore_whitespace)
+    }
+
+    pub fn revert_diff_hunk_with_undo(
+        &self,
+        path: impl AsRef<Path>,
+        hunk_index: usize,
+        expected_patch: &str,
+        options: DiffOptions,
+    ) -> io::Result<RevertUndo> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let is_untracked = self
+            .partial_file_status(path)?
+            .is_some_and(|status| status.index_status == '?');
+        let diff = if is_untracked {
+            self.raw_untracked_diff(path, options)?
+        } else {
+            self.raw_file_diff(path, false, options)?
+        };
+        let patch = diff_hunk_patch(&diff, hunk_index)?;
+        if patch != expected_patch {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "selected line changed; refresh the diff and try again",
+                "selected hunk changed; refresh the diff and try again",
             ));
         }
+        self.revert_patches_with_undo(
+            path,
+            vec![if is_untracked {
+                patch_for_added_file_reverse(&patch)?
+            } else {
+                patch
+            }],
+            options.ignore_whitespace,
+        )
+    }
 
-        let mut child = git_command()
-            .args(["apply", "--reverse", "--unidiff-zero"])
+    fn revert_patches_with_undo(
+        &self,
+        path: &Path,
+        patches: Vec<String>,
+        ignore_whitespace: bool,
+    ) -> io::Result<RevertUndo> {
+        let repository = std::fs::canonicalize(&self.root)?;
+        let absolute_path = self.root.join(path);
+        let before = RevertFileState::read(&absolute_path)?;
+        for patch in &patches {
+            if let Err(error) = self.apply_revert_patch(patch, true, ignore_whitespace) {
+                if let Err(rollback) = before.restore(&absolute_path) {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "Revert failed ({error}); rolling back the selected lines also failed: {rollback}"
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+        let after = RevertFileState::read(&absolute_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Changes reverted, but their undo state could not be saved: {error}"),
+            )
+        })?;
+        Ok(RevertUndo {
+            repository,
+            path: path.to_path_buf(),
+            patches,
+            after,
+        })
+    }
+
+    fn apply_revert_patch(
+        &self,
+        patch: &str,
+        reverse: bool,
+        ignore_whitespace: bool,
+    ) -> io::Result<()> {
+        let mut command = git_command();
+        command.args(["apply", "--unidiff-zero"]);
+        if reverse {
+            command.arg("--reverse");
+        }
+        if ignore_whitespace {
+            command.arg("--ignore-whitespace");
+        }
+        let mut child = command
             .current_dir(&self.root)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
         child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("could not open git apply input"))?
             .write_all(patch.as_bytes())?;
-        checked_output(child.wait_with_output()?, "revert diff line").map(|_| ())
+        checked_output(child.wait_with_output()?, "apply reverted diff changes").map(|_| ())
+    }
+
+    pub fn undo_revert(&self, undo: &RevertUndo) -> io::Result<()> {
+        if std::fs::canonicalize(&self.root)? != undo.repository {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this revert belongs to another repository",
+            ));
+        }
+        // Zero-context patches are ambiguous after later edits, so require the saved postimage.
+        if RevertFileState::read(&self.root.join(&undo.path))? != undo.after {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file changed since the revert; undo was not applied",
+            ));
+        }
+        for patch in undo.patches.iter().rev() {
+            if let Err(error) = self.apply_revert_patch(patch, false, false) {
+                if let Err(rollback) = undo.after.restore(&self.root.join(&undo.path)) {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "Undo failed ({error}); restoring the reverted file state also failed: {rollback}"
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn untracked_diff(&self, path: impl AsRef<Path>) -> io::Result<String> {
@@ -739,7 +4692,33 @@ impl Repository {
         path: impl AsRef<Path>,
         options: DiffOptions,
     ) -> io::Result<String> {
-        validate_repo_relative(path.as_ref())?;
+        self.untracked_diff_with_encoding(path, options, None)
+    }
+
+    pub fn untracked_diff_with_encoding(
+        &self,
+        path: impl AsRef<Path>,
+        options: DiffOptions,
+        encoding_override: Option<&str>,
+    ) -> io::Result<String> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let textconv = self.textconv_enabled()?;
+        let (_, encoding) = self.text_details(path, encoding_override)?;
+        let bytes = self.untracked_diff_bytes(path, options, textconv)?;
+        decode_file_diff_output(bytes, encoding)
+    }
+
+    fn raw_untracked_diff(&self, path: &Path, options: DiffOptions) -> io::Result<String> {
+        decode_diff_output(self.untracked_diff_bytes(path, options, false)?)
+    }
+
+    fn untracked_diff_bytes(
+        &self,
+        path: &Path,
+        options: DiffOptions,
+        textconv: bool,
+    ) -> io::Result<Vec<u8>> {
         let mut command = git_command();
         command
             .args([
@@ -749,13 +4728,23 @@ impl Repository {
                 "--no-ext-diff",
                 "--no-color",
             ])
-            .arg(format!("--unified={}", options.context_lines.min(20)));
+            .arg(if options.whole_file {
+                "--unified=999999999".to_owned()
+            } else {
+                format!("--unified={}", options.context_lines.min(20))
+            });
+        command.args(self.diff_option_args()?);
+        command.arg(if textconv {
+            "--textconv"
+        } else {
+            "--no-textconv"
+        });
         if options.ignore_whitespace {
             command.arg("--ignore-all-space");
         }
         let output = command
             .args(["--", "/dev/null"])
-            .arg(path.as_ref())
+            .arg(path)
             .current_dir(&self.root)
             .output()?;
         let has_diff = output.status.code() == Some(1) && !output.stdout.is_empty();
@@ -765,13 +4754,30 @@ impl Repository {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
+    }
+
+    fn diff_option_args(&self) -> io::Result<Vec<String>> {
+        let output = git_config_output(Some(&self.root), &["--get", "gui.diffopts"])?;
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+        let output = checked_output(output, "read gui.diffopts")?;
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let arguments = parse_config_args(raw.trim())?;
+        if arguments.iter().any(|argument| argument == "--") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gui.diffopts may not contain an argument separator",
+            ));
+        }
+        Ok(arguments)
     }
 
     pub fn discard_worktree(&self, path: impl AsRef<Path>) -> io::Result<()> {
         validate_repo_relative(path.as_ref())?;
         let tracked = git_command()
-            .args(["ls-files", "--error-unmatch", "--"])
+            .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
             .arg(path.as_ref())
             .current_dir(&self.root)
             .output()?
@@ -779,13 +4785,13 @@ impl Repository {
             .success();
         let output = if tracked {
             git_command()
-                .args(["restore", "--worktree", "--"])
+                .args(["--literal-pathspecs", "restore", "--worktree", "--"])
                 .arg(path.as_ref())
                 .current_dir(&self.root)
                 .output()?
         } else {
             git_command()
-                .args(["clean", "-f", "--"])
+                .args(["--literal-pathspecs", "clean", "-f", "--"])
                 .arg(path.as_ref())
                 .current_dir(&self.root)
                 .output()?
@@ -806,6 +4812,14 @@ impl Repository {
         checked_output(output, "stage all changes").map(|_| ())
     }
 
+    pub fn stage_tracked(&self) -> io::Result<()> {
+        let output = git_command()
+            .args(["add", "--update"])
+            .current_dir(&self.root)
+            .output()?;
+        checked_output(output, "stage tracked changes").map(|_| ())
+    }
+
     pub fn unstage(&self, path: impl AsRef<Path>) -> io::Result<()> {
         validate_repo_relative(path.as_ref())?;
         let has_head = git_command()
@@ -815,19 +4829,66 @@ impl Repository {
             .status
             .success();
         let output = if has_head {
-            git_command()
-                .args(["reset", "--quiet", "HEAD", "--"])
-                .arg(path.as_ref())
-                .current_dir(&self.root)
-                .output()?
+            if let Some((source, destination)) = self.staged_rename_paths(path.as_ref())? {
+                git_command()
+                    .args(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"])
+                    .arg(source)
+                    .arg(destination)
+                    .current_dir(&self.root)
+                    .output()?
+            } else {
+                git_command()
+                    .args(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"])
+                    .arg(path.as_ref())
+                    .current_dir(&self.root)
+                    .output()?
+            }
         } else {
             git_command()
-                .args(["rm", "--cached", "--force", "--"])
+                .args(["--literal-pathspecs", "rm", "--cached", "--force", "--"])
                 .arg(path.as_ref())
                 .current_dir(&self.root)
                 .output()?
         };
         checked_output(output, "unstage file").map(|_| ())
+    }
+
+    fn staged_rename_paths(&self, path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+        let output = git_command()
+            .args([
+                "diff",
+                "--cached",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                "--diff-filter=R",
+                "HEAD",
+            ])
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "find staged rename")?;
+        let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        let mut index = 0;
+        while index < fields.len() {
+            let status = fields[index];
+            index += 1;
+            if status.is_empty() {
+                continue;
+            }
+            if !status.starts_with(b"R") || index + 1 >= fields.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed staged rename record",
+                ));
+            }
+            let source = path_from_git_bytes(fields[index])?;
+            let destination = path_from_git_bytes(fields[index + 1])?;
+            index += 2;
+            if path == source || path == destination {
+                return Ok(Some((source, destination)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn unstage_all(&self) -> io::Result<()> {
@@ -855,14 +4916,49 @@ impl Repository {
         checked_output(output, "unstage all changes").map(|_| ())
     }
 
+    pub fn committer_identity(&self) -> io::Result<String> {
+        let output = self.git_output(["var", "GIT_COMMITTER_IDENT"])?;
+        let ident = String::from_utf8(output.stdout).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Git committer identity is not UTF-8: {error}"),
+            )
+        })?;
+        let ident = ident.trim_end_matches(['\r', '\n']);
+        let (ident, timezone) = ident.rsplit_once(' ').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a malformed committer identity",
+            )
+        })?;
+        let (identity, timestamp) = ident.rsplit_once(' ').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a malformed committer identity",
+            )
+        })?;
+        if identity.is_empty()
+            || timestamp.parse::<i64>().is_err()
+            || timezone.len() != 5
+            || !matches!(timezone.as_bytes()[0], b'+' | b'-')
+            || !timezone.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a malformed committer identity",
+            ));
+        }
+        Ok(identity.to_owned())
+    }
+
     pub fn commit(&self, message: &str, amend: bool) -> io::Result<String> {
-        if message.trim().is_empty() {
+        let message = clean_commit_message(message);
+        if message.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "commit message must not be empty",
             ));
         }
-        let message = message.replace("\r\n", "\n").replace('\r', "\n");
 
         let mut command = git_command();
         command.arg("commit");
@@ -870,12 +4966,195 @@ impl Repository {
             command.arg("--amend");
         }
         let output = command
+            .arg("--cleanup=verbatim")
             .arg("-m")
             .arg(&message)
             .current_dir(&self.root)
             .output()?;
         let output = checked_output(output, "commit changes")?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    pub fn spellcheck_commit_message(&self, message: &str) -> io::Result<Vec<SpellCheckIssue>> {
+        self.spellcheck_commit_message_with_program(message, OsStr::new("aspell"))
+    }
+
+    fn spellcheck_commit_message_with_program(
+        &self,
+        message: &str,
+        program: &OsStr,
+    ) -> io::Result<Vec<SpellCheckIssue>> {
+        let dictionary = git_config_output(
+            Some(&self.root),
+            &["--null", "--get", "gui.spellingdictionary"],
+        )?;
+        let dictionary = if dictionary.status.code() == Some(1) {
+            None
+        } else {
+            let output = checked_output(dictionary, "read spelling dictionary")?;
+            let value = output.stdout.strip_suffix(b"\0").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git returned a malformed spelling dictionary",
+                )
+            })?;
+            Some(
+                std::str::from_utf8(value)
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("spelling dictionary is not UTF-8: {error}"),
+                        )
+                    })?
+                    .to_owned(),
+            )
+        };
+        if dictionary
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Spell checking is disabled by gui.spellingdictionary=none.",
+            ));
+        }
+
+        let mut lines = Vec::new();
+        let mut input = b"!\n".to_vec();
+        for (index, line) in message.split('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.trim().is_empty() || is_signoff_trailer(line) {
+                continue;
+            }
+            lines.push((index + 1, line));
+            input.push(b'^');
+            input.extend_from_slice(line.as_bytes());
+            input.push(b'\n');
+        }
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut command = background_command(program);
+        command.args(["--mode=none", "--encoding=utf-8"]);
+        if let Some(dictionary) = dictionary.filter(|value| !value.trim().is_empty()) {
+            command.arg(format!("--master={dictionary}"));
+        }
+        let mut child = command
+            .arg("pipe")
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("could not start Aspell: {error}"))
+            })?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("could not open Aspell input"))?
+            .write_all(&input)?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Aspell failed ({}): {}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        parse_aspell_output(&output.stdout, &lines)
+    }
+
+    /// Reads a squash message or commit template for a new draft.
+    /// Merge messages are provided by `snapshot` instead.
+    pub fn prepared_commit_message(&self) -> io::Result<Option<String>> {
+        self.prepare_commit_message_inner()
+    }
+
+    pub fn prepared_commit_message_after_amend(
+        &self,
+        saved_draft: &str,
+    ) -> io::Result<Option<String>> {
+        let hook = self.git_dir.join("hooks").join("prepare-commit-msg");
+        if !hook.is_file() {
+            return Ok(None);
+        }
+        let message = self.git_dir.join("PREPARE_COMMIT_MSG");
+        fs::write(&message, saved_draft)?;
+        git_command()
+            .args(["hook", "run", "prepare-commit-msg", "--"])
+            .arg(&message)
+            .arg("")
+            .arg("")
+            .current_dir(&self.root)
+            .output()
+            .and_then(|output| checked_output(output, "run prepare-commit-msg hook"))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("prepare-commit-msg hook failed after leaving amend: {error}"),
+                )
+            })?;
+        let updated = fs::read_to_string(&message)?;
+        if updated == saved_draft {
+            Ok(None)
+        } else {
+            Ok(Some(clean_commit_message(&updated)))
+        }
+    }
+
+    fn prepare_commit_message_inner(&self) -> io::Result<Option<String>> {
+        let squash_path = self.git_dir.join("SQUASH_MSG");
+        let message = match std::fs::read_to_string(&squash_path) {
+            Ok(message) => message,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let output = git_config_output(
+                    Some(&self.root),
+                    &["--null", "--path", "--get", "commit.template"],
+                )?;
+                if output.status.code() == Some(1) {
+                    return Ok(None);
+                }
+                let output = checked_output(output, "read commit.template")?;
+                let path = String::from_utf8(output.stdout).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("commit.template path is not UTF-8: {error}"),
+                    )
+                })?;
+                let path = path.strip_suffix('\0').ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Git returned a malformed commit.template path",
+                    )
+                })?;
+                if path.is_empty() {
+                    return Ok(None);
+                }
+                let path = self.root.join(path);
+                std::fs::read_to_string(&path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("read commit template '{}': {error}", path.display()),
+                    )
+                })?
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("read squash message '{}': {error}", squash_path.display()),
+                ));
+            }
+        };
+        Ok(Some(
+            message
+                .trim()
+                .lines()
+                .map(|line| line.trim_end_matches([' ', '\t', '\r']))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
     }
 
     pub fn last_commit_message(&self) -> io::Result<String> {
@@ -901,7 +5180,7 @@ impl Repository {
 
     fn git_path_operation(&self, operation: &str, path: &Path) -> io::Result<()> {
         let output = git_command()
-            .arg(operation)
+            .args(["--literal-pathspecs", operation])
             .arg("--")
             .arg(path)
             .current_dir(&self.root)
@@ -909,23 +5188,92 @@ impl Repository {
         checked_output(output, "stage file").map(|_| ())
     }
 
-    fn zero_context_diff(&self, path: &Path, staged: bool) -> io::Result<String> {
-        let mut command = git_command();
-        command
-            .args([
-                "--no-pager",
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "--unified=0",
-            ])
-            .current_dir(&self.root);
-        if staged {
-            command.arg("--cached");
+    fn zero_context_diff(
+        &self,
+        path: &Path,
+        staged: bool,
+        is_untracked: bool,
+        options: DiffOptions,
+    ) -> io::Result<String> {
+        if !staged && is_untracked {
+            return self.raw_untracked_diff(
+                path,
+                DiffOptions {
+                    context_lines: 0,
+                    whole_file: false,
+                    ..options
+                },
+            );
         }
-        let output = command.arg("--").arg(path).output()?;
-        let output = checked_output(output, "read zero-context diff")?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        self.raw_file_diff(
+            path,
+            staged,
+            DiffOptions {
+                context_lines: 0,
+                whole_file: false,
+                ..options
+            },
+        )
+    }
+
+    fn partial_file_status(&self, path: &Path) -> io::Result<Option<FileStatus>> {
+        let status = self
+            .status()?
+            .into_iter()
+            .find(|status| status.path == path);
+        if status.as_ref().is_some_and(|status| status.is_submodule) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Submodule changes must be staged or unstaged as a whole; open the submodule to edit its contents.",
+            ));
+        }
+        let (uses_textconv, encoding) = self.text_details(path, None)?;
+        if uses_textconv {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Text-converted previews cannot be applied as patches; stage or unstage this file as a whole.",
+            ));
+        }
+        if encoding != UTF_8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} previews are read-only for partial edits; stage or unstage this file as a whole.",
+                    encoding.name()
+                ),
+            ));
+        }
+        Ok(status)
+    }
+
+    fn remove_empty_added_index_file(&self, path: &Path, was_added: bool) -> io::Result<()> {
+        if !was_added
+            || !self
+                .status()?
+                .iter()
+                .any(|status| status.path == path && status.index_status == 'A')
+        {
+            return Ok(());
+        }
+
+        let mut object = OsString::from(":");
+        object.push(path.as_os_str());
+        let output = git_command()
+            .arg("--literal-pathspecs")
+            .arg("show")
+            .arg(object)
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "inspect staged file")?;
+        if output.stdout.is_empty() {
+            let output = git_command()
+                .args(["--literal-pathspecs", "rm", "--cached", "--force", "--"])
+                .arg(path)
+                .current_dir(&self.root)
+                .output()?;
+            checked_output(output, "remove empty staged file")?;
+        }
+        Ok(())
     }
 
     fn git_output<I, S>(&self, args: I) -> io::Result<Output>
@@ -936,6 +5284,25 @@ impl Repository {
         let output = git_command().args(args).current_dir(&self.root).output()?;
         checked_output(output, "run Git command")
     }
+}
+
+fn clean_commit_message(message: &str) -> String {
+    let normalized_message = message.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cleaned_lines = Vec::new();
+    for line in normalized_message.split('\n') {
+        let line = line.trim_end_matches(|character| matches!(character, ' ' | '\t'));
+        if line.is_empty() {
+            if !cleaned_lines.is_empty() && !cleaned_lines.last().is_some_and(String::is_empty) {
+                cleaned_lines.push(String::new());
+            }
+        } else {
+            cleaned_lines.push(line.to_owned());
+        }
+    }
+    while cleaned_lines.last().is_some_and(String::is_empty) {
+        cleaned_lines.pop();
+    }
+    cleaned_lines.join("\n")
 }
 
 fn validate_repo_relative(path: &Path) -> io::Result<()> {
@@ -956,7 +5323,169 @@ fn validate_repo_relative(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn patch_for_hunk(diff: &str, hunk_index: usize) -> io::Result<String> {
+fn decode_file_diff_output(bytes: Vec<u8>, encoding: &'static Encoding) -> io::Result<String> {
+    if encoding == UTF_8 {
+        return decode_diff_output(bytes);
+    }
+    let mut result = String::new();
+    let mut in_hunk = false;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --") {
+            in_hunk = false;
+        }
+        if line.starts_with(b"@@") {
+            in_hunk = true;
+        }
+        let content = in_hunk && matches!(line.first(), Some(b'+' | b'-' | b' ' | b'@'));
+        let text = if content {
+            encoding.decode_without_bom_handling_and_without_replacement(line)
+        } else {
+            std::str::from_utf8(line).ok().map(std::borrow::Cow::Borrowed)
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!(
+            "Git diff contains invalid {} data or non-UTF-8 metadata; preview decoding stopped without replacement characters.",
+            encoding.name()
+        )))?;
+        result.push_str(&text);
+    }
+    Ok(result)
+}
+
+fn is_signoff_trailer(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    line.split_once("-by:").is_some_and(|(prefix, rest)| {
+        !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+            && rest.contains('<')
+            && rest.contains('@')
+            && rest.contains('>')
+    })
+}
+
+fn parse_aspell_output(
+    bytes: &[u8],
+    checked_lines: &[(usize, &str)],
+) -> io::Result<Vec<SpellCheckIssue>> {
+    let output = std::str::from_utf8(bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Aspell returned non-UTF-8 output: {error}"),
+        )
+    })?;
+    let mut lines = output.lines();
+    let version = lines.next().unwrap_or_default();
+    if !version.starts_with("@(#) ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unrecognized Aspell response: {}", version.trim()),
+        ));
+    }
+
+    let mut issues = Vec::new();
+    let mut response = Vec::new();
+    let mut checked_index = 0;
+    for line in lines.chain(std::iter::once("")) {
+        if !line.is_empty() {
+            response.push(line);
+            continue;
+        }
+        if let Some(&(line_number, source)) = checked_lines.get(checked_index) {
+            for entry in response.drain(..) {
+                let (word, character_offset, suggestions) =
+                    if let Some(rest) = entry.strip_prefix("& ") {
+                        let (header, suggestions) = rest.split_once(':').ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "malformed Aspell suggestion response",
+                            )
+                        })?;
+                        let fields: Vec<_> = header.split_whitespace().collect();
+                        if fields.len() != 3 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "malformed Aspell word response",
+                            ));
+                        }
+                        let offset = fields[2].parse::<usize>().map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid Aspell character offset: {error}"),
+                            )
+                        })?;
+                        let suggestions = suggestions
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        (fields[0], offset, suggestions)
+                    } else if let Some(rest) = entry.strip_prefix("# ") {
+                        let fields: Vec<_> = rest.split_whitespace().collect();
+                        if fields.len() != 2 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "malformed Aspell unknown-word response",
+                            ));
+                        }
+                        let offset = fields[1].parse::<usize>().map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid Aspell character offset: {error}"),
+                            )
+                        })?;
+                        (fields[0], offset, Vec::new())
+                    } else {
+                        continue;
+                    };
+                let Some(byte_offset) = source
+                    .char_indices()
+                    .nth(character_offset.saturating_sub(1))
+                    .map(|(index, _)| index)
+                else {
+                    continue;
+                };
+                if !source[byte_offset..].starts_with(word) {
+                    continue;
+                }
+                issues.push(SpellCheckIssue {
+                    line: line_number,
+                    word: word.to_owned(),
+                    character_offset,
+                    suggestions,
+                });
+            }
+            checked_index += 1;
+        } else if !response.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Aspell returned more lines than requested",
+            ));
+        }
+    }
+    if checked_index != checked_lines.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Aspell returned incomplete spelling results",
+        ));
+    }
+    Ok(issues)
+}
+
+fn decode_diff_output(bytes: Vec<u8>) -> io::Result<String> {
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git diff output is not valid UTF-8.\n\
+             Partial edits require lossless UTF-8.\n\
+             Use whole-file staging/unstaging, or configure a textconv\n\
+             converter that emits UTF-8 for a readable preview.",
+        )
+    })
+}
+
+/// Extracts one text hunk, including its file header, from a single-file Git diff.
+pub fn diff_hunk_patch(diff: &str, hunk_index: usize) -> io::Result<String> {
     let lines: Vec<&str> = diff.split_inclusive('\n').collect();
     let hunk_starts: Vec<usize> = lines
         .iter()
@@ -1021,14 +5550,19 @@ fn patch_for_change_line(diff: &str, change_index: usize, reverse: bool) -> io::
             new_start
         };
 
-        for line in lines[hunk_start + 1..hunk_end].iter().copied() {
+        for (line_index, line) in lines[hunk_start + 1..hunk_end].iter().copied().enumerate() {
+            let marker = lines
+                .get(hunk_start + line_index + 2)
+                .filter(|line| line.starts_with("\\ "))
+                .copied()
+                .unwrap_or("");
             // git apply places zero-context hunks using the target side of the header.
             if line.starts_with('-') {
                 if current_change == change_index {
                     let target = if reverse { new_line } else { old_line };
                     let patch_header =
                         format!("@@ -{target},1 +{},0 @@\n", target.saturating_sub(1));
-                    return Ok(format!("{header}{patch_header}{line}"));
+                    return Ok(format!("{header}{patch_header}{line}{marker}"));
                 }
                 old_line += 1;
                 current_change += 1;
@@ -1043,7 +5577,7 @@ fn patch_for_change_line(diff: &str, change_index: usize, reverse: bool) -> io::
                         old_start + old_count
                     };
                     let patch_header = format!("@@ -{},0 +{target},1 @@\n", target - 1);
-                    return Ok(format!("{header}{patch_header}{line}"));
+                    return Ok(format!("{header}{patch_header}{line}{marker}"));
                 }
                 new_line += 1;
                 current_change += 1;
@@ -1058,6 +5592,184 @@ fn patch_for_change_line(diff: &str, change_index: usize, reverse: bool) -> io::
         io::ErrorKind::InvalidInput,
         "change index is outside the diff",
     ))
+}
+
+fn patch_for_added_file_reverse(patch: &str) -> io::Result<String> {
+    let lines: Vec<&str> = patch.split_inclusive('\n').collect();
+    let Some(hunk_start) = lines.iter().position(|line| line.starts_with("@@ ")) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "added-file patch does not contain a text hunk",
+        ));
+    };
+    let destination = lines[..hunk_start]
+        .iter()
+        .find_map(|line| line.strip_prefix("+++ "))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "added-file patch has no destination path",
+            )
+        })?;
+    let destination = destination.strip_suffix('\n').unwrap_or(destination);
+    let destination = destination.strip_suffix('\r').unwrap_or(destination);
+    let source = if let Some(path) = destination.strip_prefix("b/") {
+        format!("a/{path}")
+    } else if let Some(path) = destination.strip_prefix("\"b/") {
+        format!("\"a/{path}")
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "added-file patch has an invalid destination path",
+        ));
+    };
+
+    let mut result = String::new();
+    for line in &lines[..hunk_start] {
+        let header = line.strip_suffix('\n').unwrap_or(line);
+        let header = header.strip_suffix('\r').unwrap_or(header);
+        if header.starts_with("new file mode ") || header.starts_with("index ") {
+            continue;
+        }
+        if header.starts_with("--- /dev/null") {
+            result.push_str("--- ");
+            result.push_str(&source);
+            result.push('\n');
+        } else {
+            result.push_str(line);
+        }
+    }
+    result.push_str(&lines[hunk_start..].concat());
+    Ok(result)
+}
+
+fn parse_config_args(value: &str) -> io::Result<Vec<String>> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut active = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            active = true;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            active = true;
+            continue;
+        }
+        if let Some(expected) = quote {
+            if character == expected {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+            active = true;
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                active = true;
+            }
+            whitespace if whitespace.is_whitespace() => {
+                if active {
+                    arguments.push(std::mem::take(&mut current));
+                    active = false;
+                }
+            }
+            _ => {
+                current.push(character);
+                active = true;
+            }
+        }
+    }
+    if escaped {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gui.diffopts ends with an incomplete escape",
+        ));
+    }
+    if quote.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gui.diffopts contains an unterminated quote",
+        ));
+    }
+    if active {
+        arguments.push(current);
+    }
+    Ok(arguments)
+}
+
+fn parent_blame_line(diff: &str, target: usize) -> usize {
+    let (mut old_next, mut new_next) = (1, 1);
+    for (old_start, old_count, new_start, new_count) in diff.lines().filter_map(parse_hunk_ranges) {
+        if target < new_start || (new_count == 0 && target == new_start) {
+            break;
+        }
+        if target < new_start + new_count {
+            // Added lines have no exact parent location; use the nearest old line.
+            return if old_count == 0 {
+                old_start + 1
+            } else {
+                old_start + (target - new_start) * old_count / new_count
+            };
+        }
+        old_next = old_start + old_count.max(1);
+        new_next = new_start + new_count.max(1);
+    }
+    old_next + target.saturating_sub(new_next)
+}
+
+fn parse_blame_path(value: &str) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Git blame path");
+    let bytes = if let Some(quoted) = value.strip_prefix('"') {
+        let quoted = quoted.strip_suffix('"').ok_or_else(invalid)?;
+        let mut bytes = Vec::new();
+        let mut source = quoted.bytes();
+        while let Some(byte) = source.next() {
+            if byte != b'\\' {
+                bytes.push(byte);
+                continue;
+            }
+            let escaped = source.next().ok_or_else(invalid)?;
+            bytes.push(match escaped {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                b'\\' | b'"' => escaped,
+                b'0'..=b'3' => {
+                    let second = source
+                        .next()
+                        .filter(|b| matches!(b, b'0'..=b'7'))
+                        .ok_or_else(invalid)?;
+                    let third = source
+                        .next()
+                        .filter(|b| matches!(b, b'0'..=b'7'))
+                        .ok_or_else(invalid)?;
+                    (escaped - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                }
+                _ => return Err(invalid()),
+            });
+        }
+        bytes
+    } else {
+        value.as_bytes().to_vec()
+    };
+    if bytes.contains(&0) {
+        return Err(invalid());
+    }
+    let path = path_from_git_bytes(&bytes)?;
+    validate_repo_relative(&path)?;
+    Ok(path)
 }
 
 fn parse_hunk_ranges(line: &str) -> Option<(usize, usize, usize, usize)> {
@@ -1077,6 +5789,7 @@ fn parse_hunk_range(range: &str, sign: char) -> Option<(usize, usize)> {
 }
 
 fn ado_organization_from_remote(remote: &str) -> Option<String> {
+    let remote = remote.trim_end_matches('/');
     let remote = remote.strip_suffix(".git").unwrap_or(remote);
     if let Some(path) = remote.strip_prefix("https://dev.azure.com/") {
         let organization = path.split('/').next()?;
@@ -1084,7 +5797,13 @@ fn ado_organization_from_remote(remote: &str) -> Option<String> {
             .then(|| format!("https://dev.azure.com/{organization}"));
     }
     if let Some(path) = remote.strip_prefix("https://") {
-        let host = path.split('/').next()?;
+        let host_and_path = path.rsplit_once('@').map_or(path, |(_, rest)| rest);
+        if let Some(rest) = host_and_path.strip_prefix("dev.azure.com/") {
+            let organization = rest.split('/').next()?;
+            return valid_ado_organization(organization)
+                .then(|| format!("https://dev.azure.com/{organization}"));
+        }
+        let host = host_and_path.split('/').next()?;
         if let Some(organization) = host.strip_suffix(".visualstudio.com") {
             return valid_ado_organization(organization)
                 .then(|| format!("https://{organization}.visualstudio.com"));
@@ -1093,6 +5812,7 @@ fn ado_organization_from_remote(remote: &str) -> Option<String> {
     for prefix in [
         "git@ssh.dev.azure.com:v3/",
         "ssh://git@ssh.dev.azure.com/v3/",
+        "ssh://git@ssh.dev.azure.com:22/v3/",
     ] {
         if let Some(path) = remote.strip_prefix(prefix) {
             let organization = path.split('/').next()?;
@@ -1101,6 +5821,80 @@ fn ado_organization_from_remote(remote: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn ado_repository_web_url_from_remote(remote: &str) -> Option<String> {
+    let remote = remote.trim_end_matches('/');
+    let remote = remote.strip_suffix(".git").unwrap_or(remote);
+    for prefix in [
+        "git@ssh.dev.azure.com:v3/",
+        "ssh://git@ssh.dev.azure.com/v3/",
+        "ssh://git@ssh.dev.azure.com:22/v3/",
+    ] {
+        if let Some(path) = remote.strip_prefix(prefix) {
+            let mut segments = path.split('/');
+            let organization = segments.next()?;
+            let project = segments.next()?;
+            let repo = segments.next()?;
+            if segments.next().is_none()
+                && valid_ado_organization(organization)
+                && valid_ado_path_segment(project)
+                && valid_ado_path_segment(repo)
+            {
+                return Some(format!(
+                    "https://dev.azure.com/{organization}/{project}/_git/{repo}"
+                ));
+            }
+        }
+    }
+    if let Some(path) = remote.strip_prefix("https://") {
+        let host_and_path = path.rsplit_once('@').map_or(path, |(_, rest)| rest);
+        if let Some(rest) = host_and_path.strip_prefix("dev.azure.com/") {
+            let mut segments = rest.split('/');
+            let organization = segments.next()?;
+            let project = segments.next()?;
+            let git_marker = segments.next()?;
+            let repo = segments.next()?;
+            if git_marker.eq_ignore_ascii_case("_git")
+                && segments.next().is_none()
+                && valid_ado_organization(organization)
+                && valid_ado_path_segment(project)
+                && valid_ado_path_segment(repo)
+            {
+                return Some(format!(
+                    "https://dev.azure.com/{organization}/{project}/_git/{repo}"
+                ));
+            }
+        }
+        let (host, rest) = host_and_path.split_once('/')?;
+        if let Some(organization) = host.strip_suffix(".visualstudio.com") {
+            let rest = rest.strip_prefix("DefaultCollection/").unwrap_or(rest);
+            let mut segments = rest.split('/');
+            let project = segments.next()?;
+            let git_marker = segments.next()?;
+            let repo = segments.next()?;
+            if git_marker.eq_ignore_ascii_case("_git")
+                && segments.next().is_none()
+                && valid_ado_organization(organization)
+                && valid_ado_path_segment(project)
+                && valid_ado_path_segment(repo)
+            {
+                return Some(format!(
+                    "https://dev.azure.com/{organization}/{project}/_git/{repo}"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn valid_ado_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'?' | b'#' | b'\\' | b'"'))
 }
 
 fn valid_ado_organization(organization: &str) -> bool {
@@ -1210,39 +6004,6 @@ fn push_worktree_record(
     Ok(())
 }
 
-fn parse_status(bytes: &[u8]) -> io::Result<Vec<FileStatus>> {
-    let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
-    let mut statuses = Vec::new();
-    let mut index = 0;
-
-    while index < records.len() {
-        let record = records[index];
-        index += 1;
-        if record.is_empty() {
-            continue;
-        }
-        if record.len() < 4 || record[2] != b' ' {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed git status record",
-            ));
-        }
-
-        let path = path_from_git_bytes(&record[3..])?;
-        statuses.push(FileStatus {
-            path,
-            index_status: record[0] as char,
-            worktree_status: record[1] as char,
-        });
-
-        if matches!(record[0], b'R' | b'C') || matches!(record[1], b'R' | b'C') {
-            index += 1;
-        }
-    }
-
-    Ok(statuses)
-}
-
 type StatusV2 = (String, Vec<FileStatus>, Option<UpstreamStatus>);
 
 fn parse_status_v2(bytes: &[u8]) -> io::Result<StatusV2> {
@@ -1292,6 +6053,7 @@ fn parse_status_v2(bytes: &[u8]) -> io::Result<StatusV2> {
                     path: path_from_git_bytes(&record[2..])?,
                     index_status: '?',
                     worktree_status: '?',
+                    is_submodule: false,
                 });
             }
             Some(b'1') | Some(b'2') | Some(b'u') => {
@@ -1310,10 +6072,16 @@ fn parse_status_v2(bytes: &[u8]) -> io::Result<StatusV2> {
                     ));
                 }
                 let path_index = field_count - 1;
+                let mode_count = if record[0] == b'u' { 4 } else { 3 };
+                let is_submodule = fields[2].starts_with(b"S")
+                    || fields[3..3 + mode_count]
+                        .iter()
+                        .any(|mode| *mode == b"160000");
                 statuses.push(FileStatus {
                     path: path_from_git_bytes(fields[path_index])?,
                     index_status: porcelain_status_char(xy[0]),
                     worktree_status: porcelain_status_char(xy[1]),
+                    is_submodule,
                 });
                 if record[0] == b'2' {
                     index += 1;
@@ -1399,6 +6167,34 @@ fn path_from_git_bytes(bytes: &[u8]) -> io::Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+fn is_full_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn parse_commit_summaries(bytes: &[u8]) -> io::Result<Vec<CommitSummary>> {
+    let fields: Vec<&[u8]> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    if fields.len() % 5 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed git log output",
+        ));
+    }
+
+    Ok(fields
+        .chunks_exact(5)
+        .map(|record| CommitSummary {
+            hash: String::from_utf8_lossy(record[0]).into_owned(),
+            short_hash: String::from_utf8_lossy(record[1]).into_owned(),
+            subject: String::from_utf8_lossy(record[2]).into_owned(),
+            author: String::from_utf8_lossy(record[3]).into_owned(),
+            date: String::from_utf8_lossy(record[4]).trim().to_owned(),
+        })
+        .collect())
+}
+
 fn checked_output(output: Output, operation: &str) -> io::Result<Output> {
     if output.status.success() {
         Ok(output)
@@ -1417,9 +6213,1008 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn parses_status_records_and_renames() {
-        let statuses = parse_status(
-            b" M file with space.txt\0?? new.txt\0R  renamed name.txt\0old name.txt\0",
+    fn git_processes_use_an_isolated_global_config() {
+        let key = "gitGuiRustTest.isolation";
+        let output = background_command("git")
+            .args(["config", "--global", "--replace-all", key, "enabled"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not write isolated global config: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let origins = background_command("git")
+            .args(["config", "--global", "--show-origin", "--get", key])
+            .output()
+            .unwrap();
+        assert!(origins.status.success());
+        let origin = String::from_utf8_lossy(&origins.stdout);
+        assert!(
+            origin.contains("git-gui-rust-test-config-") && origin.contains("global.gitconfig"),
+            "Git used an unexpected global config origin: {origin}"
+        );
+        let cleanup = background_command("git")
+            .args(["config", "--global", "--unset-all", key])
+            .output()
+            .unwrap();
+        assert!(
+            cleanup.status.success(),
+            "could not clean isolated global config: {}",
+            String::from_utf8_lossy(&cleanup.stderr)
+        );
+    }
+
+    #[test]
+    fn cached_config_reads_match_git_output() {
+        let repository = TempRepository::new();
+        repository.git(["init", "-q"]);
+        fs::write(
+            repository.path.join(".git").join("included.cfg"),
+            "[cacheTest]\n\tincluded = fromInclude\n",
+        )
+        .unwrap();
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(repository.path.join(".git").join("config"))
+            .unwrap();
+        config
+            .write_all(
+                b"[cacheTest]\n\tflag\n\tempty =\n\tMixed = Yes\n\tnumber = 2\n\tzero = 0\n\
+                  \tbad = maybe\n\tmulti = first\n\tmulti = second\n\
+                  \ttemplate = templates/message.txt\n\thome = ~/message.txt\n\
+                  [include]\n\tpath = included.cfg\n\
+                  [remote \"Origin\"]\n\turl = https://example.invalid/repo.git\n\
+                  [guitool \"Run It\"]\n\tcmd = echo run\n",
+            )
+            .unwrap();
+        drop(config);
+
+        let queries: &[&[&str]] = &[
+            &["--get", "cachetest.flag"],
+            &["--null", "--get", "cachetest.flag"],
+            &["--get", "cachetest.empty"],
+            &["--type=bool", "--get", "cachetest.flag"],
+            &["--type=bool", "--get", "cachetest.empty"],
+            &["--type=bool", "--get", "CACHETEST.MIXED"],
+            &["--type=bool", "--get", "cachetest.number"],
+            &["--null", "--type=bool", "--get", "cachetest.zero"],
+            &["--type=bool", "--get", "cachetest.bad"],
+            &["--get", "cachetest.multi"],
+            &["--null", "--get-all", "cachetest.multi"],
+            &["--null", "--path", "--get", "cachetest.template"],
+            &["--path", "--get", "cachetest.home"],
+            &["--path", "--get", "cachetest.missing"],
+            &["--get", "cachetest.included"],
+            &["--local", "--get", "cachetest.included"],
+            &["--get", "cachetest.missing"],
+            &["--type=bool", "--get", "cachetest.missing"],
+            &["--get", "remote.Origin.url"],
+            &["--get", "remote.origin.url"],
+            &["--get-regexp", r"^cachetest\."],
+            &["--null", "--get-regexp", r"^cacheTest\."],
+            &["--local", "--get-regexp", r"^remote\..*\.url$"],
+            &["--local", "--null", "--get-regexp", r"^guitool\..*\.cmd$"],
+            &["--get-regexp", r"^nomatch\."],
+            &["--global", "--get", "cachetest.flag"],
+        ];
+        for query in queries {
+            let expected = background_command("git")
+                .arg("config")
+                .args(*query)
+                .current_dir(&repository.path)
+                .output()
+                .unwrap();
+            let actual = git_config_output(Some(&repository.path), query).unwrap();
+            assert_eq!(
+                (actual.status.code(), actual.stdout),
+                (expected.status.code(), expected.stdout),
+                "git config {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_config_reads_see_changes_made_outside_the_cache() {
+        let repository = TempRepository::new();
+        repository.git(["init", "-q"]);
+        let read = || {
+            let output =
+                git_config_output(Some(&repository.path), &["--get", "cachetest.value"]).unwrap();
+            (output.status.code(), output.stdout)
+        };
+        assert_eq!(read(), (Some(1), Vec::new()));
+
+        repository.git(["config", "cachetest.value", "one"]);
+        assert_eq!(read(), (Some(0), b"one\n".to_vec()));
+        repository.git(["config", "cachetest.value", "two"]);
+        assert_eq!(read(), (Some(0), b"two\n".to_vec()));
+
+        let write = git_config_output(
+            Some(&repository.path),
+            &["--local", "--replace-all", "cachetest.value", "three"],
+        )
+        .unwrap();
+        assert!(write.status.success());
+        assert_eq!(read(), (Some(0), b"three\n".to_vec()));
+    }
+
+    #[test]
+    fn conflict_base_preview_reads_stage_one_and_handles_missing_or_unsupported_stages() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("base.txt"), "base contents\n").unwrap();
+        temp.git(["add", "base.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let main = Repository::open(&temp.path).unwrap().head_label().unwrap();
+        temp.git(["switch", "-q", "-c", "theirs"]);
+        fs::write(temp.path.join("base.txt"), "theirs\n").unwrap();
+        temp.git(["commit", "-qam", "theirs"]);
+        temp.git(["switch", "-q", main.as_str()]);
+        fs::write(temp.path.join("base.txt"), "ours\n").unwrap();
+        temp.git(["commit", "-qam", "ours"]);
+        let output = background_command("git")
+            .args(["merge", "theirs"])
+            .current_dir(&temp.path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(
+            repository
+                .conflict_base_contents("base.txt")
+                .unwrap()
+                .unwrap(),
+            b"base contents\n"
+        );
+        assert!(repository.conflict_base_contents("missing").is_err());
+        assert!(repository.conflict_base_contents("../outside").is_err());
+        assert!(repository.merge_in_progress().unwrap());
+        assert!(
+            repository
+                .snapshot()
+                .unwrap()
+                .statuses
+                .iter()
+                .any(|status| status.path == Path::new("base.txt") && status.is_unmerged())
+        );
+        assert!(
+            fs::read_to_string(temp.path.join("base.txt"))
+                .unwrap()
+                .contains("<<<<<<<")
+        );
+
+        temp.git(["merge", "--abort"]);
+        temp.git(["switch", "-q", "-c", "add-theirs"]);
+        fs::write(temp.path.join("added.txt"), "theirs\n").unwrap();
+        temp.git(["add", "added.txt"]);
+        temp.git(["commit", "-qam", "add on theirs"]);
+        temp.git(["switch", "-q", main.as_str()]);
+        fs::write(temp.path.join("added.txt"), "ours\n").unwrap();
+        temp.git(["add", "added.txt"]);
+        temp.git(["commit", "-qm", "add on ours"]);
+        let output = background_command("git")
+            .args(["merge", "add-theirs"])
+            .current_dir(&temp.path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            repository.conflict_base_contents("added.txt").unwrap(),
+            None
+        );
+        assert!(
+            repository
+                .conflict_base_contents("added.txt/child")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn configured_gui_merge_tool_runs_and_git_stages_its_result() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("conflict.txt"), "base\n").unwrap();
+        temp.git(["add", "conflict.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let main = Repository::open(&temp.path).unwrap().head_label().unwrap();
+        temp.git(["switch", "-q", "-c", "theirs"]);
+        fs::write(temp.path.join("conflict.txt"), "theirs\n").unwrap();
+        temp.git(["commit", "-qam", "theirs"]);
+        temp.git(["switch", "-q", main.as_str()]);
+        fs::write(temp.path.join("conflict.txt"), "ours\n").unwrap();
+        temp.git(["commit", "-qam", "ours"]);
+        let output = background_command("git")
+            .args(["merge", "theirs"])
+            .current_dir(&temp.path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let repository = Repository::open(&temp.path).unwrap();
+        temp.git(["config", "merge.guitool", ""]);
+        let missing_tool = repository.run_merge_tool("conflict.txt").unwrap_err();
+        assert!(missing_tool.to_string().contains("merge.guitool"));
+        temp.git(["config", "--unset", "merge.guitool"]);
+        temp.git(["config", "merge.tool", "fixture"]);
+        temp.git([
+            "config",
+            "mergetool.fixture.cmd",
+            "printf '%s|%s|%s|%s' \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\" > \"$MERGED.marker\"",
+        ]);
+        temp.git(["config", "mergetool.fixture.trustExitCode", "true"]);
+        repository.run_merge_tool("conflict.txt").unwrap();
+        let recorded = fs::read_to_string(temp.path.join("conflict.txt.marker")).unwrap();
+        assert!(recorded.ends_with("|conflict.txt"));
+        for path in recorded.split('|').take(3) {
+            assert!(
+                !path.is_empty(),
+                "Git should supply all merge temporary paths"
+            );
+        }
+        assert!(repository.merge_in_progress().unwrap());
+        assert!(
+            repository
+                .snapshot()
+                .unwrap()
+                .statuses
+                .iter()
+                .any(|status| {
+                    status.path == Path::new("conflict.txt")
+                        && status.is_staged()
+                        && !status.is_unmerged()
+                })
+        );
+        assert!(fs::read_to_string(temp.path.join("conflict.txt")).is_ok());
+        assert!(repository.run_merge_tool("../outside").is_err());
+    }
+
+    #[test]
+    fn parent_blame_follows_renames_and_maps_lines_at_the_attributed_commit() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "core.quotePath", "true"]);
+        let old_path = Path::new("old [1] \u{e9}.txt");
+        let new_path = Path::new("renamed [1] \u{e9}.txt");
+        let initial: Vec<_> = (1..=20).map(|n| format!("line {n:02}")).collect();
+        fs::write(temp.path.join(old_path), initial.join("\n") + "\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let root = repository.tree_files("HEAD").unwrap().remove(0).commit_id;
+        fs::rename(temp.path.join(old_path), temp.path.join(new_path)).unwrap();
+        let mut changed = initial.clone();
+        changed.remove(4);
+        changed.splice(
+            0..0,
+            ["inserted first".to_owned(), "inserted second".to_owned()],
+        );
+        let middle = changed.iter().position(|line| line == "line 10").unwrap();
+        changed[middle] = "changed middle".to_owned();
+        changed.push("inserted last".to_owned());
+        fs::write(temp.path.join(new_path), changed.join("\n") + "\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "rename and edit"]);
+        let changed_commit = repository.tree_files("HEAD").unwrap().remove(0).commit_id;
+        changed.insert(0, "later insertion".to_owned());
+        fs::write(temp.path.join(new_path), changed.join("\n") + "\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "later change"]);
+        let snapshot = repository.tree_files("HEAD").unwrap().remove(0);
+        fs::write(temp.path.join(new_path), "keep working draft\n").unwrap();
+        let before = repository.status().unwrap();
+        let lines = repository
+            .blame_file(&snapshot.commit_id, new_path)
+            .unwrap();
+        let line = lines
+            .iter()
+            .find(|line| line.text == "changed middle")
+            .unwrap();
+        assert_eq!(line.commit_id, changed_commit);
+        assert_eq!(line.original_path, new_path);
+        assert_eq!(line.original_line_number, 11);
+        assert_eq!(line.line_number, 12);
+        let previous = line.previous.as_ref().unwrap();
+        assert_eq!(previous.commit_id, root);
+        assert_eq!(previous.path, old_path);
+        for (text, expected_line) in [
+            ("changed middle", 10),
+            ("inserted first", 1),
+            ("inserted second", 1),
+            ("inserted last", 20),
+        ] {
+            let line = lines.iter().find(|line| line.text == text).unwrap();
+            let parent = repository.blame_parent(line).unwrap();
+            assert_eq!(parent.commit_id, root);
+            assert_eq!(parent.path, old_path);
+            assert_eq!(parent.line_number, expected_line);
+            assert_eq!(
+                parent
+                    .lines
+                    .iter()
+                    .map(|line| &line.text)
+                    .collect::<Vec<_>>(),
+                initial.iter().collect::<Vec<_>>()
+            );
+            assert!(
+                repository
+                    .blame_parent(&parent.lines[0])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no earlier file version")
+            );
+        }
+        assert_eq!(repository.status().unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(temp.path.join(new_path)).unwrap(),
+            "keep working draft\n"
+        );
+    }
+
+    #[test]
+    fn blame_paths_decode_git_quoting_and_reject_malformed_or_escaping_paths() {
+        for (encoded, expected) in [
+            (r#""file \303\251.txt""#, "file \u{e9}.txt"),
+            (r#""file\tname\n.txt""#, "file\tname\n.txt"),
+            ("literal [1] space.txt", "literal [1] space.txt"),
+        ] {
+            assert_eq!(
+                super::parse_blame_path(encoded).unwrap(),
+                Path::new(expected)
+            );
+        }
+        for encoded in [
+            r#""missing end"#,
+            r#""bad\q""#,
+            r#""bad\777""#,
+            r#""bad\00""#,
+            r#""bad\000""#,
+            "../outside",
+            "/outside",
+            "",
+        ] {
+            assert!(super::parse_blame_path(encoded).is_err(), "{encoded}");
+        }
+    }
+
+    #[test]
+    fn blame_tracks_authors_at_the_pinned_commit_with_literal_paths() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        let path = Path::new("file [1] \u{e9}.txt");
+        fs::write(temp.path.join(path), "first\nsecond\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "initial lines"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let first = repository.tree_files("HEAD").unwrap().remove(0);
+        fs::write(
+            temp.path.join(path),
+            "first\nchanged\n\nlast without newline",
+        )
+        .unwrap();
+        temp.git(["add", "--all"]);
+        temp.git([
+            "-c",
+            "user.name=Second Author",
+            "commit",
+            "-qm",
+            "change lines",
+        ]);
+        let snapshot = repository.tree_files("HEAD").unwrap().remove(0);
+        temp.git(["commit", "--allow-empty", "-qm", "later commit"]);
+        fs::write(temp.path.join(path), "uncommitted draft\n").unwrap();
+        let lines = repository
+            .blame_file(&snapshot.commit_id, &snapshot.path)
+            .unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].commit_id, first.commit_id);
+        assert_eq!(lines[0].author, "Rust Git GUI Test");
+        assert_eq!(lines[0].summary, "initial lines");
+        for line in &lines[1..] {
+            assert_eq!(line.commit_id, snapshot.commit_id);
+            assert_eq!(line.author, "Second Author");
+            assert_eq!(line.summary, "change lines");
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.line_number)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "changed", "", "last without newline"]
+        );
+        let old = repository.blame_file(&first.commit_id, path).unwrap();
+        assert_eq!(
+            old.iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(repository.blame_file("HEAD", path).is_err());
+        assert!(
+            repository
+                .blame_file(&first.commit_id, Path::new("../outside"))
+                .is_err()
+        );
+        assert!(
+            repository
+                .blame_file(&first.commit_id, Path::new("missing"))
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join(path)).unwrap(),
+            "uncommitted draft\n"
+        );
+    }
+
+    #[test]
+    fn committed_file_browser_reads_snapshot_blobs_without_touching_worktree() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::create_dir(temp.path.join("folder with spaces")).unwrap();
+        let name = PathBuf::from("folder with spaces").join("file \u{e9}.txt");
+        fs::write(temp.path.join(&name), "first\n").unwrap();
+        fs::write(temp.path.join("-binary.dat"), [0, 255, 1]).unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "first"]);
+        fs::write(temp.path.join(&name), "second\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "second"]);
+        fs::write(temp.path.join(&name), "uncommitted draft\n").unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        let files = repository.tree_files("HEAD~1").unwrap();
+        assert_eq!(files.len(), 2);
+        let text = files.iter().find(|file| file.path == name).unwrap();
+        assert_eq!(
+            repository.blob_contents(&text.object_id).unwrap(),
+            b"first\n"
+        );
+        let binary = files
+            .iter()
+            .find(|file| file.path == Path::new("-binary.dat"))
+            .unwrap();
+        assert_eq!(
+            repository.blob_contents(&binary.object_id).unwrap(),
+            [0, 255, 1]
+        );
+        let current = repository.tree_files("HEAD").unwrap();
+        let text = current.iter().find(|file| file.path == name).unwrap();
+        assert_eq!(
+            repository.blob_contents(&text.object_id).unwrap(),
+            b"second\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join(&name)).unwrap(),
+            "uncommitted draft\n"
+        );
+        assert!(repository.tree_files("--all").is_err());
+        assert!(repository.tree_files("missing").is_err());
+        assert!(repository.blob_contents("--batch").is_err());
+        let commit = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            repository
+                .blob_contents(String::from_utf8_lossy(&commit.stdout).trim())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn committed_file_browser_reports_gitlink_commit_without_reading_it_as_blob() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "tracked\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let target = repository
+            .git_output(["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout
+            .split(|byte| byte.is_ascii_whitespace())
+            .next()
+            .unwrap()
+            .to_owned();
+        let target = String::from_utf8(target).unwrap();
+        temp.git([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            target.as_str(),
+            "module",
+        ]);
+        temp.git(["commit", "-qm", "add gitlink"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.tree_files("HEAD").unwrap().len(), 1);
+        let submodules = repository.tree_submodules("HEAD").unwrap();
+        assert_eq!(submodules.len(), 1);
+        assert!(submodules[0].is_submodule);
+        assert_eq!(submodules[0].path, Path::new("module"));
+        assert_eq!(submodules[0].object_id, target);
+    }
+
+    #[test]
+    fn working_tree_browser_lists_visible_files_and_reads_live_contents() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join(".gitignore"), "ignored.*\n").unwrap();
+        fs::write(temp.path.join("tracked.txt"), "committed\n").unwrap();
+        fs::write(temp.path.join("deleted.txt"), "committed\n").unwrap();
+        temp.git(["add", "--all"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        fs::write(temp.path.join("tracked.txt"), "working change\n").unwrap();
+        fs::remove_file(temp.path.join("deleted.txt")).unwrap();
+        fs::write(temp.path.join("new file.txt"), "untracked contents\n").unwrap();
+        fs::write(temp.path.join("ignored.tmp"), "ignored contents\n").unwrap();
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let before = repository.status().unwrap();
+        assert_eq!(
+            repository.working_tree_files().unwrap(),
+            [
+                PathBuf::from(".gitignore"),
+                PathBuf::from("new file.txt"),
+                PathBuf::from("tracked.txt"),
+            ]
+        );
+        assert_eq!(
+            repository
+                .working_tree_file_contents(Path::new("tracked.txt"))
+                .unwrap(),
+            b"working change\n"
+        );
+        assert_eq!(
+            repository
+                .working_tree_file_contents(Path::new("new file.txt"))
+                .unwrap(),
+            b"untracked contents\n"
+        );
+        assert!(
+            repository
+                .working_tree_file_contents(Path::new("../outside"))
+                .is_err()
+        );
+        assert_eq!(repository.status().unwrap(), before);
+    }
+
+    #[test]
+    fn branch_actions_use_branch_refs_when_a_tag_has_the_same_name() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "first"]);
+        temp.git(["branch", "target"]);
+        temp.git(["commit", "--allow-empty", "-qm", "second"]);
+        temp.git(["branch", "release"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        repository.create_tag("release", "HEAD~1", None).unwrap();
+        assert!(
+            repository
+                .branches()
+                .unwrap()
+                .contains(&"release".to_owned())
+        );
+        repository.switch_branch("target").unwrap();
+        repository.merge_branch("release").unwrap();
+        assert_eq!(
+            repository.git_output(["rev-parse", "HEAD"]).unwrap().stdout,
+            repository
+                .git_output(["rev-parse", "refs/heads/release"])
+                .unwrap()
+                .stdout,
+        );
+        repository.switch_branch("release").unwrap();
+        assert_eq!(repository.head_label().unwrap(), "release");
+        assert!(repository.delete_branch("release").is_err());
+    }
+
+    #[test]
+    fn remote_tags_are_explicit_nonforcing_cancellable_and_keep_local_refs() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "first"]);
+        temp.git(["commit", "--allow-empty", "-qm", "second"]);
+        let remote_path = temp.path.join("remote with spaces.git");
+        temp.git(["init", "--bare", "-q", remote_path.to_str().unwrap()]);
+        let repository = Repository::open(&temp.path).unwrap();
+        repository
+            .add_remote("origin", remote_path.to_str().unwrap())
+            .unwrap();
+        temp.git(["branch", "release"]);
+        temp.git(["push", "origin", "refs/heads/release:refs/heads/release"]);
+        repository
+            .create_tag("release", "HEAD~1", Some("first release"))
+            .unwrap();
+        repository
+            .create_tag("not-selected", "HEAD", Some("not pushed"))
+            .unwrap();
+        temp.git(["config", "push.followTags", "true"]);
+        let token = CancellationToken::default();
+        assert!(repository.remote_tags("origin", &token).unwrap().is_empty());
+        repository.push_tag("origin", "release", &token).unwrap();
+        assert_eq!(
+            repository.remote_tags("origin", &token).unwrap(),
+            ["release"]
+        );
+        let original = repository
+            .git_output(["ls-remote", "--tags", "--refs", "origin"])
+            .unwrap()
+            .stdout;
+        repository.delete_tag("release").unwrap();
+        repository.create_tag("release", "HEAD", None).unwrap();
+        assert!(repository.push_tag("origin", "release", &token).is_err());
+        assert_eq!(
+            repository
+                .git_output(["ls-remote", "--tags", "--refs", "origin"])
+                .unwrap()
+                .stdout,
+            original
+        );
+        assert!(repository.push_tag("origin", "missing", &token).is_err());
+        assert!(
+            repository
+                .delete_remote_tag("origin", "release:refs/heads/release", &token)
+                .is_err()
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        for result in [
+            repository.remote_tags("origin", &cancelled).map(|_| ()),
+            repository.push_tag("origin", "release", &cancelled),
+            repository.delete_remote_tag("origin", "release", &cancelled),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        }
+        repository
+            .delete_remote_tag("origin", "release", &token)
+            .unwrap();
+        assert!(repository.remote_tags("origin", &token).unwrap().is_empty());
+        assert!(repository.tags().unwrap().contains(&"release".to_owned()));
+        repository
+            .git_output(["show-ref", "--verify", "refs/heads/release"])
+            .unwrap();
+        let branch = repository
+            .git_output(["ls-remote", "--heads", "origin", "release"])
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branch.stdout).contains("refs/heads/release"));
+    }
+
+    #[test]
+    fn local_tags_support_annotations_targets_and_safe_deletion() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "first"]);
+        temp.git(["commit", "--allow-empty", "-qm", "second"]);
+        temp.git(["config", "tag.gpgSign", "true"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        repository
+            .create_tag("release/light", "HEAD~1", None)
+            .unwrap();
+        repository
+            .create_tag(
+                "release/annotated",
+                "HEAD",
+                Some("Release notes\n\nDetails"),
+            )
+            .unwrap();
+        assert_eq!(
+            repository.tags().unwrap(),
+            ["release/annotated", "release/light"]
+        );
+        for (tag, kind) in [("release/light", "commit"), ("release/annotated", "tag")] {
+            let output = repository
+                .git_output(["cat-file", "-t", &format!("refs/tags/{tag}")])
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), kind);
+        }
+        let first = repository.git_output(["rev-parse", "HEAD~1"]).unwrap();
+        let light = repository
+            .git_output(["rev-parse", "refs/tags/release/light"])
+            .unwrap();
+        assert_eq!(first.stdout, light.stdout);
+        let annotation = repository
+            .git_output(["cat-file", "-p", "refs/tags/release/annotated"])
+            .unwrap();
+        assert!(String::from_utf8_lossy(&annotation.stdout).contains("Release notes\n\nDetails"));
+        assert!(
+            repository
+                .create_tag("release/light", "HEAD", None)
+                .is_err()
+        );
+        assert_eq!(
+            repository
+                .git_output(["rev-parse", "refs/tags/release/light"])
+                .unwrap()
+                .stdout,
+            first.stdout
+        );
+        for (name, target, message) in [
+            ("bad name", "HEAD", None),
+            ("--force", "HEAD", None),
+            ("", "HEAD", None),
+            ("invalid-target", "--all", None),
+            ("missing-target", "missing", None),
+            ("blank-note", "HEAD", Some(" ")),
+        ] {
+            assert!(repository.create_tag(name, target, message).is_err());
+        }
+        assert_eq!(repository.tags().unwrap().len(), 2);
+        repository.delete_tag("release/light").unwrap();
+        assert!(repository.delete_tag("missing").is_err());
+        assert_eq!(repository.tags().unwrap(), ["release/annotated"]);
+        let head = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        let tagged = repository
+            .git_output(["rev-parse", "release/annotated^{commit}"])
+            .unwrap();
+        assert_eq!(head.stdout, tagged.stdout);
+    }
+
+    #[test]
+    fn remote_management_validates_input_and_preserves_existing_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        for (name, url) in [
+            ("", "repository"),
+            ("origin", " "),
+            ("bad name", "repository"),
+        ] {
+            assert!(repository.add_remote(name, url).is_err());
+        }
+        assert!(repository.remotes().unwrap().is_empty());
+        let source = temp.path.join("source with spaces");
+        let source = source.to_str().unwrap();
+        repository.add_remote("origin", source).unwrap();
+        assert!(repository.add_remote("origin", "different").is_err());
+        let output = repository
+            .git_output(["remote", "get-url", "origin"])
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), source);
+        assert!(repository.remove_remote("missing").is_err());
+        assert_eq!(repository.remotes().unwrap(), ["origin"]);
+        repository.remove_remote("origin").unwrap();
+        assert!(repository.remotes().unwrap().is_empty());
+        repository.add_remote("--mirror", source).unwrap();
+        assert_eq!(repository.remotes().unwrap(), ["--mirror"]);
+        repository.remove_remote("--mirror").unwrap();
+        assert!(repository.remotes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn creates_and_clones_local_repositories_without_overwriting() {
+        let temp = TempRepository::new();
+        let source = temp.path.join("source");
+        let repository = Repository::create(&source).unwrap();
+        assert_eq!(repository.root(), source);
+        assert_eq!(
+            Repository::create(&source).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(Repository::create("relative-repository").is_err());
+        temp.git([
+            "-C",
+            source.to_str().unwrap(),
+            "config",
+            "user.name",
+            "Rust Git GUI Test",
+        ]);
+        temp.git([
+            "-C",
+            source.to_str().unwrap(),
+            "config",
+            "user.email",
+            "rust-git-gui@example.invalid",
+        ]);
+        temp.git([
+            "-C",
+            source.to_str().unwrap(),
+            "config",
+            "commit.gpgsign",
+            "false",
+        ]);
+        fs::write(source.join("tracked.txt"), "test contents\n").unwrap();
+        temp.git(["-C", source.to_str().unwrap(), "add", "tracked.txt"]);
+        temp.git(["-C", source.to_str().unwrap(), "commit", "-qm", "initial"]);
+
+        let target = temp.path.join("clone");
+        let clone = Repository::clone_from(
+            source.to_str().unwrap(),
+            &target,
+            CloneMode::Standard,
+            true,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(clone.root(), target);
+        assert_eq!(
+            fs::read_to_string(target.join("tracked.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "test contents\n"
+        );
+        let occupied = temp.path.join("occupied");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("keep.txt"), "do not overwrite").unwrap();
+        assert!(
+            Repository::clone_from(
+                source.to_str().unwrap(),
+                &occupied,
+                CloneMode::Standard,
+                false,
+                &CancellationToken::default()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(occupied.join("keep.txt")).unwrap(),
+            "do not overwrite"
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let cancelled_target = temp.path.join("cancelled");
+        assert_eq!(
+            Repository::clone_from(
+                source.to_str().unwrap(),
+                &cancelled_target,
+                CloneMode::Standard,
+                false,
+                &cancelled
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!cancelled_target.exists());
+
+        let full_path = temp.path.join("full copy");
+        let full = Repository::clone_from(
+            source.to_str().unwrap(),
+            &full_path,
+            CloneMode::FullCopy,
+            false,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let shared_path = temp.path.join("shared clone");
+        let shared = Repository::clone_from(
+            source.to_str().unwrap(),
+            &shared_path,
+            CloneMode::Shared,
+            false,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(!full.git_dir.join("objects/info/alternates").exists());
+        assert!(shared.git_dir.join("objects/info/alternates").is_file());
+        temp.git([
+            "-C",
+            shared_path.to_str().unwrap(),
+            "cat-file",
+            "-e",
+            "HEAD",
+        ]);
+        fs::rename(&source, temp.path.join("moved source")).unwrap();
+        temp.git(["-C", full_path.to_str().unwrap(), "fsck", "--full"]);
+        let shared_objects = background_command("git")
+            .args(["cat-file", "-e", "HEAD"])
+            .current_dir(&shared_path)
+            .output()
+            .unwrap();
+        assert!(
+            !shared_objects.status.success(),
+            "shared clone should depend on objects in its original source"
+        );
+    }
+
+    #[test]
+    fn shared_clone_rejects_nonlocal_sources_before_creating_destination() {
+        let temp = TempRepository::new();
+        for source in [
+            "https://example.invalid/repo.git",
+            "file:///missing/repo.git",
+        ] {
+            let target = temp.path.join("clone");
+            let error = Repository::clone_from(
+                source,
+                &target,
+                CloneMode::Shared,
+                false,
+                &CancellationToken::default(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("local repository"));
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn cancels_clone_while_local_server_is_blocked() {
+        let temp = TempRepository::new();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let (stop_sender, stop_receiver) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        ready_sender.send(()).unwrap();
+                        let _ = stop_receiver.recv_timeout(Duration::from_secs(30));
+                        drop(stream);
+                        return;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if stop_receiver.try_recv().is_ok() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(error) => panic!("local clone server failed: {error}"),
+                }
+            }
+        });
+        let target = temp.path.join("clone");
+        let cancellation = CancellationToken::default();
+        let clone_cancellation = cancellation.clone();
+        let clone = thread::spawn(move || {
+            Repository::clone_from(
+                &format!("http://{address}/repository.git"),
+                target,
+                CloneMode::Standard,
+                false,
+                &clone_cancellation,
+            )
+        });
+        let server_started = ready_receiver.recv_timeout(Duration::from_secs(20)).is_ok();
+        let started = std::time::Instant::now();
+        cancellation.cancel();
+        let result = clone.join().unwrap();
+        let elapsed = started.elapsed();
+        let _ = stop_sender.send(());
+        server.join().unwrap();
+        assert!(
+            server_started,
+            "the local clone server received no connection"
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "clone cancellation took {elapsed:?}; expected under 5 seconds"
+        );
+    }
+
+    #[test]
+    fn parses_porcelain_v2_status_records_and_renames() {
+        let (_, statuses, _) = parse_status_v2(
+            b"# branch.head main\0\
+              1 .M N... 100644 100644 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 file with space.txt\0\
+              ? new.txt\0\
+              2 R. N... 100644 100644 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 R100 renamed name.txt\0\
+              old name.txt\0",
         )
         .unwrap();
 
@@ -1429,6 +7224,364 @@ mod tests {
         assert_eq!(statuses[0].path, PathBuf::from("file with space.txt"));
         assert_eq!(statuses[2].index_status, 'R');
         assert_eq!(statuses[2].path, PathBuf::from("renamed name.txt"));
+    }
+
+    #[test]
+    fn submodule_status_preserves_gitlinks_for_renames_deletions_and_conflicts() {
+        let (_, statuses, _) = parse_status_v2(
+            b"# branch.head main\0\
+              1 .M S.MU 160000 160000 160000 aaaa bbbb module\0\
+              1 D. N... 160000 000000 000000 aaaa bbbb deleted\0\
+              2 R. N... 160000 160000 160000 aaaa bbbb R100 renamed\0old\0\
+              u UU N... 160000 160000 160000 160000 aaaa bbbb cccc conflicted\0\
+              1 .M N... 100644 100644 100644 aaaa bbbb plain.txt\0",
+        )
+        .unwrap();
+        assert!(statuses[..4].iter().all(|status| status.is_submodule));
+        assert!(!statuses[4].is_submodule);
+        assert!(statuses[3].is_unmerged());
+    }
+
+    #[test]
+    fn submodule_diffs_opening_and_whole_path_staging_preserve_nested_work() {
+        let source = TempRepository::new();
+        source.git(["init", "-q"]);
+        source.configure_identity();
+        fs::write(source.path.join("tracked.txt"), "initial\n").unwrap();
+        source.git(["add", "tracked.txt"]);
+        source.git(["commit", "-qm", "module initial"]);
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        let module = "module [one]";
+        temp.git([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--",
+            source.path.to_str().unwrap(),
+            module,
+        ]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(
+            repository
+                .status()
+                .unwrap()
+                .iter()
+                .any(|status| status.path == Path::new(module) && status.is_submodule)
+        );
+        assert!(
+            repository
+                .apply_diff_hunk(module, 0, true)
+                .unwrap_err()
+                .to_string()
+                .contains("as a whole")
+        );
+        temp.git(["commit", "-qm", "add submodule"]);
+        temp.git([
+            "-C",
+            module,
+            "-c",
+            "user.name=Rust Git GUI Test",
+            "-c",
+            "user.email=rust-git-gui@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "module update",
+        ]);
+        fs::write(
+            temp.path.join(module).join("tracked.txt"),
+            "keep local edit\n",
+        )
+        .unwrap();
+        let before = repository.status().unwrap();
+        assert!(before[0].is_submodule && before[0].is_unstaged());
+        assert!(
+            repository
+                .diff(module, false)
+                .unwrap()
+                .contains("module update")
+        );
+        let nested = repository.open_submodule(module).unwrap();
+        assert_eq!(
+            nested.root().canonicalize().unwrap(),
+            temp.path.join(module).canonicalize().unwrap()
+        );
+        let nested_before = nested.status().unwrap();
+        for result in [
+            repository.apply_diff_hunk(module, 0, false),
+            repository.apply_diff_line(module, 0, "-Subproject commit old", false),
+            repository.revert_diff_line(module, 0, "+Subproject commit new"),
+            repository
+                .revert_diff_hunk_with_undo(module, 0, "", DiffOptions::default())
+                .map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("as a whole"));
+        }
+        assert_eq!(repository.status().unwrap(), before);
+        repository.stage(module).unwrap();
+        assert!(repository.status().unwrap()[0].is_staged());
+        assert!(
+            repository
+                .diff(module, true)
+                .unwrap()
+                .contains("module update")
+        );
+        for result in [
+            repository.apply_diff_hunk(module, 0, true),
+            repository.apply_diff_line(module, 0, "+Subproject commit new", true),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("as a whole"));
+        }
+        repository.unstage(module).unwrap();
+        assert_eq!(repository.status().unwrap(), before);
+        temp.git([
+            "--literal-pathspecs",
+            "update-index",
+            "--force-remove",
+            "--",
+            module,
+        ]);
+        assert!(
+            repository
+                .apply_diff_hunk(module, 0, true)
+                .unwrap_err()
+                .to_string()
+                .contains("as a whole")
+        );
+        repository.unstage(module).unwrap();
+        assert_eq!(repository.status().unwrap(), before);
+        assert_eq!(nested.status().unwrap(), nested_before);
+        assert_eq!(
+            fs::read_to_string(temp.path.join(module).join("tracked.txt")).unwrap(),
+            "keep local edit\n"
+        );
+        temp.git(["submodule", "deinit", "-f", "--", module]);
+        assert!(
+            repository
+                .open_submodule(module)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not initialized")
+        );
+        assert!(repository.open_submodule("../outside").is_err());
+    }
+
+    #[test]
+    fn submodule_conflicts_record_selected_commits_without_touching_nested_work() {
+        fn restore_stages(repository: &Repository, path: &str, stages: &[&UnmergedStage]) {
+            let mut input = format!("0 {}\t{path}\0", "0".repeat(stages[0].object_id.len()));
+            for entry in stages {
+                input.push_str(&format!(
+                    "{} {} {}\t{path}\0",
+                    entry.mode, entry.object_id, entry.stage as char
+                ));
+            }
+            let mut child = git_command()
+                .args(["update-index", "-z", "--index-info"])
+                .current_dir(repository.root())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            checked_output(
+                child.wait_with_output().unwrap(),
+                "restore conflict fixture",
+            )
+            .unwrap();
+        }
+
+        let source = TempRepository::new();
+        source.git(["init", "-q"]);
+        source.configure_identity();
+        fs::write(source.path.join("tracked.txt"), "base\n").unwrap();
+        source.git(["add", "tracked.txt"]);
+        source.git(["commit", "-qm", "module base"]);
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        let module = "module, [one]";
+        temp.git([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--",
+            source.path.to_str().unwrap(),
+            module,
+        ]);
+        temp.git(["commit", "-qm", "parent base"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let main = repository.head_label().unwrap();
+        temp.git(["branch", "parent-theirs"]);
+        let nested = repository.open_submodule(module).unwrap();
+        let base = nested.recent_commits(1).unwrap().remove(0).hash;
+        temp.git(["-C", module, "switch", "-q", "-c", "module-ours"]);
+        temp.git([
+            "-C",
+            module,
+            "-c",
+            "user.name=Rust Git GUI Test",
+            "-c",
+            "user.email=rust-git-gui@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "module ours",
+        ]);
+        let ours = nested.recent_commits(1).unwrap().remove(0).hash;
+        repository.stage(module).unwrap();
+        temp.git(["commit", "-qm", "parent ours"]);
+        temp.git(["switch", "-q", "parent-theirs"]);
+        temp.git(["-C", module, "switch", "-q", "-c", "module-theirs", &base]);
+        temp.git([
+            "-C",
+            module,
+            "-c",
+            "user.name=Rust Git GUI Test",
+            "-c",
+            "user.email=rust-git-gui@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "module theirs",
+        ]);
+        let theirs = nested.recent_commits(1).unwrap().remove(0).hash;
+        repository.stage(module).unwrap();
+        temp.git(["commit", "-qm", "parent theirs"]);
+        temp.git(["switch", "-q", &main]);
+        assert_eq!(
+            repository.merge_branch("parent-theirs").unwrap(),
+            MergeResult::Conflicts
+        );
+        temp.git(["-C", module, "switch", "-q", "module-theirs"]);
+        fs::write(
+            temp.path.join(module).join("tracked.txt"),
+            "keep local edit\n",
+        )
+        .unwrap();
+        let stages = repository.unmerged_stage_modes(Path::new(module)).unwrap();
+        assert_eq!(stages.len(), 3);
+        assert!(
+            repository
+                .run_merge_tool(module)
+                .unwrap_err()
+                .to_string()
+                .contains("submodule conflicts")
+        );
+        let all: Vec<_> = stages.iter().collect();
+        let before = nested.status().unwrap();
+        for (side, expected) in [(ConflictSide::Ours, &ours), (ConflictSide::Theirs, &theirs)] {
+            restore_stages(&repository, module, &all);
+            if side == ConflictSide::Ours {
+                repository.resolve_submodule_conflict(module, side).unwrap();
+            } else {
+                repository.resolve_conflict(module, side).unwrap();
+            }
+            assert!(
+                repository
+                    .unmerged_stage_modes(Path::new(module))
+                    .unwrap()
+                    .is_empty()
+            );
+            let index = repository
+                .git_output(["--literal-pathspecs", "ls-files", "--stage", "--", module])
+                .unwrap();
+            assert!(
+                String::from_utf8(index.stdout)
+                    .unwrap()
+                    .starts_with(&format!("160000 {expected} 0\t"))
+            );
+            assert_eq!(nested.recent_commits(1).unwrap()[0].hash, theirs);
+            assert_eq!(nested.status().unwrap(), before);
+        }
+        let deleted: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|entry| entry.stage != b'3')
+            .collect();
+        restore_stages(&repository, module, &deleted);
+        repository
+            .resolve_submodule_conflict(module, ConflictSide::Theirs)
+            .unwrap();
+        assert!(
+            repository
+                .git_output(["--literal-pathspecs", "ls-files", "--stage", "--", module])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(nested.status().unwrap(), before);
+        assert_eq!(nested.recent_commits(1).unwrap()[0].hash, theirs);
+        assert_eq!(
+            fs::read_to_string(temp.path.join(module).join("tracked.txt")).unwrap(),
+            "keep local edit\n"
+        );
+
+        let blob = repository
+            .git_output(["rev-parse", "HEAD:.gitmodules"])
+            .unwrap();
+        let regular = UnmergedStage {
+            stage: b'2',
+            mode: "100644".to_owned(),
+            object_id: String::from_utf8(blob.stdout).unwrap().trim().to_owned(),
+        };
+        restore_stages(&repository, module, &[&stages[0], &regular, &stages[2]]);
+        let before_index = fs::read(repository.git_dir.join("index")).unwrap();
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            assert!(
+                repository
+                    .resolve_conflict(module, side)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("manual Git resolution")
+            );
+            assert_eq!(
+                fs::read(repository.git_dir.join("index")).unwrap(),
+                before_index
+            );
+            assert_eq!(nested.status().unwrap(), before);
+        }
+        let regular_stages: Vec<_> = (b'1'..=b'3')
+            .map(|stage| UnmergedStage {
+                stage,
+                mode: regular.mode.clone(),
+                object_id: regular.object_id.clone(),
+            })
+            .collect();
+        let regular_refs: Vec<_> = regular_stages.iter().collect();
+        restore_stages(&repository, "regular.txt", &regular_refs);
+        fs::write(temp.path.join("regular.txt"), "keep regular local edit\n").unwrap();
+        let before_index = fs::read(repository.git_dir.join("index")).unwrap();
+        assert!(
+            repository
+                .resolve_submodule_conflict("regular.txt", ConflictSide::Theirs)
+                .unwrap_err()
+                .to_string()
+                .contains("changed to a file conflict")
+        );
+        assert_eq!(
+            fs::read(repository.git_dir.join("index")).unwrap(),
+            before_index
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join("regular.txt")).unwrap(),
+            "keep regular local edit\n"
+        );
     }
 
     #[test]
@@ -1477,12 +7630,38 @@ mod tests {
             repository.ado_organization().unwrap(),
             Some("https://dev.azure.com/example-org".to_owned())
         );
+        assert_eq!(
+            repository.ado_repository_web_url().unwrap(),
+            Some("https://dev.azure.com/example-org/Project/_git/repository".to_owned())
+        );
+        assert_eq!(
+            ado_repository_web_url_from_remote(
+                "https://user@example-org.visualstudio.com/DefaultCollection/My%20Project/_git/repo.git/"
+            ),
+            Some("https://dev.azure.com/example-org/My%20Project/_git/repo".to_owned())
+        );
+        assert_eq!(
+            ado_repository_web_url_from_remote(
+                "ssh://git@ssh.dev.azure.com:22/v3/example-org/Project/repo"
+            ),
+            Some("https://dev.azure.com/example-org/Project/_git/repo".to_owned())
+        );
+        assert_eq!(
+            ado_repository_web_url_from_remote("https://github.com/example/repository.git"),
+            None
+        );
     }
 
     #[test]
     fn classifies_staged_and_unstaged_changes() {
-        let statuses =
-            parse_status(b"M  staged.txt\0 M unstaged.txt\0MM both.txt\0?? new.txt\0").unwrap();
+        let (_, statuses, _) = parse_status_v2(
+            b"# branch.head main\0\
+              1 M. N... 100644 100644 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 staged.txt\0\
+              1 .M N... 100644 100644 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 unstaged.txt\0\
+              1 MM N... 100644 100644 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 both.txt\0\
+              ? new.txt\0",
+        )
+        .unwrap();
 
         assert!(statuses[0].is_staged());
         assert!(!statuses[0].is_unstaged());
@@ -1531,8 +7710,7 @@ mod tests {
     fn lists_linked_worktrees_with_paths_branches_and_lock_reasons() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
-        temp.git(["config", "user.name", "Rust Git GUI Test"]);
-        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        temp.configure_identity();
         fs::write(temp.path.join("tracked.txt"), "contents\n").unwrap();
         temp.git(["add", "tracked.txt"]);
         temp.git(["commit", "-qm", "initial"]);
@@ -1581,6 +7759,802 @@ mod tests {
     }
 
     #[test]
+    fn legacy_diff_previews_decode_payloads_but_preserve_paths_index_and_worktree() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "core.quotepath", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        temp.git(["config", "gui.encoding", "UTF-8"]);
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.txt encoding=windows-1252\n*.he encoding=CP1255\n",
+        )
+        .unwrap();
+        let path = "caf\u{e9} [file].txt";
+        fs::write(temp.path.join(path), b"caf\xe9\n").unwrap();
+        temp.git(["add", ".gitattributes", path]);
+        temp.git(["commit", "-qm", "base"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        fs::write(temp.path.join(path), b"caf\xe9\nprix \x80\n").unwrap();
+        assert_eq!(repository.diff_encoding(path).unwrap(), "windows-1252");
+        let diff = repository.diff(path, false).unwrap();
+        assert!(
+            diff.contains(path),
+            "Git's UTF-8 path headers must not be decoded as windows-1252"
+        );
+        assert!(diff.contains(" caf\u{e9}") && diff.contains("+prix \u{20ac}"));
+        for result in [
+            repository.apply_diff_hunk(path, 0, false),
+            repository.apply_diff_line(path, 0, "+prix \u{20ac}", false),
+            repository.revert_diff_line(path, 0, "+prix \u{20ac}"),
+            repository
+                .revert_diff_hunk_with_undo(
+                    path,
+                    0,
+                    &diff_hunk_patch(&diff, 0).unwrap(),
+                    DiffOptions::default(),
+                )
+                .map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("read-only"));
+        }
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+        assert_eq!(
+            fs::read(temp.path.join(path)).unwrap(),
+            b"caf\xe9\nprix \x80\n"
+        );
+        assert!(
+            repository
+                .diff_with_encoding(path, false, DiffOptions::default(), Some("UTF-8"))
+                .unwrap_err()
+                .to_string()
+                .contains("not valid UTF-8")
+        );
+        assert!(
+            repository
+                .diff_with_encoding(path, false, DiffOptions::default(), Some("ISO-8859-1"))
+                .unwrap()
+                .contains("+prix \u{20ac}")
+        );
+        repository.stage(path).unwrap();
+        assert_eq!(
+            repository
+                .git_output(["show", &format!(":{path}")])
+                .unwrap()
+                .stdout,
+            b"caf\xe9\nprix \x80\n"
+        );
+        assert!(
+            repository
+                .diff(path, true)
+                .unwrap()
+                .contains("+prix \u{20ac}")
+        );
+        assert!(
+            repository
+                .apply_diff_hunk(path, 0, true)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        assert!(
+            repository
+                .apply_diff_line(path, 0, "+prix \u{20ac}", true)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        repository.unstage(path).unwrap();
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+
+        fs::write(temp.path.join("hebrew.he"), b"\xf9\xec\xe5\xed\n").unwrap();
+        assert_eq!(
+            repository.diff_encoding("hebrew.he").unwrap(),
+            "windows-1255"
+        );
+        assert!(
+            repository
+                .untracked_diff("hebrew.he")
+                .unwrap()
+                .contains("+\u{5e9}\u{5dc}\u{5d5}\u{5dd}")
+        );
+        assert!(
+            repository
+                .apply_diff_hunk("hebrew.he", 0, false)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn legacy_diff_encoding_resolution_reports_invalid_labels_and_malformed_sequences() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        temp.git(["config", "gui.encoding", "cp1252"]);
+        fs::write(temp.path.join("legacy.txt"), b"caf\xe9\n").unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(
+            repository
+                .untracked_diff("legacy.txt")
+                .unwrap()
+                .contains("+caf\u{e9}")
+        );
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.he encoding=windows-1255\n",
+        )
+        .unwrap();
+        temp.git(["config", "gui.encoding", "not-an-encoding"]);
+        assert_eq!(
+            repository.diff_encoding("override.he").unwrap(),
+            "windows-1255"
+        );
+        assert!(
+            repository
+                .untracked_diff("legacy.txt")
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported diff encoding")
+        );
+        for encoding in ["UTF-16LE", "ISO-2022-JP"] {
+            temp.git(["config", "gui.encoding", encoding]);
+            assert!(
+                repository
+                    .untracked_diff("legacy.txt")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not ASCII-compatible")
+            );
+        }
+        temp.git(["config", "gui.encoding", "Shift_JIS"]);
+        fs::write(temp.path.join("legacy.txt"), b"truncated \x82\n").unwrap();
+        assert!(
+            repository
+                .untracked_diff("legacy.txt")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Shift_JIS")
+        );
+        assert_eq!(
+            fs::read(temp.path.join("legacy.txt")).unwrap(),
+            b"truncated \x82\n"
+        );
+    }
+
+    #[test]
+    fn aspell_pipe_parser_maps_unicode_offsets_suggestions_and_unknown_words() {
+        let response = b"@(#) Aspell 0.60.8\n& Ths 1 1: This, Thus\n& teh 1 8: the, ten\n# caf\xc3\xa9 12\n\n# helo 1\n\n";
+        let checked = [(1, "Ths is teh café"), (4, "helo world")];
+        let issues = parse_aspell_output(response, &checked).unwrap();
+        assert_eq!(
+            issues,
+            vec![
+                SpellCheckIssue {
+                    line: 1,
+                    word: "Ths".to_owned(),
+                    character_offset: 1,
+                    suggestions: vec!["This".to_owned(), "Thus".to_owned()],
+                },
+                SpellCheckIssue {
+                    line: 1,
+                    word: "teh".to_owned(),
+                    character_offset: 8,
+                    suggestions: vec!["the".to_owned(), "ten".to_owned()],
+                },
+                SpellCheckIssue {
+                    line: 1,
+                    word: "café".to_owned(),
+                    character_offset: 12,
+                    suggestions: Vec::new(),
+                },
+                SpellCheckIssue {
+                    line: 4,
+                    word: "helo".to_owned(),
+                    character_offset: 1,
+                    suggestions: Vec::new(),
+                },
+            ]
+        );
+        assert!(parse_aspell_output(b"unexpected response\n", &checked).is_err());
+        assert!(parse_aspell_output(b"@(#) Aspell 0.60.8\n& bad\n\n", &checked).is_err());
+    }
+
+    #[test]
+    fn commit_message_cleanup_preserves_comments_and_scissor_headers() {
+        let message = "\nSubject  \n\n\n# user comment\t\nscissors header  \n\
+                       # ------------------------ >8 ------------------------  \nbody\t\n\n";
+        assert_eq!(
+            clean_commit_message(message),
+            "Subject\n\n# user comment\nscissors header\n\
+             # ------------------------ >8 ------------------------\nbody"
+        );
+    }
+
+    #[test]
+    fn commit_comment_prefix_prefers_commentstring_then_char_and_defaults() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.commit_comment_prefix().unwrap(), "#");
+        temp.git(["config", "core.commentchar", ";"]);
+        assert_eq!(repository.commit_comment_prefix().unwrap(), ";");
+        temp.git(["config", "core.commentstring", ";;"]);
+        assert_eq!(repository.commit_comment_prefix().unwrap(), ";;");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spellcheck_starts_configured_aspell_pipe_and_parses_its_output() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let recorder = temp.path.join("aspell-recorder.cmd");
+        let arguments = temp.path.join("aspell-arguments.txt");
+        fs::write(
+            &recorder,
+            "@echo off\r\n>\"%~dp0aspell-arguments.txt\" echo %*\r\n\
+             echo @(#) Aspell 0.60.8\r\n\
+             echo ^& teh 1 5: the, ten\r\n\
+             echo.\r\n",
+        )
+        .unwrap();
+        temp.git(["config", "gui.spellingdictionary", "en_US"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let issues = repository
+            .spellcheck_commit_message_with_program(
+                "Fix teh\n\nSigned-off-by: Developer <dev@example.invalid>\n",
+                recorder.as_os_str(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(arguments).unwrap().trim(),
+            "\"--mode=none\" \"--encoding=utf-8\" \"--master=en_US\" pipe"
+        );
+        assert_eq!(issues[0].word, "teh");
+        assert_eq!(issues[0].line, 1);
+        assert_eq!(issues[0].suggestions, ["the", "ten"]);
+    }
+
+    #[test]
+    fn spelling_replacements_are_unicode_aware_line_local_and_reject_stale_offsets() {
+        let message = "Fix teh café\nsecond teh line\n";
+        let issue = SpellCheckIssue {
+            line: 1,
+            word: "teh".to_owned(),
+            character_offset: 5,
+            suggestions: vec!["the".to_owned()],
+        };
+        assert_eq!(
+            replace_spelling_issue(message, &issue, "the").unwrap(),
+            "Fix the café\nsecond teh line\n"
+        );
+        let stale = SpellCheckIssue {
+            word: "missing".to_owned(),
+            ..issue
+        };
+        assert!(replace_spelling_issue(message, &stale, "found").is_err());
+    }
+
+    #[test]
+    fn legacy_diff_decoder_preserves_utf8_headers_and_decodes_hunk_function_context() {
+        let bytes = b"diff --git a/caf\xc3\xa9.txt b/caf\xc3\xa9.txt\n--- a/caf\xc3\xa9.txt\n+++ b/caf\xc3\xa9.txt\n@@ -1 +1 @@ caf\xe9\n-caf\xe9\n+prix \x80\n\\ No newline at end of file\n";
+        let diff = decode_file_diff_output(bytes.to_vec(), encoding_rs::WINDOWS_1252).unwrap();
+        assert!(diff.starts_with("diff --git a/caf\u{e9}.txt b/caf\u{e9}.txt\n"));
+        assert!(diff.contains("@@ -1 +1 @@ caf\u{e9}\n-caf\u{e9}\n+prix \u{20ac}\n"));
+        assert!(diff.ends_with("\\ No newline at end of file\n"));
+    }
+
+    #[test]
+    fn commit_diff_requests_utf8_metadata_even_with_legacy_log_output_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        temp.git(["config", "i18n.commitEncoding", "ISO-8859-1"]);
+        temp.git(["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+        fs::write(temp.path.join(".git/message"), b"caf\xe9\n").unwrap();
+        fs::write(temp.path.join("tracked.txt"), "valid UTF-8 content\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-q", "-F", ".git/message"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let head = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        let diff = repository
+            .commit_diff(String::from_utf8(head.stdout).unwrap().trim())
+            .unwrap();
+        assert!(diff.contains("caf\u{e9}"));
+        assert!(diff.contains("+valid UTF-8 content"));
+    }
+
+    #[test]
+    fn non_utf8_diffs_refuse_partial_edits_without_changing_index_or_worktree_bytes() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        temp.git(["commit", "--allow-empty", "-qm", "base"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let path = "legacy [file].txt";
+        let original = b"caf\xe9\n";
+        fs::write(temp.path.join(path), original).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        for result in [
+            repository.apply_diff_hunk(path, 0, false),
+            repository.apply_diff_line(path, 0, "+caf\u{fffd}", false),
+            repository.revert_diff_line(path, 0, "+caf\u{fffd}"),
+            repository
+                .revert_diff_hunk_with_undo(path, 0, "stale lossy preview", DiffOptions::default())
+                .map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("UTF-8"));
+            assert_eq!(
+                repository
+                    .git_output(["ls-files", "--stage", "-z"])
+                    .unwrap()
+                    .stdout,
+                index
+            );
+            assert_eq!(fs::read(temp.path.join(path)).unwrap(), original);
+        }
+        assert!(
+            repository
+                .untracked_diff(path)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        repository.stage(path).unwrap();
+        assert_eq!(
+            repository
+                .git_output(["show", &format!(":{path}")])
+                .unwrap()
+                .stdout,
+            original
+        );
+        let staged_index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        for result in [
+            repository.apply_diff_hunk(path, 0, true),
+            repository.apply_diff_line(path, 0, "+caf\u{fffd}", true),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("UTF-8"));
+        }
+        assert!(
+            repository
+                .diff(path, true)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            staged_index
+        );
+        repository.unstage(path).unwrap();
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), original);
+        temp.git(["config", "gui.textconv", "true"]);
+        temp.git([
+            "config",
+            "diff.legacy.textconv",
+            "printf 'readable UTF-8 preview\\n'; :",
+        ]);
+        fs::write(
+            temp.path.join(".git/info/attributes"),
+            "*.txt diff=legacy\n",
+        )
+        .unwrap();
+        assert!(
+            repository
+                .untracked_diff(path)
+                .unwrap()
+                .contains("+readable UTF-8 preview")
+        );
+        assert!(
+            repository
+                .apply_diff_hunk(path, 0, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Text-converted")
+        );
+        temp.git(["config", "gui.textconv", "false"]);
+        repository.stage(path).unwrap();
+        temp.git(["commit", "-qm", "legacy file"]);
+        let head = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            repository
+                .commit_diff(String::from_utf8(head.stdout).unwrap().trim())
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        fs::write(temp.path.join(path), b"caf\xf1\n").unwrap();
+        assert!(
+            repository
+                .diff(path, false)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        assert!(
+            repository
+                .revert_diff_line(path, 1, "+caf\u{fffd}")
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), b"caf\xf1\n");
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            staged_index
+        );
+    }
+
+    #[test]
+    fn utf8_partial_edits_preserve_unicode_including_literal_replacement_characters() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        temp.git(["commit", "--allow-empty", "-qm", "base"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let path = "unicode [file].txt";
+        let contents = "caf\u{e9}\nliteral \u{fffd}\n";
+        fs::write(temp.path.join(path), contents).unwrap();
+        repository
+            .apply_diff_line(path, 1, "+literal \u{fffd}", false)
+            .unwrap();
+        assert_eq!(
+            repository
+                .git_output(["show", &format!(":{path}")])
+                .unwrap()
+                .stdout,
+            "literal \u{fffd}\n".as_bytes()
+        );
+        repository
+            .apply_diff_line(path, 0, "+literal \u{fffd}", true)
+            .unwrap();
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), contents.as_bytes());
+        let diff = repository.untracked_diff(path).unwrap();
+        let undo = repository
+            .revert_diff_hunk_with_undo(
+                path,
+                0,
+                &diff_hunk_patch(&diff, 0).unwrap(),
+                DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), b"");
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), contents.as_bytes());
+        assert!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn textconv_previews_are_read_only_and_disabled_conversion_uses_raw_patches() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "true"]);
+        temp.git([
+            "config",
+            "diff.preview.textconv",
+            "echo invoked >> .git/textconv-runs; sed s/raw/view/g",
+        ]);
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.conv diff=preview encoding=windows-1252\n",
+        )
+        .unwrap();
+        let path = "converted [file].conv";
+        fs::write(temp.path.join(path), "base\nraw old\n").unwrap();
+        temp.git(["add", ".gitattributes", path]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join(path), "base\nraw new\n").unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        assert!(repository.diff_uses_textconv(path).unwrap());
+        assert_eq!(repository.diff_encoding(path).unwrap(), "UTF-8");
+        let diff = repository.diff(path, false).unwrap();
+        assert!(diff.contains("+view new") && !diff.contains("+raw new"));
+        let head = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        let head = String::from_utf8(head.stdout).unwrap();
+        assert_eq!(
+            repository
+                .blame_file(head.trim(), Path::new(path))
+                .unwrap()
+                .last()
+                .unwrap()
+                .text,
+            "view old"
+        );
+        assert!(
+            repository
+                .commit_diff(head.trim())
+                .unwrap()
+                .contains("+view old")
+        );
+        let new_path = "new [file].conv";
+        fs::write(temp.path.join(new_path), "raw untracked\n").unwrap();
+        assert!(
+            repository
+                .untracked_diff(new_path)
+                .unwrap()
+                .contains("+view untracked")
+        );
+        let invocations = fs::read(temp.path.join(".git/textconv-runs")).unwrap();
+        for result in [
+            repository.apply_diff_hunk(path, 0, false),
+            repository.apply_diff_line(path, 1, "+view new", false),
+            repository.revert_diff_line(path, 1, "+view new"),
+            repository
+                .revert_diff_hunk_with_undo(
+                    path,
+                    0,
+                    &diff_hunk_patch(&diff, 0).unwrap(),
+                    DiffOptions::default(),
+                )
+                .map(|_| ()),
+            repository.apply_diff_hunk(new_path, 0, false),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("Text-converted"));
+        }
+        assert_eq!(
+            fs::read(temp.path.join(".git/textconv-runs")).unwrap(),
+            invocations
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join(path)).unwrap(),
+            "base\nraw new\n"
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+        repository.stage(path).unwrap();
+        assert!(repository.diff(path, true).unwrap().contains("+view new"));
+        for result in [
+            repository.apply_diff_hunk(path, 0, true),
+            repository.apply_diff_line(path, 1, "+view new", true),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("Text-converted"));
+        }
+        repository.unstage(path).unwrap();
+
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.conv diff=preview encoding=UTF-8\n",
+        )
+        .unwrap();
+        temp.git(["config", "gui.textconv", "false"]);
+        fs::remove_file(temp.path.join(".git/textconv-runs")).unwrap();
+        assert_eq!(
+            repository
+                .blame_file(head.trim(), Path::new(path))
+                .unwrap()
+                .last()
+                .unwrap()
+                .text,
+            "raw old"
+        );
+        assert!(!repository.diff_uses_textconv(path).unwrap());
+        let diff = repository.diff(path, false).unwrap();
+        assert!(diff.contains("+raw new") && !diff.contains("+view new"));
+        assert!(
+            repository
+                .untracked_diff(new_path)
+                .unwrap()
+                .contains("+raw untracked")
+        );
+        assert!(
+            repository
+                .commit_diff(head.trim())
+                .unwrap()
+                .contains("+raw old")
+        );
+        repository.apply_diff_hunk(path, 0, false).unwrap();
+        assert_eq!(
+            repository
+                .git_output(["show", &format!(":{path}")])
+                .unwrap()
+                .stdout,
+            b"base\nraw new\n"
+        );
+        repository.apply_diff_hunk(path, 0, true).unwrap();
+        repository
+            .apply_diff_line(new_path, 0, "+raw untracked", false)
+            .unwrap();
+        assert_eq!(
+            repository
+                .git_output(["show", &format!(":{new_path}")])
+                .unwrap()
+                .stdout,
+            b"raw untracked\n"
+        );
+        repository
+            .apply_diff_line(new_path, 0, "+raw untracked", true)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join(new_path)).unwrap(),
+            "raw untracked\n"
+        );
+        let undo = repository
+            .revert_diff_hunk_with_undo(
+                path,
+                0,
+                &diff_hunk_patch(&diff, 0).unwrap(),
+                DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join(path)).unwrap(),
+            "base\nraw old\n"
+        );
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join(path)).unwrap(),
+            "base\nraw new\n"
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+        assert!(!temp.path.join(".git/textconv-runs").exists());
+    }
+
+    #[test]
+    fn textconv_blame_parent_navigation_maps_converted_lines_and_respects_disabled_conversion() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git([
+            "config",
+            "diff.preview.textconv",
+            "sed -e s/raw/view/g -e p",
+        ]);
+        fs::write(temp.path.join(".gitattributes"), "*.conv diff=preview\n").unwrap();
+        let old_path = "old [file].conv";
+        let path = "renamed [file].conv";
+        let original = (1..=12)
+            .map(|line| format!("raw line {line}\n"))
+            .collect::<String>();
+        fs::write(temp.path.join(old_path), &original).unwrap();
+        temp.git(["add", ".gitattributes", old_path]);
+        temp.git(["commit", "-qm", "base"]);
+        temp.git(["mv", old_path, path]);
+        fs::write(
+            temp.path.join(path),
+            format!(
+                "raw inserted\n{}",
+                original.replace("raw line 6\n", "raw revised six\n")
+            ),
+        )
+        .unwrap();
+        temp.git(["add", path]);
+        temp.git(["commit", "-qm", "rename and edit"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let head = repository.git_output(["rev-parse", "HEAD"]).unwrap();
+        let head = String::from_utf8(head.stdout).unwrap();
+        for enabled in [true, false] {
+            temp.git([
+                "config",
+                "gui.textconv",
+                if enabled { "true" } else { "false" },
+            ]);
+            let lines = repository.blame_file(head.trim(), Path::new(path)).unwrap();
+            let selected = lines
+                .iter()
+                .rev()
+                .find(|line| line.text.contains("revised six"))
+                .unwrap();
+            let parent = repository.blame_parent(selected).unwrap();
+            assert_eq!(parent.path, Path::new(old_path));
+            assert_eq!(parent.line_number, if enabled { 12 } else { 6 });
+            assert_eq!(
+                parent.lines[parent.line_number - 1].text,
+                if enabled { "view line 6" } else { "raw line 6" }
+            );
+        }
+    }
+
+    #[test]
+    fn textconv_detection_handles_attributes_and_invalid_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "gui.textconv", "true"]);
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.conv diff=preview\n*.raw -diff\n*.plain diff\n*.driver diff=set\n",
+        )
+        .unwrap();
+        temp.git(["config", "diff.preview.textconv", "cat"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(
+            repository
+                .diff_uses_textconv("file [with spaces].conv")
+                .unwrap()
+        );
+        for path in ["file.raw", "file.plain", "file.txt"] {
+            assert!(!repository.diff_uses_textconv(path).unwrap());
+        }
+        temp.git(["config", "diff.set.textconv", "cat"]);
+        assert!(repository.diff_uses_textconv("file.driver").unwrap());
+        temp.git(["config", "--unset", "diff.preview.textconv"]);
+        assert!(!repository.diff_uses_textconv("file.conv").unwrap());
+        temp.git(["config", "gui.textconv", "not-a-bool"]);
+        assert!(
+            repository
+                .diff_uses_textconv("file.conv")
+                .unwrap_err()
+                .to_string()
+                .contains("gui.textconv")
+        );
+        assert!(
+            repository
+                .diff("file.conv", false)
+                .unwrap_err()
+                .to_string()
+                .contains("gui.textconv")
+        );
+    }
+
+    #[test]
     fn diff_options_change_preview_without_mutating_the_repository() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -1606,6 +8580,7 @@ mod tests {
                 false,
                 DiffOptions {
                     context_lines: 0,
+                    whole_file: false,
                     ignore_whitespace: false,
                 },
             )
@@ -1618,12 +8593,34 @@ mod tests {
             3
         );
 
+        let whole_file = repository
+            .diff_with_options(
+                "tracked.txt",
+                false,
+                DiffOptions {
+                    context_lines: 0,
+                    whole_file: true,
+                    ignore_whitespace: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            whole_file
+                .lines()
+                .filter(|line| line.starts_with("@@ "))
+                .count(),
+            1
+        );
+        assert!(whole_file.contains(" line 1"));
+        assert!(whole_file.contains(" line 12"));
+
         let ignore_space = repository
             .diff_with_options(
                 "tracked.txt",
                 false,
                 DiffOptions {
                     context_lines: 0,
+                    whole_file: false,
                     ignore_whitespace: true,
                 },
             )
@@ -1648,12 +8645,183 @@ mod tests {
                 "new.txt",
                 DiffOptions {
                     context_lines: 0,
+                    whole_file: false,
                     ignore_whitespace: true,
                 },
             )
             .unwrap();
         assert!(untracked.contains("+new file"));
         assert!(temp.path.join("new.txt").exists());
+    }
+
+    #[test]
+    fn configured_diff_options_are_parsed_and_reject_argument_separators() {
+        assert_eq!(
+            parse_config_args(r#"--word-diff --word-diff-regex="[^ ]+""#).unwrap(),
+            ["--word-diff", "--word-diff-regex=[^ ]+"]
+        );
+        assert_eq!(
+            parse_config_args(r#"--ignore-matching-lines="generated file""#).unwrap(),
+            ["--ignore-matching-lines=generated file"]
+        );
+        assert!(parse_config_args(r#"--word-diff "unterminated"#).is_err());
+
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "gui.diffopts", "--ignore-all-space --"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(repository.diff_option_args().is_err());
+    }
+
+    #[test]
+    fn configured_diff_options_apply_to_tracked_and_untracked_previews() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "a b\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        fs::write(temp.path.join("tracked.txt"), "a    b\n").unwrap();
+        fs::write(temp.path.join("new.txt"), "new file\n").unwrap();
+        temp.git(["config", "gui.diffopts", "--ignore-all-space"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(repository.diff("tracked.txt", false).unwrap().is_empty());
+        assert!(
+            repository
+                .untracked_diff("new.txt")
+                .unwrap()
+                .contains("+new file")
+        );
+    }
+
+    #[test]
+    fn partial_mutations_use_selected_diff_options() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        let original = (1..=15)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        fs::write(temp.path.join("tracked.txt"), &original).unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let changed = original
+            .replace("line 1\n", "first change\n")
+            .replace("line 8\n", "line    8\n")
+            .replace("line 15\n", "last change\n");
+        fs::write(temp.path.join("tracked.txt"), &changed).unwrap();
+
+        let zero_context = DiffOptions {
+            context_lines: 0,
+            whole_file: false,
+            ignore_whitespace: false,
+        };
+        let zero_context_diff = repository
+            .diff_with_options("tracked.txt", false, zero_context)
+            .unwrap();
+        assert_eq!(
+            zero_context_diff
+                .lines()
+                .filter(|line| line.starts_with("@@ "))
+                .count(),
+            3
+        );
+        repository
+            .apply_diff_hunk_with_options("tracked.txt", 0, false, zero_context)
+            .unwrap();
+        let staged = repository.diff("tracked.txt", true).unwrap();
+        assert!(staged.contains("+first change"));
+        assert!(!staged.contains("+last change"));
+        repository
+            .apply_diff_hunk_with_options("tracked.txt", 0, true, zero_context)
+            .unwrap();
+        assert!(repository.diff("tracked.txt", true).unwrap().is_empty());
+
+        let ignore_whitespace = DiffOptions {
+            context_lines: 0,
+            whole_file: false,
+            ignore_whitespace: true,
+        };
+        repository
+            .apply_diff_line_with_options(
+                "tracked.txt",
+                1,
+                "+first change",
+                false,
+                ignore_whitespace,
+            )
+            .unwrap();
+        let staged = repository.diff("tracked.txt", true).unwrap();
+        assert!(staged.contains("+first change"));
+        assert!(!staged.contains("+line    8"));
+        repository
+            .apply_diff_line_with_options(
+                "tracked.txt",
+                0,
+                "+first change",
+                true,
+                ignore_whitespace,
+            )
+            .unwrap();
+        assert!(repository.diff("tracked.txt", true).unwrap().is_empty());
+
+        repository
+            .revert_diff_line_with_options("tracked.txt", 3, "+last change", ignore_whitespace)
+            .unwrap();
+        let final_contents = fs::read_to_string(temp.path.join("tracked.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(
+            final_contents,
+            original
+                .replace("line 1\n", "first change\n")
+                .replace("line 8\n", "line    8\n")
+                .replace("line 15\n", "")
+        );
+        assert!(repository.diff("tracked.txt", true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fetch_pruning_follows_effective_repository_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(!repository.prune_during_fetch().unwrap());
+        temp.git(["config", "gui.pruneduringfetch", "true"]);
+        assert!(repository.prune_during_fetch().unwrap());
+        temp.git(["config", "gui.pruneduringfetch", "false"]);
+        assert!(!repository.prune_during_fetch().unwrap());
+    }
+
+    #[test]
+    fn detached_commit_warning_respects_config_and_rebase_state() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        fs::write(temp.path.join("tracked.txt"), "initial\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(!repository.warn_before_detached_commit().unwrap());
+
+        temp.git(["checkout", "--detach", "-q", "HEAD"]);
+        assert!(repository.warn_before_detached_commit().unwrap());
+        temp.git(["config", "gui.warndetachedcommit", "false"]);
+        assert!(!repository.warn_before_detached_commit().unwrap());
+        temp.git(["config", "gui.warndetachedcommit", "true"]);
+        assert!(repository.warn_before_detached_commit().unwrap());
+
+        fs::create_dir_all(repository.git_dir.join("rebase-merge")).unwrap();
+        fs::write(
+            repository.git_dir.join("rebase-merge/head-name"),
+            "refs/heads/main\n",
+        )
+        .unwrap();
+        assert!(!repository.warn_before_detached_commit().unwrap());
     }
 
     #[test]
@@ -1735,6 +8903,33 @@ mod tests {
     }
 
     #[test]
+    fn stage_tracked_does_not_add_untracked_files() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        fs::write(temp.path.join("tracked.txt"), "before\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        fs::write(temp.path.join("tracked.txt"), "after\n").unwrap();
+        fs::write(temp.path.join("untracked.txt"), "new\n").unwrap();
+
+        let repository = Repository::open(&temp.path).unwrap();
+        repository.stage_tracked().unwrap();
+        let statuses = repository.status().unwrap();
+        let tracked = statuses
+            .iter()
+            .find(|status| status.path == Path::new("tracked.txt"))
+            .unwrap();
+        let untracked = statuses
+            .iter()
+            .find(|status| status.path == Path::new("untracked.txt"))
+            .unwrap();
+        assert!(tracked.is_staged());
+        assert_eq!(untracked.index_status, '?');
+    }
+
+    #[test]
     fn reverts_unstaged_added_and_deleted_lines_without_changing_index() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -1805,13 +9000,337 @@ mod tests {
                 .replace("\r\n", "\n"),
             changed
         );
-        fs::write(temp.path.join("untracked.txt"), "new file\n").unwrap();
+        let untracked_path = "untracked file.txt";
+        fs::write(temp.path.join(untracked_path), "new file\nsecond line\n").unwrap();
+        repository
+            .revert_diff_line(untracked_path, 0, "+new file")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join(untracked_path))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "second line\n"
+        );
+        let untracked = repository
+            .status()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.path == Path::new(untracked_path))
+            .unwrap();
+        assert_eq!(
+            untracked.index_status, '?',
+            "reverting an untracked line must not add it to the index"
+        );
+        assert!(temp.path.join(untracked_path).exists());
+    }
+
+    #[test]
+    fn revert_hunk_preserves_other_hunks_and_index_and_rejects_stale_previews() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        let original = (1..=30)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        fs::write(temp.path.join("tracked.txt"), &original).unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let staged = original.replace("line 1\n", "staged first line\n");
+        fs::write(temp.path.join("tracked.txt"), &staged).unwrap();
+        temp.git(["add", "tracked.txt"]);
+        let changed = staged
+            .replace("line 5\n", "working five\n")
+            .replace("line 25\n", "working twenty-five\n");
+        fs::write(temp.path.join("tracked.txt"), &changed).unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        let options = DiffOptions {
+            context_lines: 1,
+            whole_file: false,
+            ignore_whitespace: false,
+        };
+        let diff = repository
+            .diff_with_options("tracked.txt", false, options)
+            .unwrap();
+        let patch = diff_hunk_patch(&diff, 0).unwrap();
+        let undo = repository
+            .revert_diff_hunk_with_undo("tracked.txt", 0, &patch, options)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            staged.replace("line 25\n", "working twenty-five\n")
+        );
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            changed
+        );
+        let stale_patch = diff_hunk_patch(&diff, 1).unwrap();
+        let later_edit = changed.replace("working twenty-five", "later edit");
+        fs::write(temp.path.join("tracked.txt"), &later_edit).unwrap();
+        let error = repository
+            .revert_diff_hunk_with_undo("tracked.txt", 1, &stale_patch, options)
+            .unwrap_err();
+        assert!(error.to_string().contains("selected hunk changed"));
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            later_edit
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+    }
+
+    #[test]
+    fn revert_hunk_undo_handles_untracked_no_newline_deleted_files_and_ignored_whitespace() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        fs::write(temp.path.join("tracked.txt"), "a b\nstable\noriginal\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        for context_lines in [0, 3] {
+            let options = DiffOptions {
+                context_lines,
+                whole_file: false,
+                ignore_whitespace: true,
+            };
+            fs::write(temp.path.join("tracked.txt"), "a  b\nstable\nchanged\n").unwrap();
+            let diff = repository
+                .diff_with_options("tracked.txt", false, options)
+                .unwrap();
+            let undo = repository
+                .revert_diff_hunk_with_undo(
+                    "tracked.txt",
+                    0,
+                    &diff_hunk_patch(&diff, 0).unwrap(),
+                    options,
+                )
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+                "a  b\nstable\noriginal\n"
+            );
+            repository.undo_revert(&undo).unwrap();
+            assert_eq!(
+                fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+                "a  b\nstable\nchanged\n"
+            );
+        }
+
+        fs::remove_file(temp.path.join("tracked.txt")).unwrap();
+        let diff = repository.diff("tracked.txt", false).unwrap();
+        let undo = repository
+            .revert_diff_hunk_with_undo(
+                "tracked.txt",
+                0,
+                &diff_hunk_patch(&diff, 0).unwrap(),
+                DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            "a b\nstable\noriginal\n"
+        );
+        repository.undo_revert(&undo).unwrap();
+        assert!(!temp.path.join("tracked.txt").exists());
+
+        let path = "untracked [file].txt";
+        fs::write(temp.path.join(path), "first\nlast without newline").unwrap();
+        let diff = repository.untracked_diff(path).unwrap();
+        let undo = repository
+            .revert_diff_hunk_with_undo(
+                path,
+                0,
+                &diff_hunk_patch(&diff, 0).unwrap(),
+                DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(temp.path.join(path)).unwrap(), b"");
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(
+            fs::read(temp.path.join(path)).unwrap(),
+            b"first\nlast without newline"
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+
+        let untracked_path = "new file.txt";
+        let untracked = "first\nsecond\nthird without newline";
+        fs::write(temp.path.join(untracked_path), untracked).unwrap();
+        let untracked_undo = repository
+            .revert_diff_lines_with_undo(
+                untracked_path,
+                &[
+                    (0, "+first".to_owned()),
+                    (1, "+second".to_owned()),
+                    (2, "+third without newline".to_owned()),
+                ],
+                DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(temp.path.join(untracked_path)).unwrap(), b"");
+        repository.undo_revert(&untracked_undo).unwrap();
+        assert_eq!(
+            fs::read(temp.path.join(untracked_path)).unwrap(),
+            untracked.as_bytes()
+        );
+    }
+
+    #[test]
+    fn undo_revert_restores_tracked_and_untracked_edits_without_changing_index() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        fs::write(temp.path.join("tracked.txt"), "one\nbase\nthree\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join("tracked.txt"), "one\nstaged\nthree\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        for (contents, change_index, line) in [
+            ("one\nworking\nthree\n", 1, "+working"),
+            ("one\nthree\n", 0, "-staged"),
+            (
+                "one\nstaged\nthree\nlast without newline",
+                0,
+                "+last without newline",
+            ),
+        ] {
+            fs::write(temp.path.join("tracked.txt"), contents).unwrap();
+            let undo = repository
+                .revert_diff_line_with_undo(
+                    "tracked.txt",
+                    change_index,
+                    line,
+                    DiffOptions::default(),
+                )
+                .unwrap();
+            assert_ne!(
+                fs::read(temp.path.join("tracked.txt")).unwrap(),
+                contents.as_bytes()
+            );
+            repository.undo_revert(&undo).unwrap();
+            assert_eq!(
+                fs::read(temp.path.join("tracked.txt")).unwrap(),
+                contents.as_bytes()
+            );
+            assert_eq!(
+                repository
+                    .git_output(["ls-files", "--stage", "-z"])
+                    .unwrap()
+                    .stdout,
+                index
+            );
+        }
+        for contents in ["new line\nsecond line\n", "single without newline"] {
+            let path = "untracked [one].txt";
+            fs::write(temp.path.join(path), contents).unwrap();
+            let line = format!("+{}", contents.lines().next().unwrap());
+            let undo = repository
+                .revert_diff_line_with_undo(path, 0, &line, DiffOptions::default())
+                .unwrap();
+            repository.undo_revert(&undo).unwrap();
+            assert_eq!(fs::read(temp.path.join(path)).unwrap(), contents.as_bytes());
+            assert_eq!(
+                repository
+                    .git_output(["ls-files", "--stage", "-z"])
+                    .unwrap()
+                    .stdout,
+                index
+            );
+        }
+        fs::write(temp.path.join("without newline.txt"), "payload").unwrap();
+        repository
+            .apply_diff_line("without newline.txt", 0, "+payload", false)
+            .unwrap();
+        repository
+            .apply_diff_line("without newline.txt", 0, "+payload", true)
+            .unwrap();
+        assert_eq!(
+            fs::read(temp.path.join("without newline.txt")).unwrap(),
+            b"payload"
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+    }
+
+    #[test]
+    fn undo_revert_refuses_later_edits_and_another_repository_without_consuming_the_token() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        fs::write(temp.path.join("tracked.txt"), "base\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join("tracked.txt"), "base\nlocal edit\n").unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        let undo = repository
+            .revert_diff_line_with_undo("tracked.txt", 0, "+local edit", DiffOptions::default())
+            .unwrap();
+        let other = TempRepository::new();
+        other.git(["init", "-q"]);
+        fs::write(other.path.join("tracked.txt"), "base\n").unwrap();
+        assert!(
+            Repository::open(&other.path)
+                .unwrap()
+                .undo_revert(&undo)
+                .unwrap_err()
+                .to_string()
+                .contains("another repository")
+        );
+        assert_eq!(
+            fs::read_to_string(other.path.join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        fs::write(temp.path.join("tracked.txt"), "later edit\n").unwrap();
         assert!(
             repository
-                .revert_diff_line("untracked.txt", 0, "+new file")
-                .is_err()
+                .undo_revert(&undo)
+                .unwrap_err()
+                .to_string()
+                .contains("file changed since")
         );
-        assert!(temp.path.join("untracked.txt").exists());
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            "later edit\n"
+        );
+        fs::write(temp.path.join("tracked.txt"), "base\n").unwrap();
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+            "base\nlocal edit\n"
+        );
     }
 
     #[test]
@@ -1888,6 +9407,133 @@ mod tests {
     }
 
     #[test]
+    fn stages_and_unstages_single_line_in_untracked_file() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let path = "new file.txt";
+        let contents = "first line\nsecond line\nthird line\n";
+        fs::write(temp.path.join(path), contents).unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+
+        repository
+            .apply_diff_line(path, 1, "+second line", false)
+            .unwrap();
+        repository
+            .apply_diff_line(path, 1, "+third line", false)
+            .unwrap();
+        let staged = repository.diff(path, true).unwrap();
+        assert!(staged.contains("+second line"));
+        assert!(staged.contains("+third line"));
+        assert!(!staged.contains("+first line"));
+        assert_eq!(fs::read_to_string(temp.path.join(path)).unwrap(), contents);
+
+        repository
+            .apply_diff_line(path, 0, "+second line", true)
+            .unwrap();
+        let staged = repository.diff(path, true).unwrap();
+        assert!(staged.contains("+third line"));
+        assert!(!staged.contains("+second line"));
+        assert_eq!(fs::read_to_string(temp.path.join(path)).unwrap(), contents);
+
+        repository
+            .apply_diff_line(path, 0, "+third line", true)
+            .unwrap();
+        assert!(repository.diff(path, true).unwrap().is_empty());
+        let untracked = repository
+            .status()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.path == Path::new(path))
+            .unwrap();
+        assert_eq!(untracked.index_status, '?');
+        assert_eq!(fs::read_to_string(temp.path.join(path)).unwrap(), contents);
+
+        assert!(
+            repository
+                .apply_diff_line(path, 0, "+stale line", false)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(temp.path.join(path)).unwrap(), contents);
+    }
+
+    #[test]
+    fn reverts_and_undoes_selected_lines_as_one_transaction() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        fs::write(temp.path.join("file.txt"), "one\nold a\nold b\nfour\n").unwrap();
+        temp.git(["add", "file.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let changed = "one\nnew a\nnew b\nfour\n";
+        fs::write(temp.path.join("file.txt"), changed).unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        let lines = [
+            (0, "-old a".to_owned()),
+            (1, "-old b".to_owned()),
+            (2, "+new a".to_owned()),
+            (3, "+new b".to_owned()),
+        ];
+
+        let undo = repository
+            .revert_diff_lines_with_undo("file.txt", &lines, DiffOptions::default())
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("file.txt")).unwrap(),
+            "one\nold a\nold b\nfour\n"
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+
+        repository.undo_revert(&undo).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("file.txt")).unwrap(),
+            changed
+        );
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
+    }
+
+    #[test]
+    fn multi_line_revert_prevalidates_every_selection() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        fs::write(temp.path.join("file.txt"), "one\ntwo\nthree\n").unwrap();
+        temp.git(["add", "file.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join("file.txt"), "one\nchanged\nthree\nextra\n").unwrap();
+        let changed = fs::read(temp.path.join("file.txt")).unwrap();
+        let repository = Repository::open(&temp.path).unwrap();
+
+        let error = repository
+            .revert_diff_lines_with_undo(
+                "file.txt",
+                &[(0, "-stale".to_owned()), (2, "+extra".to_owned())],
+                DiffOptions::default(),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("selected line changed"));
+        assert_eq!(fs::read(temp.path.join("file.txt")).unwrap(), changed);
+    }
+
+    #[test]
     fn stages_an_added_line_after_the_lines_it_replaces() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -1899,7 +9545,7 @@ mod tests {
         fs::write(temp.path.join("file.txt"), "a\nX\nY\nd\n").unwrap();
         let repository = Repository::open(&temp.path).unwrap();
         let index_text = || {
-            let output = Command::new("git")
+            let output = background_command("git")
                 .args(["show", ":file.txt"])
                 .current_dir(&temp.path)
                 .output()
@@ -1940,7 +9586,7 @@ mod tests {
         fs::write(temp.path.join("file.txt"), changed).unwrap();
         let repository = Repository::open(&temp.path).unwrap();
         let index_text = || {
-            let output = Command::new("git")
+            let output = background_command("git")
                 .args(["show", ":file.txt"])
                 .current_dir(&temp.path)
                 .output()
@@ -1963,6 +9609,144 @@ mod tests {
             fs::read_to_string(temp.path.join("file.txt")).unwrap(),
             "n1\nn2\nn3\nn4\nk1\nk2\ndup\nk3\nk4\nk5\ndup\nend\n"
         );
+    }
+
+    #[test]
+    fn repository_utilities_rename_verify_and_delete_remote_branch() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q", "-b", "main"]);
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-gui@example.invalid"]);
+        fs::write(temp.path.join("file.txt"), "one\n").unwrap();
+        temp.git(["add", "file.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+
+        repository.rename_branch("main", "primary").unwrap();
+        assert!(
+            repository
+                .branches()
+                .unwrap()
+                .contains(&"primary".to_owned())
+        );
+        assert!(
+            repository
+                .verify_database()
+                .unwrap()
+                .contains("successfully")
+                || repository.verify_database().unwrap().trim().is_empty()
+        );
+        assert!(repository.count_objects().unwrap().contains("count:"));
+        fs::write(temp.path.join("file.txt"), "discard me\n").unwrap();
+        repository.reset_hard().unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("file.txt")).unwrap(),
+            "one\n"
+        );
+
+        let remote = temp.path.join("remote.git");
+        let clone = background_command("git")
+            .args(["clone", "--bare", "."])
+            .arg(&remote)
+            .current_dir(&temp.path)
+            .output()
+            .unwrap();
+        assert!(clone.status.success());
+        temp.git(["remote", "add", "origin", remote.to_str().unwrap()]);
+        temp.git(["push", "origin", "primary:refs/heads/obsolete"]);
+        temp.git(["fetch", "origin"]);
+        repository
+            .delete_remote_branches(
+                "origin",
+                &["refs/remotes/origin/obsolete".to_owned()],
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        let refs = background_command("git")
+            .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+            .current_dir(&remote)
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&refs.stdout)
+                .lines()
+                .any(|branch| branch == "refs/heads/obsolete")
+        );
+    }
+
+    #[test]
+    fn remote_branch_deletion_enforces_merged_into_before_pushing() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q", "-b", "main"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("file.txt"), "base\n").unwrap();
+        temp.git(["add", "file.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        let remote = temp.path.join("remote.git");
+        let clone = background_command("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(clone.status.success());
+        temp.git(["remote", "add", "origin", remote.to_str().unwrap()]);
+        temp.git(["push", "-u", "origin", "main"]);
+        temp.git(["branch", "merged"]);
+        temp.git(["push", "origin", "merged"]);
+        temp.git(["checkout", "-qb", "unmerged"]);
+        fs::write(temp.path.join("file.txt"), "base\nunmerged\n").unwrap();
+        temp.git(["add", "file.txt"]);
+        temp.git(["commit", "-qm", "unmerged"]);
+        temp.git(["push", "origin", "unmerged"]);
+        temp.git(["checkout", "-q", "main"]);
+        temp.git(["fetch", "origin"]);
+        let repository = Repository::open(&temp.path).unwrap();
+
+        let selected = [
+            "refs/remotes/origin/merged".to_owned(),
+            "refs/remotes/origin/unmerged".to_owned(),
+        ];
+        let error = repository
+            .delete_remote_branches_with_policy(
+                "origin",
+                &selected,
+                Some("main"),
+                &CancellationToken::default(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("unmerged"));
+        assert!(error.to_string().contains("not merged into 'main'"));
+
+        let refs = || {
+            let output = background_command("git")
+                .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+                .current_dir(&remote)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        assert!(refs().contains("refs/heads/merged"));
+        assert!(refs().contains("refs/heads/unmerged"));
+
+        repository
+            .delete_remote_branches_with_policy(
+                "origin",
+                &["refs/remotes/origin/merged".to_owned()],
+                Some("main"),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(!refs().contains("refs/heads/merged"));
+        assert!(refs().contains("refs/heads/unmerged"));
+
+        repository
+            .delete_remote_branches(
+                "origin",
+                &["refs/remotes/origin/unmerged".to_owned()],
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(!refs().contains("refs/heads/unmerged"));
     }
 
     #[test]
@@ -2016,12 +9800,148 @@ mod tests {
         );
 
         fs::write(temp.path.join("untracked.txt"), "new file\n").unwrap();
+        repository
+            .apply_diff_hunk("untracked.txt", 0, false)
+            .unwrap();
         assert!(
             repository
-                .apply_diff_hunk("untracked.txt", 0, false)
-                .is_err()
+                .diff("untracked.txt", true)
+                .unwrap()
+                .contains("+new file")
         );
+        repository
+            .apply_diff_hunk("untracked.txt", 0, true)
+            .unwrap();
+        assert!(repository.diff("untracked.txt", true).unwrap().is_empty());
+        let untracked = repository
+            .status()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.path == Path::new("untracked.txt"))
+            .unwrap();
+        assert_eq!(untracked.index_status, '?');
         assert!(temp.path.join("untracked.txt").exists());
+    }
+
+    #[test]
+    fn file_path_operations_treat_pathspec_metacharacters_literally() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        for (path, contents) in [
+            ("[ab].txt", "literal base\n"),
+            ("a.txt", "a base\n"),
+            ("b.txt", "b base\n"),
+        ] {
+            fs::write(temp.path.join(path), contents).unwrap();
+        }
+        temp.git(["add", "-A"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        for (path, contents) in [
+            ("[ab].txt", "literal changed\n"),
+            ("a.txt", "a changed\n"),
+            ("b.txt", "b changed\n"),
+        ] {
+            fs::write(temp.path.join(path), contents).unwrap();
+        }
+
+        let diff = repository.diff("[ab].txt", false).unwrap();
+        assert!(diff.contains("+literal changed"));
+        assert!(!diff.contains("a changed"));
+        assert!(!diff.contains("b changed"));
+
+        repository.stage("[ab].txt").unwrap();
+        let statuses = repository.status().unwrap();
+        for status in statuses {
+            if status.path == Path::new("[ab].txt") {
+                assert!(status.is_staged());
+            } else {
+                assert!(
+                    !status.is_staged(),
+                    "unexpectedly staged {}",
+                    status.path.display()
+                );
+            }
+        }
+
+        repository.unstage("[ab].txt").unwrap();
+        repository.discard_worktree("[ab].txt").unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path.join("[ab].txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "literal base\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "a changed\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join("b.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "b changed\n"
+        );
+    }
+
+    #[test]
+    fn unstaging_a_renamed_path_unstages_both_paths_and_preserves_worktree_rename() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("old name.txt"), "contents\n").unwrap();
+        temp.git(["add", "old name.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        fs::rename(
+            temp.path.join("old name.txt"),
+            temp.path.join("new name.txt"),
+        )
+        .unwrap();
+        temp.git(["add", "-A"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(
+            repository.status().unwrap().iter().any(|status| status.path
+                == Path::new("new name.txt")
+                && status.index_status == 'R')
+        );
+
+        repository.unstage("new name.txt").unwrap();
+
+        let statuses = repository.status().unwrap();
+        let old_path = statuses
+            .iter()
+            .find(|status| status.path == Path::new("old name.txt"))
+            .unwrap();
+        let new_path = statuses
+            .iter()
+            .find(|status| status.path == Path::new("new name.txt"))
+            .unwrap();
+        assert!(!old_path.is_staged());
+        assert_eq!(old_path.worktree_status, 'D');
+        assert_eq!(new_path.index_status, '?');
+        assert!(temp.path.join("new name.txt").is_file());
+        assert!(!temp.path.join("old name.txt").exists());
+        assert!(repository.diff("old name.txt", true).unwrap().is_empty());
+        assert!(repository.diff("new name.txt", true).unwrap().is_empty());
+
+        temp.git(["add", "-A"]);
+        repository.unstage("old name.txt").unwrap();
+        let statuses = repository.status().unwrap();
+        assert!(statuses.iter().any(
+            |status| status.path == Path::new("old name.txt") && status.worktree_status == 'D'
+        ));
+        assert!(
+            statuses.iter().any(
+                |status| status.path == Path::new("new name.txt") && status.index_status == '?'
+            )
+        );
+        assert!(repository.diff("old name.txt", true).unwrap().is_empty());
+        assert!(repository.diff("new name.txt", true).unwrap().is_empty());
     }
 
     #[test]
@@ -2061,6 +9981,72 @@ mod tests {
     }
 
     #[test]
+    fn prepared_commit_messages_resolve_template_paths_and_worktree_local_squash_messages() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "initial"]);
+        let template = temp.path.join("template with spaces.txt");
+        fs::write(
+            &template,
+            "\r\n  subject  \r\n\r\n# literal instructions \t\r\n",
+        )
+        .unwrap();
+        temp.git(["config", "commit.template", "template with spaces.txt"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(
+            repository.prepared_commit_message().unwrap().as_deref(),
+            Some("subject\n\n# literal instructions")
+        );
+        temp.git(["config", "commit.template", template.to_str().unwrap()]);
+        assert_eq!(
+            repository.prepared_commit_message().unwrap().as_deref(),
+            Some("subject\n\n# literal instructions")
+        );
+        let worktree = temp.path.join("linked worktree");
+        temp.git([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            worktree.to_str().unwrap(),
+        ]);
+        fs::write(repository.git_dir.join("SQUASH_MSG"), "main squash\n").unwrap();
+        let linked = Repository::open(&worktree).unwrap();
+        assert_eq!(
+            linked.prepared_commit_message().unwrap().as_deref(),
+            Some("subject\n\n# literal instructions")
+        );
+        fs::write(linked.git_dir.join("SQUASH_MSG"), "linked squash\n").unwrap();
+        assert_eq!(
+            linked.prepared_commit_message().unwrap().as_deref(),
+            Some("linked squash")
+        );
+        assert_eq!(
+            repository.prepared_commit_message().unwrap().as_deref(),
+            Some("main squash")
+        );
+
+        temp.git(["config", "commit.template", "missing template.txt"]);
+        assert_eq!(
+            repository.prepared_commit_message().unwrap().as_deref(),
+            Some("main squash")
+        );
+        fs::remove_file(repository.git_dir.join("SQUASH_MSG")).unwrap();
+        let error = repository.prepared_commit_message().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("missing template.txt"));
+        fs::write(temp.path.join("missing template.txt"), [0xff]).unwrap();
+        assert_eq!(
+            repository.prepared_commit_message().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        temp.git(["config", "commit.template", ""]);
+        assert!(repository.prepared_commit_message().unwrap().is_none());
+    }
+
+    #[test]
     fn amend_replaces_the_current_commit() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -2079,17 +10065,20 @@ mod tests {
         fs::write(temp.path.join("tracked.txt"), "after\n").unwrap();
         temp.git(["add", "tracked.txt"]);
         repository
-            .commit("amended subject\n\nbody with trailing space \r\n", true)
+            .commit(
+                "amended subject  \r\n\r\n# literal comment  \r\n\r\n\r\nbody with trailing space \r\n\n",
+                true,
+            )
             .unwrap();
 
-        let count = Command::new("git")
+        let count = background_command("git")
             .args(["rev-list", "--count", "HEAD"])
             .current_dir(&temp.path)
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "2");
 
-        let subject = Command::new("git")
+        let subject = background_command("git")
             .args(["log", "-1", "--format=%s"])
             .current_dir(&temp.path)
             .output()
@@ -2098,13 +10087,17 @@ mod tests {
             String::from_utf8_lossy(&subject.stdout).trim(),
             "amended subject"
         );
-        let amended_object = Command::new("git")
+        let amended_object = background_command("git")
             .args(["cat-file", "commit", "HEAD"])
             .current_dir(&temp.path)
             .output()
             .unwrap();
         let amended_object = String::from_utf8_lossy(&amended_object.stdout);
-        assert!(amended_object.contains("body with trailing space"));
+        let amended_message = amended_object.split_once("\n\n").unwrap().1;
+        assert_eq!(
+            amended_message,
+            "amended subject\n\n# literal comment\n\nbody with trailing space\n"
+        );
         assert!(!amended_object.contains('\r'));
         let commits = repository.recent_commits(20).unwrap();
         assert_eq!(commits.len(), 2);
@@ -2233,8 +10226,410 @@ mod tests {
         );
         assert!(temp.path.join("feature.txt").exists());
         assert_eq!(repository.head_label().unwrap(), current_branch);
+        assert!(repository.merge_branch(&current_branch).is_err());
         assert!(repository.status().unwrap().is_empty());
         assert!(!repository.merge_in_progress().unwrap());
+    }
+
+    #[test]
+    fn merges_a_remote_tracking_branch_and_omits_remote_head_aliases() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        fs::write(temp.path.join("tracked.txt"), "base\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let current_branch = repository.head_label().unwrap();
+        temp.git(["switch", "-c", "feature/remote"]);
+        fs::write(temp.path.join("remote.txt"), "remote branch\n").unwrap();
+        temp.git(["add", "remote.txt"]);
+        temp.git(["commit", "-qm", "remote branch change"]);
+        temp.git(["update-ref", "refs/remotes/origin/feature/remote", "HEAD"]);
+        temp.git([
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/feature/remote",
+        ]);
+        temp.git(["switch", &current_branch]);
+
+        let remote_branch = "refs/remotes/origin/feature/remote";
+        assert_eq!(
+            repository.remote_tracking_branches().unwrap(),
+            [remote_branch]
+        );
+        assert!(repository.delete_branch(remote_branch).is_err());
+        repository
+            .checkout_remote_tracking_branch(remote_branch)
+            .unwrap();
+        assert_eq!(
+            repository.git_output(["rev-parse", "HEAD"]).unwrap().stdout,
+            repository
+                .git_output(["rev-parse", remote_branch])
+                .unwrap()
+                .stdout
+        );
+        assert!(repository.head_label().unwrap().starts_with("HEAD ("));
+        temp.git(["switch", &current_branch]);
+        repository
+            .checkout_revision_detached("refs/remotes/origin/feature/remote~0")
+            .unwrap();
+        assert!(repository.head_label().unwrap().starts_with("HEAD ("));
+        temp.git(["switch", &current_branch]);
+        assert_eq!(
+            repository.merge_branch(remote_branch).unwrap(),
+            MergeResult::Merged
+        );
+        assert!(temp.path.join("remote.txt").exists());
+        assert!(repository.status().unwrap().is_empty());
+    }
+
+    #[test]
+    fn creates_matching_branch_from_remote_tracking_ref_and_sets_upstream() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "contents\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        temp.git(["config", "gui.matchtrackingbranch", "true"]);
+        temp.git(["config", "remote.origin.url", "."]);
+        temp.git([
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let commit =
+            String::from_utf8(repository.git_output(["rev-parse", "HEAD"]).unwrap().stdout)
+                .unwrap();
+        temp.git(["update-ref", "refs/remotes/origin/feature", commit.trim()]);
+
+        assert!(repository.match_tracking_branch().unwrap());
+        repository
+            .create_and_switch_branch_from("feature", Some("refs/remotes/origin/feature"))
+            .unwrap();
+        assert_eq!(repository.head_label().unwrap(), "feature");
+        assert_eq!(
+            String::from_utf8_lossy(
+                &repository
+                    .git_output(["rev-parse", "--abbrev-ref", "@{u}"])
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "origin/feature"
+        );
+    }
+
+    #[test]
+    fn gui_rescan_honors_trust_modification_time_setting() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "initial\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+
+        assert!(!repository.trust_modification_time().unwrap());
+        assert!(repository.snapshot_for_gui().unwrap().statuses.is_empty());
+        fs::write(temp.path.join("tracked.txt"), "changed\n").unwrap();
+        let changed = repository.snapshot_for_gui().unwrap();
+        assert_eq!(changed.statuses[0].worktree_status, 'M');
+
+        temp.git(["config", "gui.trustmtime", "true"]);
+        assert!(repository.trust_modification_time().unwrap());
+        repository.snapshot_for_gui().unwrap();
+    }
+
+    #[test]
+    fn repository_gui_behavior_options_round_trip_and_feed_native_diff_options() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let defaults = repository.gui_behavior_options().unwrap();
+        assert_eq!(defaults.diff_context_lines, 3);
+        assert!(!defaults.diff_whole_file);
+
+        let updated = GuiBehaviorOptions {
+            prune_during_fetch: true,
+            trust_modification_time: true,
+            warn_detached_commit: false,
+            diff_context_lines: 17,
+            diff_whole_file: true,
+            show_untracked: true,
+            autosize_file_lists: true,
+            textconv: true,
+            user_name: String::new(),
+            user_email: String::new(),
+            merge_tool: String::new(),
+            diff_opts: String::new(),
+            browser_command: String::new(),
+            new_branch_template: String::new(),
+            spelling_dictionary: String::new(),
+            commit_message_width: 75,
+            merge_summary: false,
+            merge_verbosity: 2,
+            merge_diffstat: true,
+        };
+        repository.save_gui_behavior_options(&updated).unwrap();
+
+        assert_eq!(repository.gui_behavior_options().unwrap(), updated);
+        assert_eq!(
+            repository.diff_options().unwrap(),
+            DiffOptions {
+                context_lines: 17,
+                whole_file: true,
+                ignore_whitespace: false,
+            }
+        );
+        let invalid = GuiBehaviorOptions {
+            diff_context_lines: 100,
+            ..updated
+        };
+        assert!(repository.save_gui_behavior_options(&invalid).is_err());
+        assert_eq!(
+            repository
+                .gui_behavior_options()
+                .unwrap()
+                .diff_context_lines,
+            17
+        );
+    }
+
+    #[test]
+    fn global_gui_behavior_options_round_trip_without_touching_repository_scope() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let defaults = repository.global_gui_behavior_options().unwrap();
+        assert_eq!(defaults.diff_context_lines, 3);
+        assert_eq!(defaults.commit_message_width, 75);
+
+        let updated = GuiBehaviorOptions {
+            spelling_dictionary: "global-test-dictionary".to_owned(),
+            ..defaults.clone()
+        };
+        let result = repository.save_global_gui_behavior_options(&updated);
+        let read = repository.global_gui_behavior_options();
+        let local = repository.config_string("gui.spellingdictionary");
+        // The isolated global file is shared by parallel tests, so remove everything written.
+        for key in [
+            "gui.pruneduringfetch",
+            "gui.trustmtime",
+            "gui.warndetachedcommit",
+            "gui.diffcontext",
+            "gui.diffwholefile",
+            "gui.displayuntracked",
+            "gui.autosizefilelists",
+            "gui.textconv",
+            "merge.summary",
+            "merge.diffstat",
+            "merge.verbosity",
+            "gui.commitmsgwidth",
+            "gui.spellingdictionary",
+        ] {
+            temp.git(["config", "--global", "--unset-all", key]);
+        }
+        result.unwrap();
+        assert_eq!(read.unwrap(), updated);
+        assert_eq!(local.unwrap(), None);
+    }
+
+    #[test]
+    fn gui_fonts_parse_tk_specifications_and_round_trip_globally() {
+        let parsed = GuiFont::parse(
+            r#"-family {Cascadia Mono} -size -14 -weight bold -slant italic -underline 0"#,
+            GuiFont::diff_default(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            GuiFont {
+                family: "Cascadia Mono".to_owned(),
+                size: -14,
+                bold: true,
+                italic: true,
+            }
+        );
+        assert!(GuiFont::parse("-family Arial -size 99", GuiFont::ui_default()).is_err());
+        assert!(GuiFont::parse("-family {Arial", GuiFont::ui_default()).is_err());
+
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let ui = GuiFont {
+            family: r#"Quote "Sans""#.to_owned(),
+            size: 11,
+            bold: false,
+            italic: true,
+        };
+        let result = repository.save_gui_fonts(&ui, &parsed);
+        let read = repository.gui_fonts();
+        for key in ["gui.fontui", "gui.fontdiff"] {
+            temp.git(["config", "--global", "--unset-all", key]);
+        }
+        result.unwrap();
+        assert_eq!(read.unwrap(), (ui, parsed));
+        assert_eq!(
+            repository.gui_fonts().unwrap(),
+            (GuiFont::ui_default(), GuiFont::diff_default())
+        );
+    }
+
+    #[test]
+    fn gui_window_state_and_commit_draft_backups_round_trip() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let geometry = GuiWindowGeometry {
+            x: 123,
+            y: -45,
+            width: 1200,
+            height: 700,
+        };
+        repository
+            .save_gui_window_state(
+                geometry,
+                true,
+                Some(GuiPaneGeometry {
+                    file_column: 360,
+                    staged_height: 240,
+                }),
+            )
+            .unwrap();
+        assert_eq!(repository.gui_window_geometry().unwrap(), Some(geometry));
+        assert!(repository.gui_window_maximized().unwrap());
+        assert_eq!(
+            repository.gui_pane_geometry().unwrap(),
+            Some(GuiPaneGeometry {
+                file_column: 360,
+                staged_height: 240,
+            })
+        );
+        assert_eq!(
+            Repository::parse_gui_window_geometry("800x600-12+34")
+                .unwrap()
+                .x,
+            -12
+        );
+        repository.save_commit_draft_backup("first").unwrap();
+        repository.save_commit_draft_backup("second").unwrap();
+        assert_eq!(
+            repository.load_commit_draft_backup().unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            fs::read_to_string(repository.git_dir.join("GITGUI_BCK")).unwrap(),
+            "first"
+        );
+        repository.save_commit_draft_backup("").unwrap();
+        assert!(repository.load_commit_draft_backup().unwrap().is_none());
+    }
+
+    #[test]
+    fn file_list_autosizing_defaults_on_and_honors_repository_config() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+
+        assert!(repository.autosize_file_lists().unwrap());
+        temp.git(["config", "gui.autosizefilelists", "false"]);
+        assert!(!repository.autosize_file_lists().unwrap());
+        temp.git(["config", "gui.autosizefilelists", "true"]);
+        assert!(repository.autosize_file_lists().unwrap());
+    }
+
+    #[test]
+    fn blame_copy_settings_respect_defaults_local_values_and_limits() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.blame_copy_options().unwrap(), (false, 40));
+        temp.git(["config", "gui.fastcopyblame", "true"]);
+        temp.git(["config", "gui.copyblamethreshold", "87"]);
+        assert_eq!(repository.blame_copy_options().unwrap(), (true, 87));
+        temp.git(["config", "gui.copyblamethreshold", "19"]);
+        assert!(repository.blame_copy_options().is_err());
+    }
+
+    #[test]
+    fn blame_history_context_builds_date_window_arguments() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "user.name", "Rust Git GUI Test"]);
+        temp.git(["config", "user.email", "rust-git-gui@example.invalid"]);
+        fs::write(temp.path.join("tracked.txt"), "content\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.blame_history_context().unwrap(), 7);
+        temp.git(["config", "gui.blamehistoryctx", "14"]);
+        let hash = String::from_utf8(repository.git_output(["rev-parse", "HEAD"]).unwrap().stdout)
+            .unwrap();
+        let hash = hash.trim();
+        let arguments = repository.blame_history_arguments(hash).unwrap();
+        assert_eq!(arguments[0], format!("--select-commit={hash}"));
+        assert!(arguments[1].starts_with("--after=@"));
+        assert!(arguments[2].starts_with("--before=@"));
+        assert_eq!(&arguments[3..], [hash, "HEAD"]);
+        let (radius, commits) = repository.blame_history_commits(hash).unwrap();
+        assert_eq!(radius, 14);
+        assert!(commits.iter().any(|commit| commit.hash == hash));
+        assert!(commits.iter().any(|commit| commit.subject == "initial"));
+        temp.git(["config", "gui.blamehistoryctx", "301"]);
+        assert!(repository.blame_history_context().is_err());
+    }
+
+    #[test]
+    fn tab_size_respects_repository_configuration_and_limits() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.tab_size().unwrap(), 8);
+        temp.git(["config", "gui.tabsize", "4"]);
+        assert_eq!(repository.tab_size().unwrap(), 4);
+        temp.git(["config", "gui.tabsize", "0"]);
+        assert!(repository.tab_size().is_err());
+    }
+
+    #[test]
+    fn commit_message_width_respects_repository_configuration_and_limits() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.commit_message_width().unwrap(), 75);
+        temp.git(["config", "gui.commitmsgwidth", "90"]);
+        assert_eq!(repository.commit_message_width().unwrap(), 90);
+        temp.git(["config", "gui.commitmsgwidth", "100"]);
+        assert!(repository.commit_message_width().is_err());
+    }
+
+    #[test]
+    fn new_branch_template_reads_effective_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.new_branch_template().unwrap(), "");
+        temp.git(["config", "gui.newbranchtemplate", "feature/"]);
+        assert_eq!(repository.new_branch_template().unwrap(), "feature/");
+    }
+
+    #[test]
+    fn browser_command_reads_effective_configuration() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.git(["config", "--local", "gui.browser", ""]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.browser_command().unwrap(), "");
+        temp.git(["config", "gui.browser", "browser --new-window"]);
+        assert_eq!(
+            repository.browser_command().unwrap(),
+            "browser --new-window"
+        );
     }
 
     #[test]
@@ -2347,10 +10742,308 @@ mod tests {
         assert_eq!((upstream.ahead, upstream.behind), (1, 1));
         assert!(repository.pull_fast_forward().is_err());
         assert!(!first.path.join("three.txt").exists());
+        assert!(repository.push_current_branch("origin", false).is_err());
+        repository
+            .push_current_branch_with_options_cancellable(
+                "origin",
+                false,
+                true,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        repository.fetch("origin", false).unwrap();
+        assert_eq!(repository.snapshot().unwrap().upstream.unwrap().behind, 0);
 
         let (_, _, gone) =
             parse_status_v2(b"# branch.head main\0# branch.upstream origin/main\0").unwrap();
         assert!(gone.unwrap().gone);
+    }
+
+    #[test]
+    fn pushes_multiple_selected_branches_to_local_remote_with_tag_and_thin_options() {
+        let remote = TempRepository::new();
+        remote.git(["init", "-q", "--bare"]);
+        let local = TempRepository::new();
+        local.git(["init", "-q"]);
+        local.configure_identity();
+        fs::write(local.path.join("one.txt"), "one\n").unwrap();
+        local.git(["add", "one.txt"]);
+        local.git(["commit", "-qm", "initial"]);
+        local.git(["branch", "feature"]);
+        local.git(["tag", "-am", "release", "v1"]);
+        let repository = Repository::open(&local.path).unwrap();
+        repository
+            .push_branches_cancellable(
+                &remote.path.to_string_lossy(),
+                &["master".to_owned(), "feature".to_owned()],
+                true,
+                true,
+                false,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(
+                &git_command()
+                    .args([
+                        "--git-dir",
+                        &remote.path.to_string_lossy(),
+                        "for-each-ref",
+                        "--format=%(refname)"
+                    ])
+                    .output()
+                    .unwrap()
+                    .stdout
+            ),
+            "refs/heads/feature\nrefs/heads/master\nrefs/tags/v1\n"
+        );
+        assert!(
+            repository
+                .push_branches_cancellable(
+                    &remote.path.to_string_lossy(),
+                    &["missing".to_owned()],
+                    false,
+                    false,
+                    false,
+                    &CancellationToken::default(),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cancelled_network_operations_do_not_start_git() {
+        let remote = TempRepository::new();
+        remote.git(["init", "-q", "--bare"]);
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "initial\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        temp.git(["remote", "add", "origin", remote.path.to_str().unwrap()]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        assert_eq!(
+            repository
+                .fetch_cancellable("origin", false, &cancellation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            repository
+                .pull_fast_forward_cancellable(&cancellation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            repository
+                .push_current_branch_cancellable("origin", true, &cancellation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(repository.snapshot().unwrap().upstream.is_none());
+        assert!(repository.remote_tracking_branches().unwrap().is_empty());
+        let output = git_command()
+            .arg(format!("--git-dir={}", remote.path.display()))
+            .arg("for-each-ref")
+            .current_dir(&remote.path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn reads_and_runs_configured_gui_tools_with_base_branch_and_environment() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "contents\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        temp.git(["branch", "production"]);
+        temp.git(["config", "gui.basebranches", "trunk production master main"]);
+        temp.git([
+            "config",
+            "guitool.check-@BASE@.cmd",
+            "printf '%s|%s|%s|%s|%s' \"$GIT_GUITOOL\" \"$FILENAME\" \"$CUR_BRANCH\" \"$ARGS\" \"$REVISION\"",
+        ]);
+        temp.git(["config", "guitool.check-@BASE@.confirm", "true"]);
+        temp.git(["config", "guitool.check-@BASE@.needsfile", "yes"]);
+        temp.git(["config", "guitool.check-@BASE@.noconsole", "false"]);
+        temp.git(["config", "guitool.check-@BASE@.norescan", "1"]);
+        temp.git(["config", "guitool.check-@BASE@.argprompt", "Arguments"]);
+        temp.git(["config", "guitool.check-@BASE@.revprompt", "Revision"]);
+        temp.git(["config", "guitool.check-@BASE@.revunmerged", "on"]);
+        temp.git(["config", "guitool.check-@BASE@.title", "Check base"]);
+        temp.git([
+            "config",
+            "guitool.check-@BASE@.prompt",
+            "Run the base check",
+        ]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(
+            repository.base_branch().unwrap().as_deref(),
+            Some("production")
+        );
+        let tools = repository.gui_tools().unwrap();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "check-@BASE@")
+            .unwrap();
+        assert_eq!(tool.name, "check-@BASE@");
+        assert!(tool.confirm && tool.needs_file && tool.no_rescan);
+        assert!(!tool.no_console);
+        assert_eq!(tool.title.as_deref(), Some("Check base"));
+        assert_eq!(tool.prompt.as_deref(), Some("Run the base check"));
+        assert_eq!(tool.arg_prompt.as_deref(), Some("Arguments"));
+        assert_eq!(tool.rev_prompt.as_deref(), Some("Revision"));
+        assert!(tool.rev_unmerged);
+
+        let command = tool.command.replace("@BASE@", "production");
+        let output = repository
+            .run_gui_tool(
+                tool,
+                &command,
+                "deleted file.txt",
+                "deleted file.txt",
+                "feature",
+                "two words",
+                "HEAD^",
+            )
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "check-@BASE@|deleted file.txt|feature|two words|HEAD^"
+        );
+
+        temp.git(["config", "gui.basebranches", "missing"]);
+        assert_eq!(repository.base_branch().unwrap(), None);
+    }
+
+    #[test]
+    fn adds_lists_and_removes_repository_gui_tools() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(repository.unmerged_revisions().unwrap().is_empty());
+        let tool = GuiTool {
+            name: "checks/unit".to_owned(),
+            command: "git status --short".to_owned(),
+            title: Some("Unit check".to_owned()),
+            prompt: Some("Run the unit check?".to_owned()),
+            confirm: true,
+            needs_file: true,
+            no_console: true,
+            no_rescan: true,
+            arg_prompt: Some("Extra arguments".to_owned()),
+            rev_prompt: Some("Revision".to_owned()),
+            rev_unmerged: true,
+        };
+
+        repository.add_gui_tool(&tool, false).unwrap();
+        let scope = repository
+            .gui_tool_config_scopes()
+            .unwrap()
+            .into_iter()
+            .find(|scope| scope.name == tool.name)
+            .unwrap();
+        assert!(scope.local);
+        assert!(!scope.global && !scope.system);
+        assert_eq!(
+            repository
+                .gui_tools()
+                .unwrap()
+                .into_iter()
+                .find(|configured| configured.name == tool.name)
+                .unwrap(),
+            tool
+        );
+        assert!(repository.add_gui_tool(&tool, false).is_err());
+
+        repository.remove_gui_tool(&tool.name).unwrap();
+        assert!(
+            !repository
+                .gui_tool_config_scopes()
+                .unwrap()
+                .iter()
+                .any(|scope| scope.name == tool.name)
+        );
+        assert!(
+            !repository
+                .gui_tools()
+                .unwrap()
+                .iter()
+                .any(|configured| configured.name == tool.name)
+        );
+    }
+
+    #[test]
+    fn lists_only_refs_with_commits_not_merged_into_head() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q", "-b", "main"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "base\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+        temp.git(["switch", "-q", "-c", "merged"]);
+        fs::write(temp.path.join("merged.txt"), "merged\n").unwrap();
+        temp.git(["add", "merged.txt"]);
+        temp.git(["commit", "-qm", "merged change"]);
+        temp.git(["switch", "-q", "main"]);
+        temp.git(["merge", "-q", "--no-ff", "merged", "-m", "merge branch"]);
+        temp.git(["switch", "-q", "-c", "unmerged", "HEAD^"]);
+        fs::write(temp.path.join("unmerged.txt"), "unmerged\n").unwrap();
+        temp.git(["add", "unmerged.txt"]);
+        temp.git(["commit", "-qm", "unmerged change"]);
+        temp.git(["tag", "unmerged-tag"]);
+        temp.git(["switch", "-q", "main"]);
+
+        let revisions = Repository::open(&temp.path)
+            .unwrap()
+            .unmerged_revisions()
+            .unwrap();
+        assert!(revisions.contains(&"refs/heads/unmerged".to_owned()));
+        assert!(revisions.contains(&"refs/tags/unmerged-tag".to_owned()));
+        assert!(!revisions.contains(&"refs/heads/main".to_owned()));
+        assert!(!revisions.contains(&"refs/heads/merged".to_owned()));
+    }
+
+    #[test]
+    fn signed_tag_creation_requires_signing_and_never_falls_back_to_unsigned() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "initial"]);
+        let missing_signer = temp.path.join("missing-gpg-program");
+        temp.git(["config", "gpg.format", "openpgp"]);
+        temp.git(["config", "gpg.program", missing_signer.to_str().unwrap()]);
+        temp.git(["config", "user.signingkey", "test-signing-key"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        assert!(
+            repository
+                .create_signed_tag("release/signed", "HEAD", "release notes")
+                .is_err()
+        );
+        assert!(repository.tags().unwrap().is_empty());
+        assert!(
+            repository
+                .create_signed_tag("release/empty", "HEAD", " ")
+                .is_err()
+        );
+        assert!(repository.tags().unwrap().is_empty());
     }
 
     #[test]
@@ -2385,11 +11078,10 @@ mod tests {
                 .iter()
                 .all(|status| status.is_unmerged() && status.is_unstaged() && !status.is_staged())
         );
+        let merge_message = snapshot.merge_message.unwrap();
         assert!(
-            snapshot
-                .merge_message
-                .unwrap()
-                .starts_with("Merge branch 'feature'")
+            merge_message.starts_with("Merge branch 'feature'"),
+            "unexpected merge message: {merge_message:?}"
         );
         assert!(repository.has_conflict_markers("shared.txt").unwrap());
         assert!(!repository.has_conflict_markers("gone.txt").unwrap());
@@ -2441,7 +11133,7 @@ mod tests {
         }
 
         fn git<const N: usize>(&self, args: [&str; N]) {
-            let output = Command::new("git")
+            let output = background_command("git")
                 .args(args)
                 .current_dir(&self.path)
                 .output()
