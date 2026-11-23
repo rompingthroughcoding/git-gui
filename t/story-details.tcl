@@ -35,6 +35,8 @@ proc get_global_config {name} {
 }
 proc repo_tab_story {tab} { return $::stories($tab) }
 proc repo_tab_show_tooltip {tab} { incr ::tooltip_updates }
+proc repo_tooltip_bind {widget text} {}
+proc repo_tab_hide_tooltip {} {}
 proc start_browser {url} { set ::opened_url $url }
 set worker_file [file normalize [info script]]
 set oguilib [file normalize [file join [file dirname [info script]] .. lib]]

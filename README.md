@@ -68,7 +68,11 @@ For tabs with a story number, the tooltip shows the story title and a short
 description preview. The header shows the title inside the tab in every
 grouping mode. Click the title to open its ADO card,
 **Details** to expand the description and acceptance criteria, or **Refresh**
-to fetch updated information. Tab labels remain short.
+to fetch updated information. Hover over the title to see its full text and
+what clicking it does. Tab labels remain short.
+
+Hover over the tab controls, story buttons, diff path or change map, and
+**Stage Changed** for a short explanation of their actions.
 
 Lookups use the locally installed Azure CLI with its `azure-devops`
 extension and existing authentication. They use the default ADO

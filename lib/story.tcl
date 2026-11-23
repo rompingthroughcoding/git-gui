@@ -150,14 +150,37 @@ proc ado_story_tooltip {tab} {
 	return $text
 }
 
+proc ado_story_show_title_tooltip {tab} {
+	global ado_story_cache
+	if {![winfo exists $tab.story.title]} return
+	set text [ado_story_summary $tab]
+	set key [ado_story_key $tab]
+	if {[info exists ado_story_cache($key)] &&
+		[dict get $ado_story_cache($key) state] eq "ready"} {
+		append text "\n" [mc "Click to open this work item in Azure DevOps."]
+	}
+	repo_tab_present_tooltip $text
+}
+
+proc ado_story_title_tooltip {tab} {
+	global repo_tab_hover_timer
+	repo_tab_hide_tooltip
+	set repo_tab_hover_timer [after 600 [list ado_story_show_title_tooltip $tab]]
+}
+
 proc ado_story_build {tab} {
 	ttk::frame $tab.story
 	ttk::label $tab.story.title -anchor w -width 1
-	bind $tab.story.title <Button-1> [list ado_story_open $tab]
+	bind $tab.story.title <Button-1> "repo_tab_hide_tooltip; [list ado_story_open $tab]"
+	bind $tab.story.title <Enter> [list ado_story_title_tooltip $tab]
+	bind $tab.story.title <Leave> repo_tab_hide_tooltip
+	bind $tab.story.title <Destroy> +repo_tab_hide_tooltip
 	ttk::button $tab.story.details -text [mc "Details"] -style Toolbutton \
 		-command [list ado_story_toggle $tab]
 	ttk::button $tab.story.refresh -text [mc "Refresh"] -style Toolbutton \
 		-command [list ado_story_refresh $tab]
+	repo_tooltip_bind $tab.story.details [mc "Show or hide the story description and acceptance criteria."]
+	repo_tooltip_bind $tab.story.refresh [mc "Fetch updated story information."]
 	pack $tab.story.refresh $tab.story.details -side right
 	pack $tab.story.title -side left -fill x -expand 1
 	ttk::frame $tab.story_details

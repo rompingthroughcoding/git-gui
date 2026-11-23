@@ -50,6 +50,43 @@ if {[lindex $argv 0] eq "--startup"} {
 		check {[winfo rootx $selected.branch] < [winfo rootx $selected.header] +
 			[winfo width $selected.header] / 3} {Branch starts in the left third of the header}
 		check {[winfo width $selected.repository] > 0 && [winfo width $selected.branch] > 0} {Both header fields remain visible}
+		event generate $selected.story.title <Enter>
+		set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+		uplevel #0 $tooltip_command
+		check {[string match {*Example story 191750*Click to open*this work item in Azure DevOps*} \
+			[.repo_tab_tooltip.text cget -text]]} {Story hover explains the link and shows the full title}
+		event generate $selected.story.title <Leave>
+		check {![winfo ismapped .repo_tab_tooltip]} {Leaving the story hides its tooltip}
+		set story_key [ado_story_key $selected]
+		set saved_story $::ado_story_cache($story_key)
+		set ::ado_story_cache($story_key) [dict create state loading]
+		ado_story_show_title_tooltip $selected
+		check {![string match {*Click to open*} [.repo_tab_tooltip.text cget -text]]} {Loading story does not promise a working link}
+		set ::ado_story_cache($story_key) $saved_story
+		repo_tab_hide_tooltip
+		foreach {widget expected} [list \
+			.tab_controls {*grouped*repository*story*} \
+			$selected.story.details {*description*acceptance criteria*} \
+			$selected.story.refresh {*updated story information*} \
+			$selected.vpane.lower.commarea.buttons.incall {*Untracked files*settings*} \
+			$selected.vpane.lower.diff.body.map {*navigate the diff*}] {
+			uplevel #0 [bind $widget <Enter>]
+			set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+			check {[string match $expected [lindex $tooltip_command 1]]} "Tooltip explains $widget"
+			repo_tab_hide_tooltip
+		}
+		set saved_diff_path $::current_diff_path
+		trace remove variable ::current_diff_path write trace_current_diff_path
+		set ::current_diff_path {}
+		diff_path_tooltip
+		check {$::repo_tab_hover_timer eq {}} {Empty diff path has no open tooltip}
+		set ::current_diff_path "test-file"
+		uplevel #0 [bind $selected.vpane.lower.diff.header.path <Enter>]
+		set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+		check {[string match {*open the file*right-click*} [lindex $tooltip_command 1]]} {Diff path tooltip explains its actions}
+		repo_tab_hide_tooltip
+		set ::current_diff_path $saved_diff_path
+		trace add variable ::current_diff_path write trace_current_diff_path
 		set saved_branch $::current_branch
 		set ::current_branch "long-test-branch"
 		repo_header_branch_tooltip
@@ -110,6 +147,7 @@ if {[lindex $argv 0] eq "--startup"} {
 		check {[clipboard get] eq [file nativename [dict get $::repo_tab_family($target) repository]]} {Copy Path follows the clicked tab}
 		repo_tab_show_tooltip $target
 		check {[string match {*Story: 191750*} [.repo_tab_tooltip.text cget -text]]} {Tooltip names active story group}
+		check {[string match {*Right-click a tab for worktrees and story assignment*} [.repo_tab_tooltip.text cget -text]]} {Tab tooltip explains the context menu}
 		repo_tab_hide_tooltip
 		set clicked [lindex [.repotabs tabs] [.repotabs index @20,10]]
 		rename tk_popup real_tk_popup

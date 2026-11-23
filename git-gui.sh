@@ -4264,6 +4264,21 @@ proc repo_tab_present_tooltip {text} {
 	wm deiconify $tooltip
 }
 
+proc repo_tooltip_schedule {text} {
+	global repo_tab_hover_timer
+	repo_tab_hide_tooltip
+	set repo_tab_hover_timer [after 600 [list repo_tab_present_tooltip $text]]
+}
+
+proc repo_tooltip_bind {widget text} {
+	bind $widget <Enter> [list repo_tooltip_schedule $text]
+	bind $widget <Leave> repo_tab_hide_tooltip
+	bind $widget <ButtonPress-1> +repo_tab_hide_tooltip
+	bind $widget <Destroy> +repo_tab_hide_tooltip
+}
+
+repo_tooltip_bind .tab_controls [mc "Choose how tabs are grouped: by repository, by story, or not grouped."]
+
 proc repo_tab_show_tooltip {tab} {
 	global repo_tab_family repo_tab_hover_timer
 	set repo_tab_hover_timer {}
@@ -4284,6 +4299,7 @@ proc repo_tab_show_tooltip {tab} {
 	set path [dict get $metadata path]
 	if {[is_Windows]} { set path [file nativename $path] }
 	set text "$path\n$branch"
+	append text "\n" [mc "Right-click a tab for worktrees and story assignment."]
 	ado_story_request $tab
 	set story_text [ado_story_tooltip $tab]
 	if {$story_text ne {}} { append text "\n\n$story_text" }
@@ -4555,6 +4571,7 @@ proc build_commit_area {w} {
 
 	ttk::button $w.buttons.incall -text [mc "Stage Changed"] \
 		-command do_add_all
+	repo_tooltip_bind $w.buttons.incall [mc "Stage changed files. Untracked files are handled according to your settings."]
 	pack $w.buttons.incall -side top -fill x
 	lappend disable_on_lock [list $w.buttons.incall conf -state]
 
@@ -4701,6 +4718,12 @@ proc copy_diff_path_unix {} {
 		-- [file join $_gitworktree $current_diff_path]
 }
 
+proc diff_path_tooltip {} {
+	global current_diff_path
+	if {$current_diff_path eq {}} return
+	repo_tooltip_schedule [mc "Click to open the file; right-click for copy and open options."]
+}
+
 proc build_diff_header {w} {
 	global ui_diff_hdr max_status_desc diff_actions
 	set ui_diff_hdr $w.header
@@ -4763,6 +4786,9 @@ proc build_diff_header {w} {
 	}
 	bind_button3 $w.header.path "tk_popup $ctxm %X %Y"
 	bind $w.header.path <Button-1> {do_file_open $current_diff_path}
+	bind $w.header.path <Enter> diff_path_tooltip
+	bind $w.header.path <Leave> repo_tab_hide_tooltip
+	bind $w.header.path <Destroy> +repo_tab_hide_tooltip
 	bind $w.header.path <Button-2> {
 		clipboard clear
 		clipboard append \
@@ -4840,6 +4866,7 @@ proc build_diff_body {w} {
 	bind $w.body.map <Configure> {diff_map_draw %W}
 	bind $w.body.map <Button-1> {diff_map_click %W %y}
 	bind $w.body.map <B1-Motion> {diff_map_click %W %y}
+	repo_tooltip_bind $w.body.map [mc "Click or drag to navigate the diff."]
 	pack $w.body.sbx -side bottom -fill x
 	# The search bar is grid-managed; the zero-size spacer keeps this container
 	# collapsed while the bar is hidden.
