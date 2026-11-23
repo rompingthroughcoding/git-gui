@@ -6203,7 +6203,6 @@ if {[winfo exists $ui_comm]} {
 	if {$spell_dict ne {}} {
 		lappend spell_cmd --master=$spell_dict
 	}
-	lappend spell_cmd --mode=none
 	lappend spell_cmd --encoding=utf-8
 	lappend spell_cmd pipe
 	if {$spell_dict eq {none}

@@ -126,7 +126,6 @@ method lang {{n {}}} {
 		set spell_cmd [list |]
 		lappend spell_cmd aspell
 		lappend spell_cmd --master=$n
-		lappend spell_cmd --mode=none
 		lappend spell_cmd --encoding=UTF-8
 		lappend spell_cmd pipe
 		_connect $this [open $spell_cmd r+]
