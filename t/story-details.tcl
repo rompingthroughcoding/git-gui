@@ -65,8 +65,8 @@ foreach name {one two none fail malformed slow} id {1 1 {} 2 3 4} {
 	set tab .repotabs.$name
 	ttk::frame $tab
 	.repotabs add $tab
-	ttk::label $tab.repository -text "Repository $name"
-	pack $tab.repository
+	ttk::frame $tab.header
+	pack $tab.header
 	set stories($tab) $id
 	set repo_tab_family($tab) {}
 }
@@ -174,8 +174,8 @@ try {
 	set repo_tab_hover {}
 	ttk::frame .repotabs.closed
 	.repotabs add .repotabs.closed
-	ttk::label .repotabs.closed.repository
-	pack .repotabs.closed.repository
+	ttk::frame .repotabs.closed.header
+	pack .repotabs.closed.header
 	set stories(.repotabs.closed) 4
 	set repo_tab_family(.repotabs.closed) {}
 	ado_story_build .repotabs.closed

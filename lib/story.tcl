@@ -177,7 +177,7 @@ proc ado_story_render {tab} {
 		return
 	}
 	ado_story_request $tab
-	pack $tab.story -after $tab.repository -side top -fill x -padx 5
+	pack $tab.story -after $tab.header -side top -fill x -padx 5
 	$tab.story.title configure -text [ado_story_summary $tab] -cursor {}
 	set details [mc "Loading story information..."]
 	set loading 1

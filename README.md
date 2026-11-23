@@ -53,6 +53,11 @@ automatic story. Assignments are saved globally by worktree path
 Branch changes are reflected on rescan, and switching modes rereads all tabs'
 branches without changing the active repository context.
 
+The repository path and current branch share a compact header row. Click the
+repository path to open that folder, or right-click it for **Open Folder** and
+**Copy Path**. Hover over either field to see its full value. For linked
+worktrees, the path is the main repository folder shown in the header.
+
 Switching modes preserves the active tab. Each mode remembers its tab order
 and collapsed groups for the current application session; switching back
 restores that view. In **None** mode, drag tabs to arrange them freely.

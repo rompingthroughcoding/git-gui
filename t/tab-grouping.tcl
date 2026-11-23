@@ -42,6 +42,43 @@ if {[lindex $argv 0] eq "--startup"} {
 		check {[regexp {dropdown|arrow|indicator} [ttk::style layout TMenubutton]]} {Native Tabs control has dropdown arrow}
 		wm geometry . 1000x700
 		update
+		check {[winfo rooty $selected.repository] == [winfo rooty $selected.branch]} {Repository and branch share one row}
+		check {[winfo rooty $selected.story] >= [winfo rooty $selected.header] +
+			[winfo height $selected.header]} {Story appears below the compact header}
+		check {[winfo width $selected.repository] > 0 && [winfo width $selected.branch] > 0} {Both header fields remain visible}
+		set saved_branch $::current_branch
+		set ::current_branch "long-test-branch"
+		repo_header_branch_tooltip
+		set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+		check {[string first $::current_branch [lindex $tooltip_command 1]] >= 0} {Hover schedules the full branch tooltip}
+		repo_tab_hide_tooltip
+		set ::current_branch $saved_branch
+		set expected_path [file nativename [dict get $::repo_tab_family($selected) repository]]
+		$selected.repository_menu invoke 1
+		check {[clipboard get] eq $expected_path} {Copy Path copies the displayed main repository folder}
+		rename safe_exec_bg real_safe_exec_bg
+		proc safe_exec_bg {command} { set ::header_open_command $command }
+		$selected.repository_menu invoke 0
+		check {[lindex $::header_open_command end] eq $expected_path} {Open Folder opens the displayed repository folder}
+		event generate $selected.repository <Button-1>
+		check {[lindex $::header_open_command end] eq $expected_path} {Click opens the displayed repository folder}
+		rename safe_exec_bg {}
+		proc safe_exec_bg {command} { error "test open failure" }
+		rename error_popup real_error_popup
+		proc error_popup {message} { set ::header_error $message }
+		$selected.repository_menu invoke 0
+		check {[string match {*test open failure*} $::header_error]} {Open failure is reported}
+		rename error_popup {}
+		rename real_error_popup error_popup
+		rename safe_exec_bg {}
+		rename real_safe_exec_bg safe_exec_bg
+		set other_tab {}
+		foreach tab [.repotabs tabs] {
+			if {[repo_header_path $tab] ne $expected_path} { set other_tab $tab; break }
+		}
+		check {$other_tab ne {}} {A second repository is available}
+		$other_tab.repository_menu invoke 1
+		check {[clipboard get] eq [repo_header_path $other_tab]} {Copy Path uses its tab even when another is selected}
 		foreach {left right} {.tab_controls .group_expand .group_expand .group_collapse .group_collapse .rescan_all} {
 			check {[winfo rootx $left] + [winfo width $left] <
 				[winfo rootx $right]} {Tab-strip controls do not overlap}
@@ -65,6 +102,8 @@ if {[lindex $argv 0] eq "--startup"} {
 		.repotabs select $target
 		update
 		check {[repoctx::current] eq $::tab_ctx($target)} {Tab selection switches real context}
+		$target.repository_menu invoke 1
+		check {[clipboard get] eq [file nativename [dict get $::repo_tab_family($target) repository]]} {Copy Path follows the clicked tab}
 		repo_tab_show_tooltip $target
 		check {[string match {*Story: 191750*} [.repo_tab_tooltip.text cget -text]]} {Tooltip names active story group}
 		repo_tab_hide_tooltip

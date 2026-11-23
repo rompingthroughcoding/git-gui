@@ -4326,6 +4326,43 @@ bind .repotabs <Motion> {repo_tab_motion %x %y}
 bind .repotabs <Leave> repo_tab_hide_tooltip
 bind .repotabs <ButtonPress> repo_tab_hide_tooltip
 
+proc repo_header_path {tab} {
+	return [file nativename [dict get $::repo_tab_family($tab) repository]]
+}
+
+proc repo_header_open {tab} {
+	repo_tab_hide_tooltip
+	set path [repo_header_path $tab]
+	if {[catch {safe_exec_bg [concat [get_explorer] [list $path]]} err]} {
+		error_popup [strcat [mc "Unable to open repository folder:"] "\n\n$err"]
+	}
+}
+
+proc repo_header_copy {tab} {
+	repo_tab_hide_tooltip
+	clipboard clear
+	clipboard append -format STRING -type STRING -- [repo_header_path $tab]
+}
+
+proc repo_header_popup {tab x y} {
+	repo_tab_hide_tooltip
+	tk_popup $tab.repository_menu $x $y
+}
+
+proc repo_header_tooltip {tab} {
+	global repo_tab_hover_timer
+	repo_tab_hide_tooltip
+	set text "[repo_header_path $tab]\n[mc "Click to open; right-click to copy the path."]"
+	set repo_tab_hover_timer [after 600 [list repo_tab_present_tooltip $text]]
+}
+
+proc repo_header_branch_tooltip {} {
+	global current_branch repo_tab_hover_timer
+	repo_tab_hide_tooltip
+	set text "[mc "Current Branch:"] $current_branch"
+	set repo_tab_hover_timer [after 600 [list repo_tab_present_tooltip $text]]
+}
+
 ttk::frame .repotabs.repo0
 repo_tab_add .repotabs.repo0 $_gitdir $_gitworktree $_reponame
 
@@ -4337,14 +4374,35 @@ proc build_repo_ui {w} {
 	global ui_w ui_vpane ui_vpane_files ui_index ui_workdir ui_diff
 	set repository [dict get $::repo_tab_family($w) repository]
 	if {[is_Windows]} { set repository [file nativename $repository] }
-	ttk::label $w.repository -text [mc "Repository: %s" $repository] -anchor w
-	pack $w.repository -side top -fill x -padx 5 -pady 2
+	ttk::frame $w.header
+	pack $w.header -side top -fill x -padx 5
+	ttk::label $w.repository -text [mc "Repository: %s" $repository] \
+		-anchor w -width 1 -foreground blue -cursor hand2 -takefocus 1
+	menu $w.repository_menu -tearoff 0
+	$w.repository_menu add command -label [mc "Open Folder"] -command [list repo_header_open $w]
+	$w.repository_menu add command -label [mc "Copy Path"] -command [list repo_header_copy $w]
+	bind $w.repository <Button-1> [list repo_header_open $w]
+	bind $w.repository <Return> [list repo_header_open $w]
+	bind $w.repository <space> [list repo_header_open $w]
+	bind_button3 $w.repository [list repo_header_popup $w %X %Y]
+	bind $w.repository <Shift-F10> [list repo_header_popup $w %X %Y]
+	bind $w.repository <Enter> [list repo_header_tooltip $w]
+	bind $w.repository <Leave> repo_tab_hide_tooltip
 	ado_story_build $w
 	set ui_w $w
 	set ui_vpane $w.vpane
 	set ui_vpane_files $ui_vpane.files
 
 build_branch_control $ui_w.branch
+foreach widget [list $w.branch $w.branch.l1 $w.branch.cb] {
+	bind $widget <Enter> repo_header_branch_tooltip
+	bind $widget <Leave> repo_tab_hide_tooltip
+}
+pack forget $ui_w.branch
+grid $w.repository -in $w.header -row 0 -column 0 -sticky ew
+grid $w.branch -in $w.header -row 0 -column 1 -sticky ew -padx {8 0}
+grid columnconfigure $w.header 0 -weight 1 -uniform metadata
+grid columnconfigure $w.header 1 -weight 1 -uniform metadata
 
 ttk::panedwindow $ui_vpane -orient horizontal
 ttk::panedwindow $ui_vpane_files -orient vertical
