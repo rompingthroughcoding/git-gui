@@ -43,8 +43,12 @@ if {[lindex $argv 0] eq "--startup"} {
 		wm geometry . 1000x700
 		update
 		check {[winfo rooty $selected.repository] == [winfo rooty $selected.branch]} {Repository and branch share one row}
-		check {[winfo rooty $selected.story] >= [winfo rooty $selected.header] +
-			[winfo height $selected.header]} {Story appears below the compact header}
+		check {[dict get [grid info $selected.story] -row] == 0 &&
+			[dict get [grid info $selected.story] -in] eq "${selected}.header"} {Story shares the compact header}
+		check {[winfo rootx $selected.repository] < [winfo rootx $selected.branch] &&
+			[winfo rootx $selected.branch] < [winfo rootx $selected.story]} {Header order is repository, branch, story}
+		check {[winfo rootx $selected.branch] < [winfo rootx $selected.header] +
+			[winfo width $selected.header] / 3} {Branch starts in the left third of the header}
 		check {[winfo width $selected.repository] > 0 && [winfo width $selected.branch] > 0} {Both header fields remain visible}
 		set saved_branch $::current_branch
 		set ::current_branch "long-test-branch"

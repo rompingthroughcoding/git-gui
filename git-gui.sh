@@ -4403,6 +4403,7 @@ grid $w.repository -in $w.header -row 0 -column 0 -sticky ew
 grid $w.branch -in $w.header -row 0 -column 1 -sticky ew -padx {8 0}
 grid columnconfigure $w.header 0 -weight 1 -uniform metadata
 grid columnconfigure $w.header 1 -weight 1 -uniform metadata
+grid columnconfigure $w.header 2 -weight 2 -uniform metadata
 
 ttk::panedwindow $ui_vpane -orient horizontal
 ttk::panedwindow $ui_vpane_files -orient vertical

@@ -173,11 +173,12 @@ proc ado_story_render {tab} {
 	global ado_story_cache
 	set key [ado_story_key $tab]
 	if {[lindex $key 1] eq {}} {
-		pack forget $tab.story $tab.story_details
+		grid remove $tab.story
+		pack forget $tab.story_details
 		return
 	}
 	ado_story_request $tab
-	pack $tab.story -after $tab.header -side top -fill x -padx 5
+	grid $tab.story -in $tab.header -row 0 -column 2 -sticky ew -padx {8 0}
 	$tab.story.title configure -text [ado_story_summary $tab] -cursor {}
 	set details [mc "Loading story information..."]
 	set loading 1
@@ -207,7 +208,7 @@ proc ado_story_render {tab} {
 
 proc ado_story_toggle {tab} {
 	if {[winfo manager $tab.story_details] eq {}} {
-		pack $tab.story_details -after $tab.story -side top -fill x -padx 5 -pady 3
+		pack $tab.story_details -after $tab.header -side top -fill x -padx 5 -pady 3
 	} else {
 		pack forget $tab.story_details
 	}

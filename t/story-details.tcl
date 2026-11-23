@@ -125,6 +125,8 @@ try {
 	check {[winfo manager $one.story_details] eq {}} {Long description collapsed by default}
 	$one.story.details invoke
 	check {[winfo manager $one.story_details] eq "pack"} {Details button expands description}
+	check {[lsearch -exact [pack slaves $one] $one.story_details] >
+		[lsearch -exact [pack slaves $one] $one.header]} {Details appear below the header}
 	$one.story.details invoke
 	check {[winfo manager $one.story_details] eq {}} {Details button collapses description}
 	ado_story_open $one
@@ -167,6 +169,7 @@ try {
 	set global_config(gui.adoorganization) https://dev.azure.com/another
 	ado_story_render $one
 	await_lookup $one
+	check {[winfo manager $one.story] eq "grid"} {Restoring story shows header again}
 	check {$launches == $prior + 1} {Removed path override is ignored}
 	check {[dict get $ado_story_cache($key) title] eq "Example story 1"} {Existing metadata remains cached}
 	check {[catch {ado_story_parse "ok\n%%%\n\n[encoded https://example.invalid]"}]} {Invalid base64 or untrusted link rejected}

@@ -53,7 +53,7 @@ automatic story. Assignments are saved globally by worktree path
 Branch changes are reflected on rescan, and switching modes rereads all tabs'
 branches without changing the active repository context.
 
-The repository path and current branch share a compact header row. Click the
+The repository path, current branch and story share a compact header row. Click the
 repository path to open that folder, or right-click it for **Open Folder** and
 **Copy Path**. Hover over either field to see its full value. For linked
 worktrees, the path is the main repository folder shown in the header.
@@ -65,8 +65,8 @@ restores that view. In **None** mode, drag tabs to arrange them freely.
 ### ADO story information
 
 For tabs with a story number, the tooltip shows the story title and a short
-description preview. A compact line beneath **Repository** shows the title
-inside the tab in every grouping mode. Click the title to open its ADO card,
+description preview. The header shows the title inside the tab in every
+grouping mode. Click the title to open its ADO card,
 **Details** to expand the description and acceptance criteria, or **Refresh**
 to fetch updated information. Tab labels remain short.
 
