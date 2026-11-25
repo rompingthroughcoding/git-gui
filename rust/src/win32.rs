@@ -1,12 +1,17 @@
 use git_gui_rust_core::{
-    BlameLine, CancellationToken, CommitSummary, ConflictSide, DiffOptions, FileStatus,
+    BlameLine, CancellationToken, CloneMode, CommitSummary, ConflictSide, DiffOptions, FileStatus,
     GuiBehaviorOptions, GuiFont, GuiPaneGeometry, GuiTool, GuiToolConfigScope, GuiWindowGeometry,
-    MergeResult, Repository, RepositorySnapshot, RevertUndo, TreeFile, UpstreamStatus,
-    append_signoff, diff_hunk_patch,
+    LastCommitMetadata, MergeResult, Repository, RepositorySnapshot, RevertUndo, SpellCheckIssue,
+    StoryDetails, TreeFile, UpstreamStatus, WorktreeInfo, append_signoff, background_command,
+    diff_hunk_patch, fetch_story_details, file_status_description, read_default_ado_organization,
+    replace_spelling_issue, story_id_from_branch,
 };
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString, c_void};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -18,9 +23,11 @@ type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_BORDER: u32 = 0x0080_0000;
+const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
@@ -28,7 +35,8 @@ const LBS_NOTIFY: u32 = 0x0001;
 const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 const LBS_EXTENDEDSEL: u32 = 0x0800;
 const LBS_OWNERDRAWFIXED: u32 = 0x0010;
-const LBS_HASSTRINGS: u32 = 0x0040;
+const LBS_NODATA: u32 = 0x2000;
+const LB_SETCOUNT: u32 = 0x01a7;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CBS_DROPDOWN: u32 = 0x0002;
 const ES_MULTILINE: u32 = 0x0004;
@@ -37,6 +45,7 @@ const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_READONLY: u32 = 0x0800;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_OWNERDRAW: u32 = 0x000b;
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
@@ -52,32 +61,44 @@ const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MBUTTONDBLCLK: u32 = 0x0209;
 const WM_CONTEXTMENU: u32 = 0x007b;
 const WM_DPICHANGED: u32 = 0x02e0;
+const WM_NOTIFY: u32 = 0x004e;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_INITMENUPOPUP: u32 = 0x0117;
 const WM_APP_RELAYOUT: u32 = 0x8001;
 const WM_APP_WORKER: u32 = 0x8000;
 const WM_APP_REFRESH: u32 = 0x8003;
+const WM_APP_DIFF: u32 = 0x8004;
+const WM_APP_REPOSITORY: u32 = 0x8005;
+const WM_APP_STORY: u32 = 0x8006;
+const WM_APP_CLOSE_TAB: u32 = 0x8007;
+const WM_APP_REPAINT: u32 = 0x8008;
+const WM_APP_MOVE_TAB: u32 = 0x8009;
+const WM_APP_TAB_CENTRE: u32 = 0x800a;
 const EN_CHANGE: u16 = 0x0300;
 const VK_CONTROL: i32 = 0x11;
 const VK_RETURN: usize = 0x0d;
+const VK_ESCAPE: usize = 0x1b;
 const VK_SPACE: usize = 0x20;
 const VK_R: usize = 0x52;
 const VK_S: usize = 0x53;
 const VK_F: usize = 0x46;
+const VK_F3: usize = 0x72;
+const VK_F5: usize = 0x74;
 const VK_F7: usize = 0x76;
 const VK_SHIFT: i32 = 0x10;
+const VK_TAB: usize = 0x09;
 const WM_SETFONT: u32 = 0x0030;
+const WM_GETFONT: u32 = 0x0031;
 const WM_SETTEXT: u32 = 0x000c;
-const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_ADDSTRING: u32 = 0x0180;
-const LB_GETTEXT: u32 = 0x0189;
-const LB_GETTEXTLEN: u32 = 0x018a;
 const LB_ITEMFROMPOINT: u32 = 0x01a9;
 const LB_SETITEMHEIGHT: u32 = 0x01a0;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETSELCOUNT: u32 = 0x0190;
 const LB_GETSELITEMS: u32 = 0x0191;
+const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_RESETCONTENT: u32 = 0x014b;
@@ -99,6 +120,7 @@ const CFM_COLOR: u32 = 0x4000_0000;
 const CFM_BACKCOLOR: u32 = 0x0400_0000;
 const LBN_SELCHANGE: u16 = 1;
 const LBN_DBLCLK: u16 = 2;
+const EN_SELCHANGE: u32 = 0x0702;
 const CBN_SELCHANGE: u16 = 1;
 const BN_CLICKED: u16 = 0;
 const BST_CHECKED: isize = 1;
@@ -183,6 +205,9 @@ const TOOL_PROMPT_REVISION: u16 = 221;
 const TOOL_PROMPT_OK: u16 = 222;
 const TOOL_PROMPT_CANCEL: u16 = 223;
 const OPTIONS_PRUNE: u16 = 230;
+const OPTIONS_MATCH_TRACKING: u16 = 240;
+const OPTIONS_RESTORE_TABS: u16 = 241;
+const OPTIONS_MAX_RECENT: u16 = 242;
 const OPTIONS_TRUST_MTIME: u16 = 231;
 const OPTIONS_WARN_DETACHED: u16 = 232;
 const OPTIONS_WHOLE_FILE: u16 = 233;
@@ -232,9 +257,53 @@ const ID_DIFF_GUTTER: u16 = 339;
 const ID_DIFF_SEARCH_COMMAND: u16 = 340;
 const ID_DIFF_MAP: u16 = 341;
 const WM_APP_GUTTER: u32 = 0x8002;
+/// `WM_APP_GUTTER` wparam: the diff text changed, so rebuild the gutter labels.
+const DIFF_GUTTER_TEXT_CHANGED: usize = 1;
 const ID_BUSY_PROGRESS: u16 = 342;
+const ID_OPEN_REPOSITORY: u16 = 350;
+const ID_CLOSE_REPOSITORY: u16 = 351;
+const ID_OPEN_RECENT_REPOSITORY: u16 = 404;
+const ID_NEXT_REPOSITORY: u16 = 352;
+const ID_PREVIOUS_REPOSITORY: u16 = 353;
+const ID_REPOSITORY_TABS: u16 = 354;
+const TCS_FOCUSNEVER: u32 = 0x4000;
+const TCS_TOOLTIPS: u32 = 0x4000_0000;
+const TCN_SELCHANGE: u32 = 0xffff_fdd9;
+const TTN_GETDISPINFOW: u32 = 0xffff_fdf8;
+const ID_CREATE_REPOSITORY: u16 = 355;
+const ID_CLONE_REPOSITORY: u16 = 356;
+const ID_CHOOSE_REPOSITORIES: u16 = 370;
+const RECENT_REPOSITORY_COMMAND_BASE: u16 = 500;
+const RECENT_REPOSITORY_COMMAND_COUNT: usize = 100;
+const ID_EDIT_REDO: u16 = 343;
+const ID_RESCAN_ALL: u16 = 344;
+const ID_DIFF_CONTEXT_LESS: u16 = 345;
+const ID_DIFF_CONTEXT_MORE: u16 = 346;
+const ID_DIFF_WHOLE_FILE: u16 = 347;
+const ID_ONLINE_DOCUMENTATION: u16 = 348;
+const ID_STORY_DETAILS: u16 = 392;
+const ID_STORY_ASSIGNMENT: u16 = 393;
+const ID_GROUP_BY_STORY: u16 = 394;
+const ID_TOGGLE_STORY_GROUP: u16 = 395;
+const ID_SHOW_LAST_ERROR: u16 = 396;
+const DIAGNOSTIC_TEXT: u16 = 397;
+const DIAGNOSTIC_CLOSE: u16 = 398;
+const ID_EXPAND_ALL_STORIES: u16 = 399;
+const ID_COLLAPSE_ALL_STORIES: u16 = 400;
+const ID_GROUP_BY_REPOSITORY: u16 = 401;
+const ID_TOGGLE_REPOSITORY_GROUP: u16 = 402;
+const ID_BRANCH_VALUE: u16 = 408;
+const ID_TAB_CONTROLS: u16 = 409;
+const ID_DIFF_HEADER_FILE: u16 = 410;
+const ID_OPEN_SELECTED_FILE: u16 = 411;
+const ID_STORY_REFRESH: u16 = 412;
+const ID_STORY_TITLE: u16 = 413;
+const TCS_OWNERDRAWFIXED: u32 = 0x0008;
 const WM_PAINT: u32 = 0x000f;
+const WM_ERASEBKGND: u32 = 0x0014;
 const SS_NOTIFY: u32 = 0x0100;
+const SS_OWNERDRAW: u32 = 0x000d;
+const SS_ENDELLIPSIS: u32 = 0x0000_4000;
 const ID_QUIT: u16 = 306;
 const ID_ABOUT: u16 = 307;
 const ID_EDIT_UNDO: u16 = 308;
@@ -254,7 +323,7 @@ const CHECKOUT_OK: u16 = 321;
 const CHECKOUT_CANCEL: u16 = 322;
 const TOOL_MENU_COMMAND_BASE: u16 = 1000;
 /// Toolbar actions that, like Tcl, live only in the menu bar.
-const MENU_ONLY_CONTROLS: [u16; 13] = [
+const MENU_ONLY_CONTROLS: [u16; 14] = [
     ID_EXPLORE,
     ID_GIT_BASH,
     ID_VISUALIZE_CURRENT,
@@ -268,6 +337,7 @@ const MENU_ONLY_CONTROLS: [u16; 13] = [
     ID_ADD_TOOL,
     ID_REMOVE_TOOL,
     ID_MERGE_BRANCH,
+    ID_CHECK_SPELLING,
 ];
 /// Merge controls shown as buttons only while a merge or conflict is in progress.
 const CONFLICT_CONTROLS: [u16; 6] = [
@@ -365,6 +435,40 @@ const PUSH_TAGS: u16 = 294;
 const PUSH_FORCE: u16 = 295;
 const PUSH_OK: u16 = 296;
 const PUSH_CANCEL: u16 = 297;
+const REPOSITORY_SOURCE: u16 = 360;
+const REPOSITORY_DESTINATION: u16 = 361;
+const REPOSITORY_CLONE_MODE: u16 = 362;
+const REPOSITORY_RECURSIVE: u16 = 363;
+const REPOSITORY_OK: u16 = 364;
+const REPOSITORY_CANCEL: u16 = 365;
+const REPOSITORY_BROWSE_SOURCE: u16 = 383;
+const REPOSITORY_BROWSE_DESTINATION: u16 = 384;
+const ID_CHECK_SPELLING: u16 = 366;
+const ID_OPEN_SUBMODULE: u16 = 375;
+const ID_TOGGLE_SUBMODULE: u16 = 376;
+const ID_WORKTREES: u16 = 377;
+const WORKTREE_LIST: u16 = 378;
+const WORKTREE_OPEN: u16 = 379;
+const WORKTREE_CLOSE: u16 = 380;
+const ID_REPOSITORY_TAB_LEFT: u16 = 381;
+const ID_REPOSITORY_TAB_RIGHT: u16 = 382;
+const ID_COPY_DIFF_ALL: u16 = 385;
+const ID_ENCODING_DEFAULT: u16 = 386;
+const ID_ENCODING_UTF8: u16 = 387;
+const ID_ENCODING_WINDOWS_1252: u16 = 388;
+const ID_ENCODING_WINDOWS_1255: u16 = 389;
+const ID_ENCODING_SHIFT_JIS: u16 = 390;
+const ID_ENCODING_ISO_8859_1: u16 = 391;
+const SPELLING_LIST: u16 = 367;
+const SPELLING_APPLY: u16 = 368;
+const SPELLING_CLOSE: u16 = 369;
+const CHOOSER_RECENT_LIST: u16 = 371;
+const CHOOSER_PATH: u16 = 372;
+const CHOOSER_OPEN: u16 = 373;
+const CHOOSER_CANCEL: u16 = 374;
+const CHOOSER_RECENT_LABEL: u16 = 405;
+const CHOOSER_PATH_LABEL: u16 = 406;
+const ID_REPOSITORY_PATH: u16 = 407;
 const MB_YESNO: u32 = 0x0004;
 const MB_ICONWARNING: u32 = 0x0030;
 const MB_DEFBUTTON2: u32 = 0x0100;
@@ -375,6 +479,119 @@ const IDYES: i32 = 6;
 struct Point {
     x: i32,
     y: i32,
+}
+
+thread_local! {
+    static REPAINT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What each displayed tab shows, so the strip can repaint while `App` is borrowed.
+    static TAB_PAINT: RefCell<Vec<RepositoryTabPaint>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RepositoryTabPaint {
+    text: String,
+    group_color: Option<u32>,
+}
+
+/// Controls can paint synchronously (e.g. a static on `WM_SETTEXT`) while a handler holds
+/// the app mutably borrowed. Their custom paint is then skipped but the region is already
+/// validated, leaving stale pixels; queue one full repaint for after that handler returns.
+unsafe fn request_deferred_repaint(main_window: Handle) {
+    if !REPAINT_PENDING.replace(true) {
+        unsafe { PostMessageW(main_window, WM_APP_REPAINT, 0, 0) };
+    }
+}
+
+unsafe fn measure_text_width(window: Handle, font: Handle, text: &str) -> i32 {
+    let dc = unsafe { GetDC(window) };
+    if dc.is_null() {
+        return 0;
+    }
+    let previous = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(dc, font) }
+    };
+    let text = wide(text);
+    let mut size = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(
+            dc,
+            text.as_ptr(),
+            text.len().saturating_sub(1) as i32,
+            &mut size,
+        );
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(window, dc);
+    }
+    size.x
+}
+
+fn commit_editor_width(columns: u8, character_width: i32, available: i32) -> i32 {
+    if columns == 0 {
+        available
+    } else {
+        (i32::from(columns) * character_width + 16)
+            .min(available)
+            .max(character_width * 12)
+            .min(available)
+    }
+}
+
+fn file_list_split_height(
+    available: i32,
+    unstaged_count: usize,
+    staged_count: usize,
+    row_height: i32,
+) -> i32 {
+    let available = available.max(1);
+    let minimum = (row_height * 3).min(available / 2).max(1);
+    let maximum = (available - minimum).max(minimum);
+    let unstaged_wanted = row_height * unstaged_count.max(3) as i32;
+    let staged_wanted = row_height * staged_count.max(3) as i32;
+    (available * unstaged_wanted / (unstaged_wanted + staged_wanted).max(1)).clamp(minimum, maximum)
+}
+
+fn file_list_row_height(line_height: i32) -> i32 {
+    line_height.max(8) + 4
+}
+
+unsafe fn disable_tab_grouping(app: &mut App) {
+    if !app.group_by_story && !app.group_by_repository {
+        return;
+    }
+    app.group_by_story = false;
+    app.group_by_repository = false;
+    restore_repository_tab_order(app);
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    set_text(
+        app.status_text,
+        "Tab grouping disabled; tab order restored.",
+    );
+}
+
+unsafe fn toggle_repository_grouping(app: &mut App) {
+    app.group_by_repository = !app.group_by_repository;
+    if app.group_by_repository {
+        app.group_by_story = false;
+        sort_repository_tabs(app);
+    } else {
+        restore_repository_tab_order(app);
+    }
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    set_text(
+        app.status_text,
+        if app.group_by_repository {
+            "Tabs grouped and ordered by repository."
+        } else {
+            "Repository grouping disabled; tab order restored."
+        },
+    );
 }
 
 #[link(name = "comctl32")]
@@ -388,12 +605,167 @@ unsafe extern "system" {
     fn DefSubclassProc(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
 }
 
+#[repr(C)]
+struct HighContrastW {
+    size: u32,
+    flags: u32,
+    scheme: *const u16,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SystemParametersInfoW(
+        action: u32,
+        parameter: u32,
+        parameter_data: *mut std::ffi::c_void,
+        update: u32,
+    ) -> i32;
+}
+
+unsafe fn high_contrast_enabled() -> bool {
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 0x0001;
+    let mut high_contrast = HighContrastW {
+        size: std::mem::size_of::<HighContrastW>() as u32,
+        flags: 0,
+        scheme: null(),
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            high_contrast.size,
+            &mut high_contrast as *mut HighContrastW as *mut std::ffi::c_void,
+            0,
+        ) != 0
+            && high_contrast.flags & HCF_HIGHCONTRASTON != 0
+    }
+}
+
 fn main_window_title(root: &std::path::Path) -> String {
     let name = root
         .file_name()
         .unwrap_or(root.as_os_str())
         .to_string_lossy();
-    format!("{name} - Git GUI Rust ({})", root.display())
+    format!(
+        "{name} - Git GUI Rust v{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        root.display()
+    )
+}
+
+fn default_win32_session_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("GitGuiRust").join("win32-session.json"))
+}
+
+fn read_win32_session(path: &PathBuf) -> io::Result<Option<Win32SavedSession>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let session = serde_json::from_slice::<Win32SavedSession>(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !is_supported_win32_session_version(session.version) || session.repositories.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported or empty Win32 repository session",
+        ));
+    }
+    Ok(Some(session))
+}
+
+fn is_supported_win32_session_version(version: u32) -> bool {
+    matches!(version, 1 | 2 | 3)
+}
+
+fn recent_repository_command_index(command: u16) -> Option<usize> {
+    (RECENT_REPOSITORY_COMMAND_BASE
+        ..RECENT_REPOSITORY_COMMAND_BASE + RECENT_REPOSITORY_COMMAND_COUNT as u16)
+        .contains(&command)
+        .then(|| usize::from(command - RECENT_REPOSITORY_COMMAND_BASE))
+}
+
+fn write_win32_session(path: &PathBuf, session: &Win32SavedSession) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "session file has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(
+        &temporary,
+        serde_json::to_vec(session)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    )?;
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn persist_win32_session(app: &App) {
+    let Some(path) = app.session_file.as_ref() else {
+        return;
+    };
+    let active = app.repository.root().to_string_lossy().into_owned();
+    let current_draft = get_text(app.commit_message);
+    let current_amend = unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    let session = Win32SavedSession {
+        version: 3,
+        repositories: app
+            .repository_order
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        active_repository: active,
+        tabs: app
+            .repos
+            .iter()
+            .enumerate()
+            .map(|(index, repo)| Win32SavedTab {
+                repository: repo.repository.root().to_string_lossy().into_owned(),
+                commit_draft: if index == app.active_repo {
+                    current_draft.clone()
+                } else {
+                    repo.commit_draft.clone()
+                },
+                amend_draft: if index == app.active_repo {
+                    current_amend
+                } else {
+                    repo.amend_draft
+                },
+                new_commit_draft: repo.new_commit_draft.clone(),
+                story_override: repo.story_override.clone(),
+                current_branch: repo.current_head.clone(),
+            })
+            .collect(),
+        group_by_story: app.group_by_story,
+        collapsed_stories: app.collapsed_stories.iter().cloned().collect(),
+        collapsed_repositories: app
+            .collapsed_repositories
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        group_by_repository: app.group_by_repository,
+        tab_grouping: Some(
+            if app.group_by_story {
+                "story"
+            } else if app.group_by_repository {
+                "repository"
+            } else {
+                "none"
+            }
+            .to_owned(),
+        ),
+    };
+    if let Err(error) = write_win32_session(path, &session) {
+        set_text(app.status_text, &format!("Could not save session: {error}"));
+    }
 }
 
 fn selected_file_path_text(root: &std::path::Path, path: &std::path::Path, unix: bool) -> String {
@@ -406,7 +778,7 @@ fn selected_file_path_text(root: &std::path::Path, path: &std::path::Path, unix:
 }
 
 unsafe fn copy_selected_file_path(app: &App, unix: bool) {
-    let Some(selection) = app.selected_file.as_ref() else {
+    let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select a file first.");
         return;
     };
@@ -457,7 +829,7 @@ unsafe fn copy_unicode_text(owner: Handle, text: &str) -> io::Result<()> {
     if result.is_err() {
         unsafe { GlobalFree(memory) };
     }
-    result
+    return result;
 }
 
 #[repr(C)]
@@ -471,6 +843,46 @@ struct DrawItemStruct {
     dc: Handle,
     item_rect: Rect,
     item_data: usize,
+}
+
+#[repr(C)]
+struct TabControlItemW {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    text_max: i32,
+    image: i32,
+    lparam: isize,
+}
+
+#[repr(C)]
+struct NmHdr {
+    window_from: Handle,
+    id_from: usize,
+    code: u32,
+}
+
+#[repr(C)]
+struct NmTooltipDispInfoW {
+    header: NmHdr,
+    text: *mut u16,
+    text_buffer: [u16; 80],
+    instance: Handle,
+    flags: u32,
+    lparam: isize,
+}
+
+#[repr(C)]
+struct BrowseInfoW {
+    owner: Handle,
+    pidl_root: Handle,
+    display_name: *mut u16,
+    title: *const u16,
+    flags: u32,
+    callback: Option<unsafe extern "system" fn(Handle, u32, isize, isize) -> i32>,
+    callback_data: isize,
+    image: i32,
 }
 
 struct RenameBranchPrompt {
@@ -609,7 +1021,7 @@ struct CreateStructW {
     extended_style: u32,
 }
 
-struct App {
+struct Win32RepoState {
     repository: Repository,
     branches: Vec<String>,
     remote_branches: Vec<String>,
@@ -620,10 +1032,90 @@ struct App {
     remotes: Vec<String>,
     tags: Vec<String>,
     gui_tools: Vec<GuiTool>,
-    tool_menu: Handle,
     statuses: Vec<FileStatus>,
     staged_indices: Vec<usize>,
     unstaged_indices: Vec<usize>,
+    staged_labels: Vec<String>,
+    unstaged_labels: Vec<String>,
+    staged_nested_rows: std::collections::HashSet<usize>,
+    unstaged_nested_rows: std::collections::HashSet<usize>,
+    expanded_submodules: HashMap<PathBuf, Vec<FileStatus>>,
+    selected_file: Option<DiffSelection>,
+    diff_search: String,
+    comment_prefix: String,
+    commit_draft: String,
+    amend_draft: bool,
+    new_commit_draft: Option<String>,
+    amend_metadata: Option<LastCommitMetadata>,
+    last_revert: Option<RevertUndo>,
+    diff_options: DiffOptions,
+    file_encoding_overrides: HashMap<PathBuf, String>,
+    story_id: Option<String>,
+    story_override: Option<String>,
+    ado_organization: Option<String>,
+    story_details: Win32StoryDetailsState,
+}
+
+#[derive(Default)]
+enum Win32StoryDetailsState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(StoryDetails),
+    Error(String),
+}
+
+impl Win32RepoState {
+    fn new(repository: Repository) -> Self {
+        Self {
+            repository,
+            branches: Vec::new(),
+            remote_branches: Vec::new(),
+            current_head: String::new(),
+            commits: Vec::new(),
+            merge_in_progress: false,
+            upstream: None,
+            remotes: Vec::new(),
+            tags: Vec::new(),
+            gui_tools: Vec::new(),
+            statuses: Vec::new(),
+            staged_indices: Vec::new(),
+            unstaged_indices: Vec::new(),
+            staged_labels: Vec::new(),
+            unstaged_labels: Vec::new(),
+            staged_nested_rows: std::collections::HashSet::new(),
+            unstaged_nested_rows: std::collections::HashSet::new(),
+            expanded_submodules: HashMap::new(),
+            selected_file: None,
+            diff_search: String::new(),
+            comment_prefix: "#".to_owned(),
+            commit_draft: String::new(),
+            amend_draft: false,
+            new_commit_draft: None,
+            amend_metadata: None,
+            last_revert: None,
+            diff_options: DiffOptions::default(),
+            file_encoding_overrides: HashMap::new(),
+            story_id: None,
+            story_override: None,
+            ado_organization: None,
+            story_details: Win32StoryDetailsState::Idle,
+        }
+    }
+}
+
+struct App {
+    repos: Vec<Win32RepoState>,
+    repository_order: Vec<PathBuf>,
+    collapsed_stories: std::collections::HashSet<String>,
+    collapsed_repositories: std::collections::HashSet<PathBuf>,
+    last_diagnostic: Option<String>,
+    active_repo: usize,
+    repository_tabs: Handle,
+    repository_tab_drag: Option<usize>,
+    recent_menu: Handle,
+    recent_repositories: Vec<String>,
+    tool_menu: Handle,
     staged_label: Handle,
     staged_list: Handle,
     unstaged_label: Handle,
@@ -635,28 +1127,1302 @@ struct App {
     diff_view: Handle,
     status_text: Handle,
     commit_message: Handle,
+    commit_message_columns: u8,
     amend_check: Handle,
-    selected_file: Option<DiffSelection>,
-    diff_search: String,
     window_was_focused: bool,
     window_focused: Option<bool>,
     worker: Option<Receiver<WorkerResult>>,
     worker_token: Option<CancellationToken>,
     worker_cancellable: bool,
+    repository_receiver: Option<Receiver<RepositoryWorkerResult>>,
     refresh_receiver: Option<Receiver<RefreshResult>>,
     refresh_generation: u64,
-    last_revert: Option<RevertUndo>,
-    diff_options: DiffOptions,
+    refresh_pending: usize,
+    refresh_total: usize,
+    diff_receiver: Option<Receiver<DiffWorkerResult>>,
+    diff_generation: u64,
+    diff_is_binary: bool,
+    diff_uses_textconv: bool,
+    diff_legacy_encoding: Option<&'static str>,
+    diff_restore_position: Option<DiffViewPosition>,
+    /// Gutter label for each line of the diff view, rebuilt whenever its text changes.
+    diff_gutter_lines: Vec<String>,
+    story_receiver: Option<Receiver<StoryWorkerResult>>,
+    story_generation: u64,
+    show_story_details_after_load: bool,
+    group_by_story: bool,
+    group_by_repository: bool,
     pane_geometry: Option<GuiPaneGeometry>,
+    autosize_file_lists: bool,
+    file_column_pinned: bool,
+    file_list_split_pinned: bool,
     pane_drag: Option<PaneDrag>,
     pane_bounds: Option<PaneBounds>,
     fonts: Option<GuiFontHandles>,
-    staged_header_brush: Handle,
-    unstaged_header_brush: Handle,
-    diff_header_brush: Handle,
     citool: bool,
     citool_amend: bool,
     citool_committed: bool,
+    session_file: Option<PathBuf>,
+    startup_warning: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Win32SavedSession {
+    version: u32,
+    repositories: Vec<String>,
+    active_repository: String,
+    #[serde(default)]
+    tabs: Vec<Win32SavedTab>,
+    #[serde(default)]
+    group_by_story: bool,
+    #[serde(default)]
+    collapsed_stories: Vec<String>,
+    #[serde(default)]
+    collapsed_repositories: Vec<String>,
+    #[serde(default)]
+    group_by_repository: bool,
+    #[serde(default)]
+    tab_grouping: Option<String>,
+}
+
+struct DiagnosticPrompt {
+    done: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Win32SavedTab {
+    repository: String,
+    #[serde(default)]
+    commit_draft: String,
+    #[serde(default)]
+    amend_draft: bool,
+    #[serde(default)]
+    new_commit_draft: Option<String>,
+    #[serde(default)]
+    story_override: Option<String>,
+    #[serde(default)]
+    current_branch: String,
+}
+
+impl std::ops::Deref for App {
+    type Target = Win32RepoState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.repos[self.active_repo]
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.repos[self.active_repo]
+    }
+}
+
+impl App {
+    fn add_repository(&mut self, repository: Repository) -> usize {
+        if let Some(index) = Self::repository_index(&self.repos, repository.root()) {
+            index
+        } else {
+            self.repos.push(Win32RepoState::new(repository));
+            self.repository_order
+                .push(self.repos.last().unwrap().repository.root().to_path_buf());
+            self.repos.len() - 1
+        }
+    }
+
+    fn repository_index(repositories: &[Win32RepoState], root: &std::path::Path) -> Option<usize> {
+        repositories
+            .iter()
+            .position(|state| state.repository.root() == root)
+    }
+
+    fn activate_repository(&mut self, index: usize) -> bool {
+        if index < self.repos.len() {
+            self.active_repo = index;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn switch_repository(app: &mut App, index: usize) -> bool {
+    if index == app.active_repo || index >= app.repos.len() {
+        return false;
+    }
+    app.repo_mut().commit_draft = get_text(app.commit_message);
+    app.repo_mut().amend_draft =
+        unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    if !app.activate_repository(index) {
+        return false;
+    }
+    let selected = repository_display_indices(app)
+        .iter()
+        .position(|repository_index| *repository_index == app.active_repo)
+        .unwrap_or(0);
+    unsafe { SendMessageW(app.repository_tabs, 0x130c, selected, 0) };
+    app.show_story_details_after_load = false;
+    let draft = app.repo().commit_draft.clone();
+    let amend = app.repo().amend_draft;
+    set_multiline_text(app.commit_message, &draft);
+    unsafe { style_commit_message(app) };
+    unsafe {
+        SendMessageW(app.amend_check, BM_SETCHECK, usize::from(amend), 0);
+        update_commit_label(app);
+        clear_repository_controls(app);
+        // Like Tcl's per-tab frames: show the tab's cached lists in its own layout (e.g.
+        // with or without a Story row) immediately, instead of the previous tab's geometry
+        // and empty lists until the background refresh completes.
+        rebuild_file_lists(app);
+        relayout(app);
+        refresh(app);
+        request_deferred_repaint(GetParent(app.staged_list));
+    }
+    persist_win32_session(app);
+    true
+}
+
+unsafe fn clear_repository_controls(app: &mut App) {
+    app.staged_indices.clear();
+    app.unstaged_indices.clear();
+    app.staged_labels.clear();
+    app.unstaged_labels.clear();
+    app.staged_nested_rows.clear();
+    app.unstaged_nested_rows.clear();
+    app.selected_file = None;
+    app.diff_is_binary = false;
+    app.diff_uses_textconv = false;
+    app.diff_legacy_encoding = None;
+    unsafe {
+        SendMessageW(app.staged_list, LB_RESETCONTENT, 0, 0);
+        SendMessageW(app.unstaged_list, LB_RESETCONTENT, 0, 0);
+        SendMessageW(app.branch_list, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.remote_list(), CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.tag_list(), CB_RESETCONTENT, 0, 0);
+        SendMessageW(tool_list(app), CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.history_list, LB_RESETCONTENT, 0, 0);
+        set_text(
+            control_by_id(app, ID_REPOSITORY_PATH),
+            &format!("Repository: {}", app.repository.root().display()),
+        );
+        set_text(control_by_id(app, ID_BRANCH_VALUE), &app.current_head);
+        update_story_controls(app);
+        update_commit_label(app);
+        set_text(control_by_id(app, ID_DIFF_HEADER_STATUS), "");
+        set_text(control_by_id(app, ID_DIFF_HEADER_FILE), "");
+        set_text(control_by_id(app, ID_DIFF_HEADER_PATH), "");
+        set_text(
+            app.diff_view,
+            "Scanning this repository. Select a file after refresh completes.",
+        );
+        InvalidateRect(control_by_id(app, ID_DIFF_MAP), null(), 1);
+    }
+}
+
+unsafe fn choose_repository_folder(owner: Handle) -> io::Result<Option<PathBuf>> {
+    unsafe { choose_repository_folder_titled(owner, "Open Git Repository") }
+}
+
+unsafe fn choose_repository_folder_titled(
+    owner: Handle,
+    window_title: &str,
+) -> io::Result<Option<PathBuf>> {
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    let title = wide(window_title);
+    let mut display = [0u16; 260];
+    let mut info = BrowseInfoW {
+        owner,
+        pidl_root: null_mut(),
+        display_name: display.as_mut_ptr(),
+        title: title.as_ptr(),
+        flags: BIF_RETURNONLYFSDIRS | 0x0040,
+        callback: None,
+        callback_data: 0,
+        image: 0,
+    };
+    let item = unsafe { SHBrowseForFolderW(&mut info) };
+    if item.is_null() {
+        return Ok(None);
+    }
+    let mut path = [0u16; 32768];
+    let result = unsafe { SHGetPathFromIDListW(item, path.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(item) };
+    if result == 0 {
+        return Err(io::Error::other("Selected folder has no filesystem path."));
+    }
+    let length = path
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(path.len());
+    Ok(Some(PathBuf::from(String::from_utf16_lossy(
+        &path[..length],
+    ))))
+}
+
+fn same_recent_repository_path(first: &str, second: &str) -> bool {
+    first
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&second.replace('\\', "/"))
+}
+
+fn merge_recent_repository_paths(
+    app_paths: &[String],
+    configured: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in app_paths.iter().chain(configured.iter()) {
+        if !path.is_empty() {
+            paths.retain(|existing: &String| !same_recent_repository_path(existing, path));
+            paths.push(path.clone());
+        }
+    }
+    paths
+        .into_iter()
+        .rev()
+        .take(limit.min(RECENT_REPOSITORY_COMMAND_COUNT))
+        .collect()
+}
+
+fn run_repository_operation(operation: RepositoryPromptOperation) -> RepositoryWorkerResult {
+    let (path, result) = match operation {
+        RepositoryPromptOperation::Create(path) => {
+            let result = Repository::create(&path);
+            (path, result)
+        }
+        RepositoryPromptOperation::Clone {
+            source,
+            path,
+            mode,
+            recursive,
+        } => {
+            let result = Repository::clone_from(
+                &source,
+                &path,
+                mode,
+                recursive,
+                &CancellationToken::default(),
+            );
+            (path, result)
+        }
+    };
+    RepositoryWorkerResult {
+        results: vec![(path, result)],
+    }
+}
+
+fn read_recent_repository_paths() -> io::Result<Vec<String>> {
+    let output = background_command("git")
+        .args([
+            "config",
+            "--global",
+            "--null",
+            "--get-all",
+            "gui.recentrepo",
+        ])
+        .output()?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(io::Error::other(format!(
+            "Could not read recent repositories: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|value| !value.is_empty())
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .collect())
+}
+
+fn read_recent_repository_limit() -> io::Result<usize> {
+    let output = background_command("git")
+        .args(["config", "--global", "--get", "gui.maxrecentrepo"])
+        .output()?;
+    if output.status.code() == Some(1) {
+        return Ok(10);
+    }
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Could not read gui.maxrecentrepo: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let limit = value.parse::<usize>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid gui.maxrecentrepo value '{value}'"),
+        )
+    })?;
+    if limit > 100 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gui.maxrecentrepo must be between 0 and 100",
+        ));
+    }
+    Ok(limit)
+}
+
+fn write_recent_repository_limit(limit: usize) -> io::Result<()> {
+    if limit > 100 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gui.maxrecentrepo must be between 0 and 100",
+        ));
+    }
+    let output = background_command("git")
+        .args([
+            "config",
+            "--global",
+            "--replace-all",
+            "gui.maxrecentrepo",
+            &limit.to_string(),
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Could not write gui.maxrecentrepo: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn restore_tabs_enabled() -> io::Result<bool> {
+    let output = background_command("git")
+        .args([
+            "config",
+            "--global",
+            "--type=bool",
+            "--get",
+            "gui.restoretabs",
+        ])
+        .output()?;
+    if output.status.code() == Some(1) {
+        return Ok(true);
+    }
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Could not read gui.restoretabs: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        value => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Git returned invalid gui.restoretabs value '{value}'"),
+        )),
+    }
+}
+
+unsafe fn open_repository(window: Handle, app: &mut App) {
+    if app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some()
+    {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let path = match unsafe { choose_repository_folder(window) } {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    unsafe { open_repository_path(window, app, path) };
+}
+
+unsafe fn open_repository_path(window: Handle, app: &mut App, path: PathBuf) {
+    if let Some(index) = App::repository_index(&app.repos, &path) {
+        unsafe {
+            switch_repository(app, index);
+            rebuild_repository_tabs(app);
+            relayout(app);
+            SetWindowTextW(
+                window,
+                wide(&main_window_title(app.repository.root())).as_ptr(),
+            );
+        }
+        set_text(app.status_text, "Repository is already open.");
+        return;
+    }
+    let (sender, receiver) = mpsc::channel();
+    let window_address = window as usize;
+    thread::spawn(move || {
+        let result = Repository::open(&path);
+        let _ = sender.send(RepositoryWorkerResult {
+            results: vec![(path, result)],
+        });
+        unsafe { PostMessageW(window_address as Handle, WM_APP_REPOSITORY, 0, 0) };
+    });
+    app.repository_receiver = Some(receiver);
+    set_text(app.status_text, "Opening repository...");
+    unsafe { update_actions(app) };
+}
+
+unsafe fn repository_prompt(
+    parent: Handle,
+    cloning: bool,
+) -> io::Result<Option<RepositoryPromptOperation>> {
+    let prompt = Box::new(RefCell::new(RepositoryPrompt {
+        source: null_mut(),
+        destination: null_mut(),
+        clone_mode: null_mut(),
+        recursive: null_mut(),
+        cloning,
+        done: false,
+        operation: None,
+    }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class_name = wide("GitGuiRustRepositoryPrompt");
+    let title = wide(if cloning {
+        "Clone Repository"
+    } else {
+        "Create Repository"
+    });
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            320,
+            160,
+            760,
+            if cloning { 340 } else { 230 },
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<RepositoryPrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    {
+        let mut state = prompt.borrow_mut();
+        let mut top = 18;
+        if cloning {
+            unsafe {
+                create_control(
+                    window,
+                    "STATIC",
+                    "Source URL or local repository",
+                    WS_CHILD | WS_VISIBLE,
+                    18,
+                    top,
+                    610,
+                    40,
+                    instance,
+                    0,
+                )
+            };
+            unsafe {
+                create_control(
+                    window,
+                    "BUTTON",
+                    "Browse...",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    638,
+                    top + 28,
+                    80,
+                    30,
+                    instance,
+                    REPOSITORY_BROWSE_SOURCE,
+                )
+            };
+            state.source = unsafe {
+                create_control(
+                    window,
+                    "EDIT",
+                    "",
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                    18,
+                    top + 28,
+                    610,
+                    30,
+                    instance,
+                    REPOSITORY_SOURCE,
+                )
+            };
+            unsafe {
+                create_control(
+                    window,
+                    "BUTTON",
+                    "Browse...",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    638,
+                    top + 28,
+                    80,
+                    30,
+                    instance,
+                    REPOSITORY_BROWSE_DESTINATION,
+                )
+            };
+            top += 70;
+        }
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                "Absolute destination directory",
+                WS_CHILD | WS_VISIBLE,
+                18,
+                top,
+                700,
+                24,
+                instance,
+                0,
+            )
+        };
+        state.destination = unsafe {
+            create_control(
+                window,
+                "EDIT",
+                "",
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                18,
+                top + 28,
+                700,
+                48,
+                instance,
+                REPOSITORY_DESTINATION,
+            )
+        };
+        top += 72;
+        if cloning {
+            state.clone_mode = unsafe {
+                create_control(
+                    window,
+                    "COMBOBOX",
+                    "",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                    18,
+                    top,
+                    420,
+                    120,
+                    instance,
+                    REPOSITORY_CLONE_MODE,
+                )
+            };
+            for label in [
+                "Standard (local hardlinks when possible)",
+                "Full Copy (independent backup, slower)",
+                "Shared (depends on the local source objects)",
+            ] {
+                let label = wide(label);
+                unsafe { SendMessageW(state.clone_mode, CB_ADDSTRING, 0, label.as_ptr() as isize) };
+            }
+            unsafe { SendMessageW(state.clone_mode, CB_SETCURSEL, 0, 0) };
+            state.recursive = unsafe {
+                create_control(
+                    window,
+                    "BUTTON",
+                    "Clone submodules recursively",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                    456,
+                    top,
+                    260,
+                    30,
+                    instance,
+                    REPOSITORY_RECURSIVE,
+                )
+            };
+            unsafe {
+                SendMessageW(
+                    state.recursive,
+                    BM_SETCHECK,
+                    usize::try_from(BST_CHECKED).unwrap(),
+                    0,
+                )
+            };
+            top += 54;
+        }
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                if cloning { "Clone" } else { "Create" },
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
+                490,
+                top,
+                108,
+                32,
+                instance,
+                REPOSITORY_OK,
+            );
+            create_control(
+                window,
+                "BUTTON",
+                "Cancel",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                610,
+                top,
+                108,
+                32,
+                instance,
+                REPOSITORY_CANCEL,
+            );
+        }
+    }
+    unsafe { show_modal(parent, window) };
+    unsafe { UpdateWindow(window) };
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result == 0 {
+            break;
+        }
+        if result == -1 {
+            unsafe { EnableWindow(parent, 1) };
+            return Err(io::Error::last_os_error());
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if unsafe { IsDialogMessageW(window, message) } != 0 {
+            continue;
+        }
+        unsafe { TranslateMessage(message) };
+        unsafe { DispatchMessageW(message) };
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(prompt.borrow_mut().operation.take())
+}
+
+unsafe fn start_repository_operation(app: &mut App, cloning: bool) {
+    if app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some()
+    {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let parent = unsafe { GetParent(app.staged_list) };
+    let operation = match unsafe { repository_prompt(parent, cloning) } {
+        Ok(Some(operation)) => operation,
+        Ok(None) => return,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let (sender, receiver) = mpsc::channel();
+    let window = parent as usize;
+    thread::spawn(move || {
+        let _ = sender.send(run_repository_operation(operation));
+        unsafe { PostMessageW(window as Handle, WM_APP_REPOSITORY, 0, 0) };
+    });
+    app.repository_receiver = Some(receiver);
+    set_text(
+        app.status_text,
+        if cloning {
+            "Cloning repository..."
+        } else {
+            "Creating repository..."
+        },
+    );
+    unsafe { update_actions(app) };
+}
+
+unsafe fn start_repository_chooser(app: &mut App) {
+    if app.worker.is_some() || app.repository_receiver.is_some() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let parent = unsafe { GetParent(app.staged_list) };
+    let open_paths = app
+        .repos
+        .iter()
+        .map(|repo| repo.repository.root().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let configured = match read_recent_repository_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let limit = match read_recent_repository_limit() {
+        Ok(limit) => limit,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let paths = merge_recent_repository_paths(&open_paths, &configured, limit);
+    let selected = match unsafe { choose_repositories(parent, paths) } {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    unsafe { start_repository_paths(app, selected) };
+}
+
+unsafe fn open_recent_repository_dialog(window: Handle, app: &mut App) {
+    let open_paths = app
+        .repos
+        .iter()
+        .map(|repo| repo.repository.root().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let configured = match read_recent_repository_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let limit = match read_recent_repository_limit() {
+        Ok(limit) => limit,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let paths = merge_recent_repository_paths(&open_paths, &configured, limit);
+    if paths.is_empty() {
+        set_text(app.status_text, "No recent repositories are available.");
+        return;
+    }
+    app.recent_repositories = paths.clone();
+    let selected = match unsafe { choose_recent_repository(window, paths) } {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    unsafe { start_repository_paths(app, vec![selected]) };
+}
+
+unsafe fn start_repository_paths(app: &mut App, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut pending = Vec::new();
+    let mut existing = None;
+    for path in paths {
+        let path_text = path.to_string_lossy();
+        if let Some(index) = app.repos.iter().position(|repo| {
+            same_recent_repository_path(&path_text, &repo.repository.root().to_string_lossy())
+        }) {
+            existing = Some(index);
+        } else {
+            pending.push(path);
+        }
+    }
+    if pending.is_empty() {
+        if let Some(index) = existing {
+            unsafe { switch_repository(app, index) };
+            unsafe { rebuild_repository_tabs(app) };
+            unsafe { update_actions(app) };
+            unsafe { relayout(app) };
+            let window = unsafe { GetParent(app.staged_list) };
+            unsafe {
+                SetWindowTextW(
+                    window,
+                    wide(&main_window_title(app.repository.root())).as_ptr(),
+                )
+            };
+            persist_win32_session(app);
+            set_text(app.status_text, "Switched to recent repository.");
+        }
+        return;
+    }
+    if app.worker.is_some() || app.repository_receiver.is_some() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    if app.refresh_receiver.is_some() || app.diff_receiver.is_some() {
+        app.refresh_generation = app.refresh_generation.wrapping_add(1);
+        app.refresh_receiver = None;
+        app.refresh_pending = 0;
+        app.refresh_total = 0;
+        app.diff_generation = app.diff_generation.wrapping_add(1);
+        app.diff_receiver = None;
+    }
+    let (sender, receiver) = mpsc::channel();
+    let window = unsafe { GetParent(app.staged_list) as usize };
+    thread::spawn(move || {
+        let results = pending
+            .into_iter()
+            .map(|path| {
+                let result = Repository::open(&path);
+                (path, result)
+            })
+            .collect();
+        let _ = sender.send(RepositoryWorkerResult { results });
+        unsafe { PostMessageW(window as Handle, WM_APP_REPOSITORY, 0, 0) };
+    });
+    app.repository_receiver = Some(receiver);
+    set_text(app.status_text, "Opening repository...");
+    unsafe { update_actions(app) };
+}
+
+unsafe fn show_worktrees(app: &mut App) {
+    if app.worker.is_some() || app.repository_receiver.is_some() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let worktrees = match app.repository.worktrees() {
+        Ok(worktrees) => worktrees,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let parent = unsafe { GetParent(app.staged_list) };
+    let selected =
+        match unsafe { worktree_prompt(parent, worktrees, app.repository.root().to_path_buf()) } {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                set_text(app.status_text, &error.to_string());
+                return;
+            }
+        };
+    match app.repository.open_worktree(&selected) {
+        Ok(repository) => {
+            let root = repository.root().to_string_lossy().into_owned();
+            app.recent_repositories
+                .retain(|existing| !same_recent_repository_path(existing, &root));
+            app.recent_repositories.push(root);
+            let index = app.add_repository(repository);
+            unsafe {
+                rebuild_repository_tabs(app);
+                relayout(app);
+                switch_repository(app, index);
+            }
+            persist_win32_session(app);
+        }
+        Err(error) => set_text(app.status_text, &error.to_string()),
+    }
+}
+
+unsafe fn worktree_prompt(
+    parent: Handle,
+    worktrees: Vec<WorktreeInfo>,
+    current: PathBuf,
+) -> io::Result<Option<PathBuf>> {
+    let prompt = Box::new(RefCell::new(WorktreePrompt {
+        list: null_mut(),
+        worktrees,
+        current,
+        done: false,
+        selected: None,
+    }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class_name = wide("GitGuiRustWorktreePrompt");
+    let title = wide("Repository Worktrees");
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            280,
+            160,
+            780,
+            440,
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<WorktreePrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    {
+        let mut state = prompt.borrow_mut();
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                "Select a linked worktree to open as a repository tab.",
+                WS_CHILD | WS_VISIBLE,
+                16,
+                12,
+                730,
+                28,
+                instance,
+                0,
+            )
+        };
+        state.list = unsafe {
+            create_control(
+                window,
+                "LISTBOX",
+                "",
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_TABSTOP
+                    | LBS_NOTIFY
+                    | LBS_NOINTEGRALHEIGHT,
+                16,
+                48,
+                730,
+                286,
+                instance,
+                WORKTREE_LIST,
+            )
+        };
+        for worktree in &state.worktrees {
+            let branch = worktree.branch.as_deref().unwrap_or(if worktree.detached {
+                "detached HEAD"
+            } else {
+                "bare"
+            });
+            let mut label = format!("{}  [{branch}]", worktree.path.display());
+            if worktree.locked {
+                label.push_str("  (locked)");
+                if let Some(reason) = &worktree.lock_reason {
+                    label.push_str(&format!(": {reason}"));
+                }
+            }
+            if worktree.prunable {
+                label.push_str("  (prunable)");
+            }
+            let label = wide(&label);
+            unsafe { SendMessageW(state.list, LB_ADDSTRING, 0, label.as_ptr() as isize) };
+        }
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                "Open as Tab",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
+                500,
+                350,
+                112,
+                32,
+                instance,
+                WORKTREE_OPEN,
+            );
+            create_control(
+                window,
+                "BUTTON",
+                "Close",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                624,
+                350,
+                112,
+                32,
+                instance,
+                WORKTREE_CLOSE,
+            );
+        }
+    }
+    unsafe { show_modal(parent, window) };
+    unsafe { UpdateWindow(window) };
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result == 0 {
+            break;
+        }
+        if result == -1 {
+            unsafe { EnableWindow(parent, 1) };
+            return Err(io::Error::last_os_error());
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if unsafe { IsDialogMessageW(window, message) } != 0 {
+            continue;
+        }
+        unsafe { TranslateMessage(message) };
+        unsafe { DispatchMessageW(message) };
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(prompt.borrow_mut().selected.take())
+}
+
+unsafe fn open_selected_submodule(app: &mut App) {
+    if app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some()
+    {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let Some(path) = app
+        .selected_file
+        .as_ref()
+        .and_then(|selection| {
+            app.statuses
+                .iter()
+                .find(|status| status.path == selection.path)
+        })
+        .filter(|status| status.is_submodule)
+        .map(|status| status.path.clone())
+    else {
+        set_text(app.status_text, "Select an initialized submodule first.");
+        return;
+    };
+    let parent_root = app.repository.root().to_path_buf();
+    let (sender, receiver) = mpsc::channel();
+    let window = unsafe { GetParent(app.staged_list) as usize };
+    thread::spawn(move || {
+        let result =
+            Repository::open(parent_root).and_then(|repository| repository.open_submodule(&path));
+        let _ = sender.send(RepositoryWorkerResult {
+            results: vec![(path, result)],
+        });
+        unsafe { PostMessageW(window as Handle, WM_APP_REPOSITORY, 0, 0) };
+    });
+    app.repository_receiver = Some(receiver);
+    set_text(app.status_text, "Opening submodule...");
+    unsafe { update_actions(app) };
+}
+
+unsafe fn toggle_selected_submodule(app: &mut App) {
+    let Some(path) = app
+        .selected_file
+        .as_ref()
+        .and_then(|selection| {
+            app.statuses
+                .iter()
+                .find(|status| status.path == selection.path && status.is_submodule)
+        })
+        .map(|status| status.path.clone())
+    else {
+        set_text(app.status_text, "Select a submodule first.");
+        return;
+    };
+    if app.expanded_submodules.remove(&path).is_some() {
+        unsafe { rebuild_file_lists(app) };
+        set_text(app.status_text, "Collapsed nested submodule changes.");
+        return;
+    }
+    unsafe { start_local_mutation(app, LocalMutation::LoadSubmoduleStatus(path)) };
+}
+
+unsafe fn close_repository(window: Handle, app: &mut App) {
+    unsafe { close_repository_at(window, app, app.active_repo) };
+}
+
+unsafe fn close_repository_at(window: Handle, app: &mut App, closing: usize) {
+    if app.repos.len() <= 1 {
+        set_text(app.status_text, "The last repository tab cannot be closed.");
+        return;
+    }
+    if app.worker.is_some() || app.repository_receiver.is_some() || closing >= app.repos.len() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    if app.refresh_receiver.is_some() || app.diff_receiver.is_some() {
+        app.refresh_generation = app.refresh_generation.wrapping_add(1);
+        app.refresh_receiver = None;
+        app.refresh_pending = 0;
+        app.refresh_total = 0;
+        app.diff_generation = app.diff_generation.wrapping_add(1);
+        app.diff_receiver = None;
+    }
+    if closing == app.active_repo
+        && let Some(draft) = app.repos.get_mut(closing)
+    {
+        draft.commit_draft = get_text(app.commit_message);
+        draft.amend_draft =
+            unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+        let neighbor = if closing + 1 < app.repos.len() {
+            closing + 1
+        } else {
+            closing.saturating_sub(1)
+        };
+        if !unsafe { switch_repository(app, neighbor) } {
+            set_text(
+                app.status_text,
+                "Could not activate the next repository tab.",
+            );
+            return;
+        }
+    }
+    let removed = app.repos.remove(closing);
+    app.repository_order
+        .retain(|path| path != removed.repository.root());
+    app.active_repo = active_repository_after_close(app.active_repo, closing, app.repos.len());
+    let draft = app.repo().commit_draft.clone();
+    let amend = app.repo().amend_draft;
+    unsafe {
+        set_multiline_text(app.commit_message, &draft);
+        style_commit_message(app);
+        SendMessageW(app.amend_check, BM_SETCHECK, usize::from(amend), 0);
+        clear_repository_controls(app);
+        rebuild_repository_tabs(app);
+        relayout(app);
+        refresh(app);
+        let title = wide(&main_window_title(app.repository.root()));
+        SetWindowTextW(window, title.as_ptr());
+    }
+    persist_win32_session(app);
+}
+
+fn active_repository_after_close(active: usize, closing: usize, remaining: usize) -> usize {
+    if closing < active {
+        active - 1
+    } else if closing == active {
+        closing.min(remaining.saturating_sub(1))
+    } else {
+        active.min(remaining.saturating_sub(1))
+    }
+}
+
+unsafe fn cycle_repository(app: &mut App, next: bool) {
+    if app.repos.len() < 2 {
+        return;
+    }
+    if app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some()
+    {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    let index = if next {
+        (app.active_repo + 1) % app.repos.len()
+    } else {
+        (app.active_repo + app.repos.len() - 1) % app.repos.len()
+    };
+    if unsafe { switch_repository(app, index) } {
+        const TCM_SETCURSEL: u32 = 0x130c;
+        let displayed_index = repository_display_indices(app)
+            .iter()
+            .position(|candidate| *candidate == index)
+            .unwrap_or(0);
+        unsafe {
+            SendMessageW(app.repository_tabs, TCM_SETCURSEL, displayed_index, 0);
+            let title = wide(&main_window_title(app.repository.root()));
+            let window = GetParent(app.staged_list);
+            SetWindowTextW(window, title.as_ptr());
+        }
+    }
+}
+
+fn reorder_repository(repos: &mut [Win32RepoState], active: usize, target: usize) -> Option<usize> {
+    if active >= repos.len() || target >= repos.len() || active == target {
+        return None;
+    }
+    if active < target {
+        repos[active..=target].rotate_left(1);
+    } else {
+        repos[target..=active].rotate_right(1);
+    }
+    Some(target)
+}
+
+unsafe fn move_active_repository(app: &mut App, left: bool) {
+    if app.group_by_story {
+        set_text(
+            app.status_text,
+            "Disable story grouping before reordering tabs.",
+        );
+        return;
+    }
+    if app.group_by_repository {
+        set_text(
+            app.status_text,
+            "Disable repository grouping before reordering tabs.",
+        );
+        return;
+    }
+    if app.repos.len() < 2
+        || app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some()
+    {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    app.repo_mut().commit_draft = get_text(app.commit_message);
+    app.repo_mut().amend_draft =
+        unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    let target = if left {
+        app.active_repo.checked_sub(1)
+    } else {
+        (app.active_repo + 1 < app.repos.len()).then_some(app.active_repo + 1)
+    };
+    let Some(target) = target else {
+        return;
+    };
+    if let Some(index) = reorder_repository(&mut app.repos, app.active_repo, target) {
+        app.active_repo = index;
+        if !app.group_by_story && !app.group_by_repository {
+            app.repository_order = app
+                .repos
+                .iter()
+                .map(|repo| repo.repository.root().to_path_buf())
+                .collect();
+        }
+        unsafe { rebuild_repository_tabs(app) };
+        unsafe { update_actions(app) };
+        persist_win32_session(app);
+        set_text(
+            app.status_text,
+            if left {
+                "Moved repository tab left."
+            } else {
+                "Moved repository tab right."
+            },
+        );
+    }
+}
+
+impl App {
+    fn repo(&self) -> &Win32RepoState {
+        &self.repos[self.active_repo]
+    }
+
+    fn repo_mut(&mut self) -> &mut Win32RepoState {
+        &mut self.repos[self.active_repo]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -699,7 +2465,10 @@ enum LocalBranchOperation {
     CheckoutTracking(String),
     CheckoutDetached(String),
     Merge(String),
-    Create(String),
+    Create {
+        name: String,
+        tracking_start: Option<String>,
+    },
     Delete(String),
 }
 
@@ -707,11 +2476,14 @@ enum LocalBranchOperation {
 enum LocalMutation {
     Stage(PathBuf),
     Unstage(PathBuf),
+    StageSelected(Vec<PathBuf>),
+    UnstageSelected(Vec<PathBuf>),
     StageAll,
     UnstageAll,
     StageHunk {
         path: PathBuf,
         hunk_index: usize,
+        expected_patch: String,
         unstage: bool,
         options: DiffOptions,
     },
@@ -724,7 +2496,7 @@ enum LocalMutation {
     RevertHunk {
         path: PathBuf,
         hunk_index: usize,
-        untracked: bool,
+        expected_patch: String,
         options: DiffOptions,
     },
     RevertLines {
@@ -734,6 +2506,7 @@ enum LocalMutation {
     },
     UndoRevert(RevertUndo),
     Discard(PathBuf),
+    DiscardSelected(Vec<PathBuf>),
     Commit {
         message: String,
         amend: bool,
@@ -758,9 +2531,14 @@ enum LocalMutation {
     DatabaseStatistics,
     DatabaseCompress,
     DatabaseVerify,
+    CheckSpelling(String),
+    PrepareAmend(String),
+    LeaveAmend(String),
+    LoadSubmoduleStatus(PathBuf),
     SaveOptions {
         options: GuiBehaviorOptions,
         global: bool,
+        max_recent_repositories: Option<usize>,
         fonts: Option<(GuiFont, GuiFont)>,
     },
 }
@@ -771,6 +2549,10 @@ enum WorkerCompletion {
     Commit,
     ReapplyFonts,
     Output(String),
+    Spelling(String, Vec<SpellCheckIssue>),
+    Amend(String, bool),
+    SubmoduleStatus(PathBuf, Vec<FileStatus>),
+    AmendEntryFailed,
 }
 
 struct WorkerResult {
@@ -780,8 +2562,63 @@ struct WorkerResult {
     completion: Option<WorkerCompletion>,
 }
 
+struct RepositoryWorkerResult {
+    results: Vec<(PathBuf, io::Result<Repository>)>,
+}
+
+struct WorktreePrompt {
+    list: Handle,
+    worktrees: Vec<WorktreeInfo>,
+    current: PathBuf,
+    done: bool,
+    selected: Option<PathBuf>,
+}
+
+enum RepositoryPromptOperation {
+    Create(PathBuf),
+    Clone {
+        source: String,
+        path: PathBuf,
+        mode: CloneMode,
+        recursive: bool,
+    },
+}
+
+struct RepositoryPrompt {
+    source: Handle,
+    destination: Handle,
+    clone_mode: Handle,
+    recursive: Handle,
+    cloning: bool,
+    done: bool,
+    operation: Option<RepositoryPromptOperation>,
+}
+
+#[derive(Clone)]
+struct SpellingChoice {
+    issue: SpellCheckIssue,
+    suggestion: Option<String>,
+}
+
+struct SpellingPrompt {
+    list: Handle,
+    choices: Vec<SpellingChoice>,
+    done: bool,
+    replacement: Option<(SpellCheckIssue, String)>,
+}
+
+struct RepositoryChooserPrompt {
+    recent: Handle,
+    path: Handle,
+    paths: Vec<String>,
+    single_select: bool,
+    done: bool,
+    selected: Option<Vec<PathBuf>>,
+}
+
 struct RefreshResult {
     generation: u64,
+    repository_index: usize,
     include_history: bool,
     result: io::Result<RefreshData>,
 }
@@ -792,6 +2629,28 @@ struct RefreshData {
     remotes: Vec<String>,
     remote_branches: Vec<String>,
     commits: Option<Vec<CommitSummary>>,
+    comment_prefix: String,
+    amend_metadata: Option<LastCommitMetadata>,
+    gui_options: Result<GuiBehaviorOptions, String>,
+    tags: Result<Vec<String>, String>,
+    ado_organization: Result<Option<String>, String>,
+}
+
+struct DiffWorkerResult {
+    generation: u64,
+    selection: Option<DiffSelection>,
+    commit: Option<(String, String, String, String)>,
+    result: io::Result<String>,
+    uses_textconv: bool,
+    encoding: &'static str,
+}
+
+struct StoryWorkerResult {
+    generation: u64,
+    repository_index: usize,
+    story_id: String,
+    organization: String,
+    result: Result<StoryDetails, String>,
 }
 
 struct RemotePrompt {
@@ -905,6 +2764,9 @@ struct PushValues {
 
 struct OptionsPrompt {
     prune: Handle,
+    match_tracking: Handle,
+    restore_tabs: Handle,
+    max_recent: Handle,
     trust_mtime: Handle,
     warn_detached: Handle,
     whole_file: Handle,
@@ -940,6 +2802,7 @@ struct OptionsResult {
     options: GuiBehaviorOptions,
     global: bool,
     fonts: (GuiFont, GuiFont),
+    max_recent_repositories: Option<usize>,
 }
 
 impl OptionsPrompt {
@@ -986,6 +2849,8 @@ impl OptionsPrompt {
         };
         Ok(GuiBehaviorOptions {
             prune_during_fetch: checked(self.prune),
+            match_tracking_branch: checked(self.match_tracking),
+            restore_tabs: checked(self.restore_tabs),
             trust_modification_time: checked(self.trust_mtime),
             warn_detached_commit: checked(self.warn_detached),
             diff_context_lines: number(self.context, "Diff context", 0, 99)?,
@@ -1010,6 +2875,8 @@ impl OptionsPrompt {
     fn write_controls(&self, options: &GuiBehaviorOptions) {
         for (control, checked) in [
             (self.prune, options.prune_during_fetch),
+            (self.match_tracking, options.match_tracking_branch),
+            (self.restore_tabs, options.restore_tabs),
             (self.trust_mtime, options.trust_modification_time),
             (self.warn_detached, options.warn_detached_commit),
             (self.whole_file, options.diff_whole_file),
@@ -1048,6 +2915,7 @@ struct BrowserPrompt {
     files: Vec<BrowserFile>,
     visible_files: Vec<usize>,
     blame: Vec<BlameLine>,
+    blame_repository: Option<PathBuf>,
     worker: Option<Receiver<BrowserWorkerResult>>,
     worker_generation: u64,
     done: bool,
@@ -1076,6 +2944,8 @@ enum BrowserWorkerResult {
 #[derive(Clone)]
 struct BrowserFile {
     path: PathBuf,
+    repository_path: PathBuf,
+    repository_root: PathBuf,
     committed: Option<TreeFile>,
     is_submodule: bool,
 }
@@ -1103,6 +2973,7 @@ unsafe extern "system" {
     fn EnableWindow(window: Handle, enable: i32) -> i32;
     fn GetMessageW(message: *mut Message, window: Handle, min: u32, max: u32) -> i32;
     fn GetKeyState(key: i32) -> i16;
+    fn SetFocus(window: Handle) -> Handle;
     fn GetModuleHandleW(module_name: *const u16) -> Handle;
     fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
@@ -1113,6 +2984,7 @@ unsafe extern "system" {
     fn GetWindowTextLengthW(window: Handle) -> i32;
     fn GetWindowTextW(window: Handle, text: *mut u16, max_count: i32) -> i32;
     fn GetWindowLongPtrW(window: Handle, index: i32) -> isize;
+    fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
     fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(exit_code: i32);
@@ -1127,10 +2999,15 @@ unsafe extern "system" {
     fn UpdateWindow(window: Handle) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn GetSysColorBrush(index: i32) -> Handle;
+    fn GetSysColor(index: i32) -> u32;
     fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn DrawFrameControl(dc: Handle, rect: *const Rect, control: u32, state: u32) -> i32;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
+    fn RedrawWindow(window: Handle, rect: *const Rect, region: Handle, flags: u32) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
+    fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -1146,8 +3023,21 @@ unsafe extern "system" {
     fn GlobalFree(memory: Handle) -> Handle;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> Handle;
+    fn SHGetPathFromIDListW(item: Handle, path: *mut u16) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(memory: Handle);
+}
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn Polygon(dc: Handle, points: *const Point, count: i32) -> i32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> Handle;
     fn CreateFontW(
         height: i32,
         width: i32,
@@ -1168,18 +3058,9 @@ unsafe extern "system" {
     fn DeleteObject(object: Handle) -> i32;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn GetTextExtentPoint32W(dc: Handle, text: *const u16, length: i32, size: *mut Point) -> i32;
-    fn RoundRect(
-        dc: Handle,
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-        width: i32,
-        height: i32,
-    ) -> i32;
     fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, length: i32) -> i32;
+    fn DrawTextW(dc: Handle, text: *const u16, length: i32, rect: *mut Rect, format: u32) -> i32;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
-    fn SetBkColor(dc: Handle, color: u32) -> u32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
 }
 
@@ -1191,7 +3072,7 @@ pub fn show_error(message: &str) {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RunOptions {
-    repository_path: Option<PathBuf>,
+    repository_paths: Vec<PathBuf>,
     pub citool: bool,
     pub amend: bool,
 }
@@ -1202,17 +3083,18 @@ pub fn parse_run_options(
     let mut arguments = arguments.into_iter();
     let Some(first) = arguments.next() else {
         return Ok(RunOptions {
-            repository_path: None,
+            repository_paths: Vec::new(),
             citool: false,
             amend: false,
         });
     };
     if first.as_os_str() != OsStr::new("citool") {
-        if arguments.next().is_some() {
-            return Err("Git GUI Rust accepts at most one repository path.".to_owned());
-        }
+        let paths = std::iter::once(first)
+            .chain(arguments)
+            .map(PathBuf::from)
+            .collect();
         return Ok(RunOptions {
-            repository_path: Some(PathBuf::from(first)),
+            repository_paths: paths,
             citool: false,
             amend: false,
         });
@@ -1235,7 +3117,7 @@ pub fn parse_run_options(
         }
     }
     Ok(RunOptions {
-        repository_path: path,
+        repository_paths: path.into_iter().collect(),
         citool: true,
         amend,
     })
@@ -1246,25 +3128,90 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void);
     }
-    let repository = Repository::open(match options.repository_path {
-        Some(path) => path,
-        None => std::env::current_dir()?,
-    })?;
-    let app = Box::new(RefCell::new(App {
-        repository,
-        branches: Vec::new(),
-        remote_branches: Vec::new(),
-        current_head: String::new(),
-        commits: Vec::new(),
-        merge_in_progress: false,
-        upstream: None,
-        remotes: Vec::new(),
-        tags: Vec::new(),
-        gui_tools: Vec::new(),
+    let mut saved_active = None;
+    let mut saved_tabs = Vec::new();
+    let mut saved_group_by_story = false;
+    let mut saved_collapsed_stories = Vec::new();
+    let mut saved_group_by_repository = false;
+    let mut saved_tab_grouping = None;
+    let mut saved_collapsed_repositories = Vec::new();
+    let mut session_warning = None;
+    let paths = if !options.repository_paths.is_empty() || options.citool {
+        if options.repository_paths.is_empty() {
+            vec![std::env::current_dir()?]
+        } else {
+            options.repository_paths.clone()
+        }
+    } else if restore_tabs_enabled().unwrap_or(true) {
+        let session_path = default_win32_session_file();
+        match session_path.as_ref().map(read_win32_session).transpose() {
+            Ok(Some(Some(session))) => {
+                saved_active = Some(session.active_repository.clone());
+                saved_tabs = session.tabs;
+                saved_group_by_story = session.group_by_story;
+                saved_collapsed_stories = session.collapsed_stories;
+                saved_group_by_repository = session.group_by_repository;
+                saved_tab_grouping = session.tab_grouping;
+                saved_collapsed_repositories = session.collapsed_repositories;
+                session
+                    .repositories
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect()
+            }
+            Ok(Some(None)) | Ok(None) => vec![std::env::current_dir()?],
+            Err(error) => {
+                session_warning = Some(format!(
+                    "Could not restore Win32 session; opened the current repository instead: {error}"
+                ));
+                vec![std::env::current_dir()?]
+            }
+        }
+    } else {
+        vec![std::env::current_dir()?]
+    };
+    let mut repositories = if options.repository_paths.is_empty() && !options.citool {
+        paths
+            .into_iter()
+            .filter_map(|path| Repository::open(path).ok())
+            .collect::<Vec<_>>()
+    } else {
+        paths
+            .into_iter()
+            .map(Repository::open)
+            .collect::<io::Result<Vec<_>>>()?
+    };
+    if repositories.is_empty() {
+        match Repository::open(std::env::current_dir()?) {
+            Ok(repository) => repositories.push(repository),
+            Err(error) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "No saved repository could be opened, and the current directory is not a repository: {error}"
+                    ),
+                ));
+            }
+        }
+        session_warning = session_warning.or_else(|| {
+            Some(
+                "No saved repository was available; opened the current repository instead."
+                    .to_owned(),
+            )
+        });
+    }
+    let mut app = App {
+        repos: Vec::new(),
+        repository_order: Vec::new(),
+        collapsed_stories: std::collections::HashSet::new(),
+        collapsed_repositories: std::collections::HashSet::new(),
+        last_diagnostic: None,
+        active_repo: 0,
+        repository_tabs: null_mut(),
+        repository_tab_drag: None,
+        recent_menu: null_mut(),
+        recent_repositories: Vec::new(),
         tool_menu: null_mut(),
-        statuses: Vec::new(),
-        staged_indices: Vec::new(),
-        unstaged_indices: Vec::new(),
         staged_label: null_mut(),
         staged_list: null_mut(),
         unstaged_label: null_mut(),
@@ -1276,29 +3223,88 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         diff_view: null_mut(),
         status_text: null_mut(),
         commit_message: null_mut(),
+        commit_message_columns: 75,
         amend_check: null_mut(),
-        selected_file: None,
-        diff_search: String::new(),
         window_was_focused: false,
         window_focused: None,
         worker: None,
         worker_token: None,
         worker_cancellable: false,
+        repository_receiver: None,
         refresh_receiver: None,
         refresh_generation: 0,
-        last_revert: None,
-        diff_options: DiffOptions::default(),
+        refresh_pending: 0,
+        refresh_total: 0,
+        diff_receiver: None,
+        diff_generation: 0,
+        diff_is_binary: false,
+        diff_uses_textconv: false,
+        diff_legacy_encoding: None,
+        diff_restore_position: None,
+        diff_gutter_lines: Vec::new(),
+        story_receiver: None,
+        story_generation: 0,
+        show_story_details_after_load: false,
+        group_by_story: false,
+        group_by_repository: false,
         pane_geometry: None,
+        autosize_file_lists: true,
+        file_column_pinned: false,
+        file_list_split_pinned: false,
         pane_drag: None,
         pane_bounds: None,
         fonts: None,
-        staged_header_brush: null_mut(),
-        unstaged_header_brush: null_mut(),
-        diff_header_brush: null_mut(),
         citool: options.citool,
         citool_amend: options.amend,
         citool_committed: false,
-    }));
+        session_file: if options.citool {
+            None
+        } else {
+            default_win32_session_file()
+        },
+        startup_warning: session_warning,
+    };
+    let active_repo = repositories
+        .into_iter()
+        .map(|repository| app.add_repository(repository))
+        .last()
+        .unwrap_or(0);
+    for tab in saved_tabs {
+        if let Some(index) = app
+            .repos
+            .iter()
+            .position(|repo| repo.repository.root().to_string_lossy() == tab.repository)
+        {
+            app.repos[index].commit_draft = tab.commit_draft;
+            app.repos[index].amend_draft = tab.amend_draft;
+            app.repos[index].new_commit_draft = tab.new_commit_draft;
+            app.repos[index].story_override = tab.story_override;
+            app.repos[index].current_head = tab.current_branch;
+        }
+    }
+    app.group_by_story = saved_tab_grouping.as_deref() == Some("story")
+        || (saved_tab_grouping.is_none() && saved_group_by_story);
+    app.collapsed_stories = saved_collapsed_stories.into_iter().collect();
+    app.group_by_repository = match saved_tab_grouping.as_deref() {
+        Some("repository") => true,
+        Some("story" | "none") => false,
+        Some(_) => true,
+        None => !saved_group_by_story && !saved_group_by_repository || saved_group_by_repository,
+    };
+    app.collapsed_repositories = saved_collapsed_repositories
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    sort_repository_tabs(&mut app);
+    let active_repo = saved_active
+        .and_then(|active| {
+            app.repos
+                .iter()
+                .position(|repo| repo.repository.root().to_string_lossy() == active)
+        })
+        .unwrap_or(active_repo);
+    app.activate_repository(active_repo);
+    let app = Box::new(RefCell::new(app));
     let saved_geometry = if options.citool {
         None
     } else {
@@ -1315,14 +3321,14 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         let instance = GetModuleHandleW(null());
         let class_name = wide("GitGuiRustWindow");
         let window_class = WindowClassW {
-            style: 0x0001 | 0x0002,
+            style: 0x0001 | 0x0002 | 0x0008,
             window_proc: Some(window_proc),
             class_extra: 0,
             window_extra: 0,
             instance,
             icon: null_mut(),
             cursor: null_mut(),
-            background: GetSysColorBrush(5),
+            background: GetSysColorBrush(15),
             menu_name: null(),
             class_name: class_name.as_ptr(),
         };
@@ -1340,13 +3346,18 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         register_remote_delete_prompt_class(instance)?;
         register_add_tool_prompt_class(instance)?;
         register_push_prompt_class(instance)?;
+        register_repository_prompt_class(instance)?;
+        register_spelling_prompt_class(instance)?;
+        register_repository_chooser_prompt_class(instance)?;
+        register_worktree_prompt_class(instance)?;
+        register_diagnostic_prompt_class(instance)?;
 
         let title = wide(&main_window_title(app.borrow().repository.root()));
         let window = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             saved_geometry.map_or(100, |geometry| geometry.x),
             saved_geometry.map_or(100, |geometry| geometry.y),
             saved_geometry.map_or(1600, |geometry| geometry.width),
@@ -1359,9 +3370,55 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
+        if let Some(geometry) = saved_geometry {
+            let monitor = MonitorFromWindow(window, 2);
+            let mut info = MonitorInfo {
+                size: std::mem::size_of::<MonitorInfo>() as u32,
+                monitor: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                work: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                flags: 0,
+            };
+            if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                let geometry = clamp_main_window_geometry(geometry, info.work);
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    geometry.x,
+                    geometry.y,
+                    geometry.width,
+                    geometry.height,
+                    0,
+                );
+            }
+        }
 
         ShowWindow(window, if saved_maximized { 3 } else { SW_SHOW });
         UpdateWindow(window);
+        if let Ok(state) = app.try_borrow() {
+            for id in [
+                ID_STAGED_LABEL,
+                ID_UNSTAGED_LABEL,
+                ID_DIFF_HEADER_STATUS,
+                ID_DIFF_HEADER_FILE,
+                ID_DIFF_HEADER_PATH,
+            ] {
+                let control = control_by_id(&state, id);
+                if !control.is_null() {
+                    InvalidateRect(control, null(), 1);
+                    UpdateWindow(control);
+                }
+            }
+        }
 
         let mut message = std::mem::MaybeUninit::<Message>::uninit();
         loop {
@@ -1373,9 +3430,6 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                 return Err(io::Error::last_os_error());
             }
             let message = message.assume_init_ref();
-            if IsDialogMessageW(root_window(message.window), message) != 0 {
-                continue;
-            }
             if message.message == WM_KEYDOWN {
                 let root = root_window(message.window);
                 if !root.is_null() {
@@ -1383,9 +3437,11 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                     if !app.is_null()
                         && let Ok(mut state) = (&*app).try_borrow_mut()
                     {
-                        if GetKeyState(VK_CONTROL) < 0
-                            && let Some(command) = win32_shortcut_command(message.wparam, true)
-                        {
+                        if let Some(command) = win32_shortcut_command(
+                            message.wparam,
+                            GetKeyState(VK_CONTROL) < 0,
+                            GetKeyState(VK_SHIFT) < 0,
+                        ) {
                             handle_shortcut(&mut state, command);
                             continue;
                         }
@@ -1393,32 +3449,73 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                             search_diff(&state, GetKeyState(VK_SHIFT) < 0);
                             continue;
                         }
+                        if GetKeyState(0x12) < 0 {
+                            if let Some(target) = win32_focus_target(message.wparam) {
+                                focus_main_control(&mut state, target);
+                                continue;
+                            }
+                        }
                         if GetKeyState(VK_CONTROL) >= 0
                             && matches!(message.wparam, VK_SPACE | VK_RETURN)
                             && handle_file_list_shortcut(&mut state, message.window)
                         {
                             continue;
                         }
+                        if GetKeyState(VK_CONTROL) >= 0
+                            && matches!(message.wparam, 0x26 | 0x28)
+                            && handle_file_list_navigation(
+                                &mut state,
+                                message.window,
+                                message.wparam == 0x26,
+                            )
+                        {
+                            continue;
+                        }
                     }
                 }
-                TranslateMessage(message);
-                DispatchMessageW(message);
             }
+            if IsDialogMessageW(root_window(message.window), message) != 0 {
+                continue;
+            }
+            if message.message == WM_KEYDOWN {
+                TranslateMessage(message);
+            }
+            DispatchMessageW(message);
         }
 
         Ok(!app.borrow().citool || app.borrow().citool_committed)
     }
 }
 
-fn win32_shortcut_command(key: usize, control: bool) -> Option<u16> {
-    if !control {
-        return None;
-    }
-    match key {
-        VK_R => Some(ID_REFRESH),
-        VK_S => Some(ID_SIGN_OFF),
-        VK_RETURN => Some(ID_COMMIT),
-        VK_F => Some(ID_DIFF_SEARCH_COMMAND),
+fn win32_shortcut_command(key: usize, control: bool, shift: bool) -> Option<u16> {
+    match (key, control, shift) {
+        (VK_R, true, false) => Some(ID_REFRESH),
+        (VK_S, true, false) => Some(ID_SIGN_OFF),
+        (VK_RETURN, true, false) => Some(ID_COMMIT),
+        (VK_F, true, false) => Some(ID_DIFF_SEARCH_COMMAND),
+        (0x45, true, false) => Some(ID_AMEND_CHECK),
+        (0x49, true, false) => Some(ID_STAGE_ALL),
+        (0x4a, true, false) => Some(ID_DISCARD),
+        (0x4d, true, false) => Some(ID_MERGE_BRANCH),
+        (0x4f, true, false) => Some(ID_CHECKOUT_REVISION),
+        (0x4f, true, true) => Some(ID_OPEN_RECENT_REPOSITORY),
+        (0x50, true, false) => Some(ID_PUSH_DIALOG),
+        (0x50, true, true) => Some(ID_CHOOSE_REPOSITORIES),
+        (0x54, true, false) => Some(ID_STAGE),
+        (0x55, true, false) => Some(ID_UNSTAGE),
+        (0x5a, true, false) => Some(ID_EDIT_UNDO),
+        (0x59, true, false) => Some(ID_EDIT_REDO),
+        (0xbd, true, false) => Some(ID_DIFF_CONTEXT_LESS),
+        (0xbb, true, false) => Some(ID_DIFF_CONTEXT_MORE),
+        (VK_F3, false, previous) => Some(if previous {
+            ID_DIFF_PREVIOUS
+        } else {
+            ID_DIFF_NEXT
+        }),
+        (VK_F5, false, true) => Some(ID_RESCAN_ALL),
+        (VK_F5, false, false) => Some(ID_REFRESH),
+        (VK_TAB, true, true) => Some(ID_PREVIOUS_REPOSITORY),
+        (VK_TAB, true, false) => Some(ID_NEXT_REPOSITORY),
         _ => None,
     }
 }
@@ -1430,12 +3527,100 @@ fn file_list_shortcut_action(key: usize, control: bool, staged: bool) -> Option<
     Some(!staged)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MainFocusTarget {
+    Unstaged,
+    Staged,
+    Diff,
+    Commit,
+}
+
+fn win32_focus_target(key: usize) -> Option<MainFocusTarget> {
+    match key {
+        0x31 => Some(MainFocusTarget::Unstaged),
+        0x32 => Some(MainFocusTarget::Staged),
+        0x33 => Some(MainFocusTarget::Diff),
+        0x34 => Some(MainFocusTarget::Commit),
+        _ => None,
+    }
+}
+
+fn modal_message_is_escape(message: &Message) -> bool {
+    message.message == WM_KEYDOWN && message.wparam == VK_ESCAPE
+}
+
+unsafe fn focus_main_control(app: &App, target: MainFocusTarget) {
+    let control = match target {
+        MainFocusTarget::Unstaged => app.unstaged_list,
+        MainFocusTarget::Staged => app.staged_list,
+        MainFocusTarget::Diff => app.diff_view,
+        MainFocusTarget::Commit => app.commit_message,
+    };
+    if !control.is_null() {
+        unsafe { SetFocus(control) };
+    }
+}
+
+fn partial_action_labels(
+    staged: bool,
+    selected_changes: usize,
+) -> (&'static str, &'static str, &'static str) {
+    let hunk = if staged {
+        "Unstage Hunk From Commit"
+    } else {
+        "Stage Hunk For Commit"
+    };
+    let line = match (staged, selected_changes > 1) {
+        (true, true) => "Unstage Lines From Commit",
+        (true, false) => "Unstage Line From Commit",
+        (false, true) => "Stage Lines For Commit",
+        (false, false) => "Stage Line For Commit",
+    };
+    let revert = if selected_changes > 1 {
+        "Revert Lines"
+    } else {
+        "Revert Line"
+    };
+    (hunk, line, revert)
+}
+
 unsafe fn handle_shortcut(app: &mut App, command: u16) {
     match command {
         ID_REFRESH => unsafe { refresh(app) },
+        ID_RESCAN_ALL => unsafe { refresh_all(app) },
+        ID_NEXT_REPOSITORY => unsafe { cycle_repository(app, true) },
+        ID_PREVIOUS_REPOSITORY => unsafe { cycle_repository(app, false) },
         ID_SIGN_OFF => unsafe { sign_off(app) },
         ID_COMMIT => unsafe { commit_changes(app) },
         ID_DIFF_SEARCH_COMMAND => unsafe { prompt_diff_search(app) },
+        ID_DIFF_NEXT => unsafe { navigate_diff_change(app, true) },
+        ID_DIFF_PREVIOUS => unsafe { navigate_diff_change(app, false) },
+        ID_DIFF_CONTEXT_LESS => unsafe { change_diff_context(app, false) },
+        ID_DIFF_CONTEXT_MORE => unsafe { change_diff_context(app, true) },
+        ID_STAGE => {
+            let stage = app
+                .selected_file
+                .as_ref()
+                .is_none_or(|selection| !selection.staged);
+            unsafe { change_index(app, stage) };
+        }
+        ID_UNSTAGE => unsafe { change_index(app, false) },
+        ID_STAGE_ALL => unsafe { stage_all(app) },
+        ID_DISCARD => unsafe { discard_changes(app) },
+        ID_CHECKOUT_REVISION => unsafe { show_checkout_revision(app) },
+        ID_CHOOSE_REPOSITORIES => unsafe { start_repository_chooser(app) },
+        ID_OPEN_RECENT_REPOSITORY => unsafe {
+            open_recent_repository_dialog(GetParent(app.staged_list), app)
+        },
+        ID_MERGE_BRANCH => unsafe { merge_branch(app) },
+        ID_PUSH_DIALOG => unsafe { show_push_dialog(app) },
+        ID_AMEND_CHECK if unsafe { IsWindowEnabled(app.amend_check) } != 0 => {
+            let checked =
+                unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+            unsafe { SendMessageW(app.amend_check, BM_SETCHECK, usize::from(!checked), 0) };
+            unsafe { toggle_amend(app) };
+        }
+        ID_EDIT_UNDO | ID_EDIT_REDO => unsafe { edit_focused_control(command) },
         _ => {}
     }
 }
@@ -1456,6 +3641,43 @@ unsafe fn handle_file_list_shortcut(app: &mut App, focused: Handle) -> bool {
     let stage = file_list_shortcut_action(VK_SPACE, false, staged).unwrap_or(!staged);
     unsafe { change_index(app, stage) };
     true
+}
+
+unsafe fn handle_file_list_navigation(app: &mut App, focused: Handle, up: bool) -> bool {
+    let staged = if focused == app.staged_list {
+        true
+    } else if focused == app.unstaged_list {
+        false
+    } else {
+        return false;
+    };
+    let count = if staged {
+        app.staged_indices.len()
+    } else {
+        app.unstaged_indices.len()
+    };
+    if count == 0 {
+        return true;
+    }
+    let current = unsafe { SendMessageW(focused, LB_GETCURSEL, 0, 0) };
+    let next = navigated_list_index(current, count, up);
+    unsafe {
+        SendMessageW(focused, LB_SETCURSEL, next, 0);
+        select_file(app, staged);
+    }
+    true
+}
+
+fn navigated_list_index(current: isize, count: usize, up: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let current = usize::try_from(current).unwrap_or(if up { count } else { 0 });
+    if up {
+        current.saturating_sub(1)
+    } else {
+        (current + 1).min(count - 1)
+    }
 }
 
 unsafe fn prompt_diff_search(app: &mut App) {
@@ -1517,6 +3739,19 @@ unsafe fn search_diff(app: &App, previous: bool) {
     );
 }
 
+unsafe fn toggle_diff_whole_file(app: &mut App) {
+    app.diff_options.whole_file = !app.diff_options.whole_file;
+    unsafe { show_selected_diff(app) };
+    set_text(
+        app.status_text,
+        if app.diff_options.whole_file {
+            "Showing the entire file in the diff."
+        } else {
+            "Showing diff hunks with configured context."
+        },
+    );
+}
+
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
     let mut count = 0;
     for (byte, character) in text.char_indices() {
@@ -1526,6 +3761,446 @@ fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
         count += character.len_utf16();
     }
     text.len()
+}
+
+fn spelling_choices(issues: &[SpellCheckIssue]) -> Vec<SpellingChoice> {
+    let mut choices = Vec::new();
+    for issue in issues {
+        if issue.suggestions.is_empty() {
+            choices.push(SpellingChoice {
+                issue: issue.clone(),
+                suggestion: None,
+            });
+        } else {
+            choices.extend(issue.suggestions.iter().take(5).cloned().map(|suggestion| {
+                SpellingChoice {
+                    issue: issue.clone(),
+                    suggestion: Some(suggestion),
+                }
+            }));
+        }
+    }
+    choices
+}
+
+unsafe fn spelling_prompt(
+    parent: Handle,
+    issues: Vec<SpellCheckIssue>,
+) -> io::Result<Option<(SpellCheckIssue, String)>> {
+    if issues.is_empty() {
+        let text = wide("No spelling issues found.");
+        let caption = wide("Commit Message Spelling");
+        unsafe { MessageBoxW(parent, text.as_ptr(), caption.as_ptr(), 0x0040) };
+        return Ok(None);
+    }
+    let prompt = Box::new(RefCell::new(SpellingPrompt {
+        list: null_mut(),
+        choices: spelling_choices(&issues),
+        done: false,
+        replacement: None,
+    }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class_name = wide("GitGuiRustSpellingPrompt");
+    let title = wide("Commit Message Spelling");
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            320,
+            160,
+            660,
+            430,
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<SpellingPrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    {
+        let mut state = prompt.borrow_mut();
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                "Select a suggested replacement and choose Apply.",
+                WS_CHILD | WS_VISIBLE,
+                16,
+                14,
+                610,
+                28,
+                instance,
+                0,
+            )
+        };
+        state.list = unsafe {
+            create_control(
+                window,
+                "LISTBOX",
+                "",
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_TABSTOP
+                    | LBS_NOTIFY
+                    | LBS_NOINTEGRALHEIGHT,
+                16,
+                48,
+                610,
+                276,
+                instance,
+                SPELLING_LIST,
+            )
+        };
+        for choice in &state.choices {
+            let label = match &choice.suggestion {
+                Some(suggestion) => format!(
+                    "Line {}: {}  ->  {suggestion}",
+                    choice.issue.line, choice.issue.word
+                ),
+                None => format!(
+                    "Line {}: {}  (no suggestions)",
+                    choice.issue.line, choice.issue.word
+                ),
+            };
+            let label = wide(&label);
+            unsafe { SendMessageW(state.list, LB_ADDSTRING, 0, label.as_ptr() as isize) };
+        }
+        if !state.choices.is_empty() {
+            unsafe { SendMessageW(state.list, LB_SETCURSEL, 0, 0) };
+        }
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                "Apply",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
+                380,
+                342,
+                112,
+                32,
+                instance,
+                SPELLING_APPLY,
+            );
+            create_control(
+                window,
+                "BUTTON",
+                "Close",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                504,
+                342,
+                112,
+                32,
+                instance,
+                SPELLING_CLOSE,
+            );
+        }
+    }
+    unsafe { show_modal(parent, window) };
+    unsafe { UpdateWindow(window) };
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result == 0 {
+            break;
+        }
+        if result == -1 {
+            unsafe { EnableWindow(parent, 1) };
+            return Err(io::Error::last_os_error());
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if unsafe { IsDialogMessageW(window, message) } != 0 {
+            continue;
+        }
+        unsafe { TranslateMessage(message) };
+        unsafe { DispatchMessageW(message) };
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(prompt.borrow_mut().replacement.take())
+}
+
+fn selected_repository_paths(
+    prompt: &RepositoryChooserPrompt,
+    selection_count: isize,
+) -> Option<Vec<PathBuf>> {
+    if prompt.single_select {
+        let index = unsafe { SendMessageW(prompt.recent, LB_GETCURSEL, 0, 0) };
+        let index = usize::try_from(index).ok()?;
+        return prompt
+            .paths
+            .get(index)
+            .cloned()
+            .map(|path| vec![PathBuf::from(path)]);
+    }
+    let count = usize::try_from(selection_count).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let mut indices = vec![0i32; count];
+    let selected = unsafe {
+        SendMessageW(
+            prompt.recent,
+            LB_GETSELITEMS,
+            count,
+            indices.as_mut_ptr() as isize,
+        )
+    };
+    if selected != count as isize {
+        return None;
+    }
+    Some(
+        indices
+            .into_iter()
+            .filter_map(|index| usize::try_from(index).ok())
+            .filter_map(|index| prompt.paths.get(index))
+            .map(PathBuf::from)
+            .collect(),
+    )
+}
+
+unsafe fn choose_repositories(
+    parent: Handle,
+    paths: Vec<String>,
+) -> io::Result<Option<Vec<PathBuf>>> {
+    unsafe { choose_repository_paths(parent, paths, false) }
+}
+
+unsafe fn choose_recent_repository(
+    parent: Handle,
+    paths: Vec<String>,
+) -> io::Result<Option<PathBuf>> {
+    Ok(unsafe { choose_repository_paths(parent, paths, true) }?
+        .and_then(|paths| paths.into_iter().next()))
+}
+
+unsafe fn choose_repository_paths(
+    parent: Handle,
+    paths: Vec<String>,
+    single_select: bool,
+) -> io::Result<Option<Vec<PathBuf>>> {
+    let prompt = Box::new(RefCell::new(RepositoryChooserPrompt {
+        recent: null_mut(),
+        path: null_mut(),
+        paths,
+        single_select,
+        done: false,
+        selected: None,
+    }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class_name = wide("GitGuiRustRepositoryChooserPrompt");
+    let title = wide(if single_select {
+        "Open Recent Repository in New Tab"
+    } else {
+        "Choose Repositories"
+    });
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            280,
+            120,
+            if single_select { 760 } else { 820 },
+            if single_select { 360 } else { 600 },
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<RepositoryChooserPrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    {
+        let mut state = prompt.borrow_mut();
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                if single_select {
+                    "Recent repositories (double-click or select and open)"
+                } else {
+                    "Recent repositories (Ctrl/Shift selects multiple)"
+                },
+                WS_CHILD | WS_VISIBLE,
+                16,
+                12,
+                if single_select { 710 } else { 850 },
+                24,
+                instance,
+                CHOOSER_RECENT_LABEL,
+            )
+        };
+        let recent_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_HSCROLL
+            | WS_VSCROLL
+            | WS_TABSTOP
+            | LBS_NOTIFY
+            | LBS_NOINTEGRALHEIGHT
+            | if single_select { 0 } else { LBS_EXTENDEDSEL };
+        state.recent = unsafe {
+            create_control(
+                window,
+                "LISTBOX",
+                "",
+                recent_style,
+                16,
+                40,
+                if single_select { 708 } else { 848 },
+                if single_select { 210 } else { 390 },
+                instance,
+                CHOOSER_RECENT_LIST,
+            )
+        };
+        for path in &state.paths {
+            let label = wide(path);
+            unsafe { SendMessageW(state.recent, LB_ADDSTRING, 0, label.as_ptr() as isize) };
+        }
+        unsafe { SendMessageW(state.recent, 0x0194, 1600, 0) };
+        if !single_select {
+            unsafe {
+                create_control(
+                    window,
+                    "STATIC",
+                    "Or enter one additional repository path",
+                    WS_CHILD | WS_VISIBLE,
+                    16,
+                    446,
+                    850,
+                    24,
+                    instance,
+                    CHOOSER_PATH_LABEL,
+                )
+            };
+            state.path = unsafe {
+                create_control(
+                    window,
+                    "EDIT",
+                    "",
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                    16,
+                    474,
+                    848,
+                    30,
+                    instance,
+                    CHOOSER_PATH,
+                )
+            };
+        }
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                if single_select {
+                    "Open"
+                } else {
+                    "Open Selected"
+                },
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
+                if single_select { 414 } else { 518 },
+                if single_select { 274 } else { 526 },
+                150,
+                52,
+                instance,
+                CHOOSER_OPEN,
+            );
+            create_control(
+                window,
+                "BUTTON",
+                "Cancel",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                if single_select { 576 } else { 680 },
+                if single_select { 274 } else { 526 },
+                150,
+                52,
+                instance,
+                CHOOSER_CANCEL,
+            );
+        }
+    }
+    unsafe { apply_modal_font(window) };
+    let mut client = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(window, &mut client) };
+    {
+        let state = prompt.borrow();
+        unsafe {
+            layout_repository_chooser(
+                window,
+                &state,
+                client.right - client.left,
+                client.bottom - client.top,
+            )
+        };
+    }
+    unsafe { show_modal(parent, window) };
+    unsafe { UpdateWindow(window) };
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result == 0 {
+            break;
+        }
+        if result == -1 {
+            unsafe { EnableWindow(parent, 1) };
+            return Err(io::Error::last_os_error());
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if unsafe { IsDialogMessageW(window, message) } != 0 {
+            continue;
+        }
+        unsafe { TranslateMessage(message) };
+        unsafe { DispatchMessageW(message) };
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(prompt.borrow_mut().selected.take())
 }
 
 unsafe fn root_window(mut window: Handle) -> Handle {
@@ -1736,6 +4411,665 @@ unsafe fn register_push_prompt_class(instance: Handle) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+unsafe fn register_repository_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustRepositoryPrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(repository_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn register_spelling_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustSpellingPrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(spelling_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn register_repository_chooser_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustRepositoryChooserPrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(repository_chooser_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn register_worktree_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustWorktreePrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(worktree_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn register_diagnostic_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustDiagnosticPrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(diagnostic_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn diagnostic_prompt(parent: Handle, text: &str) -> io::Result<()> {
+    unsafe { text_prompt(parent, "Git Diagnostic Details", text, 840, 520) }
+}
+
+unsafe fn about_prompt(parent: Handle, text: &str) -> io::Result<()> {
+    unsafe { text_prompt(parent, "About Git GUI Rust", text, 760, 300) }
+}
+
+unsafe fn text_prompt(
+    parent: Handle,
+    title: &str,
+    text: &str,
+    width: i32,
+    height: i32,
+) -> io::Result<()> {
+    let prompt = Box::new(RefCell::new(DiagnosticPrompt { done: false }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class_name = wide("GitGuiRustDiagnosticPrompt");
+    let title = wide(title);
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            320,
+            160,
+            width,
+            height,
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<DiagnosticPrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let text_control = unsafe {
+        create_control(
+            window,
+            "RICHEDIT50W",
+            "",
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | WS_HSCROLL
+                | WS_BORDER
+                | ES_MULTILINE
+                | ES_AUTOVSCROLL
+                | ES_AUTOHSCROLL
+                | ES_READONLY,
+            12,
+            12,
+            width - 40,
+            height - 90,
+            instance,
+            DIAGNOSTIC_TEXT,
+        )
+    };
+    set_multiline_text(text_control, text);
+    let font = GuiFont::diff_default();
+    let font_handles = unsafe { GuiFontHandles::new(window, &font, &font) };
+    font_handles.apply_to_window(window, &[text_control]);
+    unsafe {
+        create_control(
+            window,
+            "BUTTON",
+            "Close",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
+            width - 128,
+            height - 50,
+            100,
+            30,
+            instance,
+            DIAGNOSTIC_CLOSE,
+        );
+        show_modal(parent, window);
+        UpdateWindow(window);
+    }
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result == 0 {
+            break;
+        }
+        if result == -1 {
+            unsafe { EnableWindow(parent, 1) };
+            return Err(io::Error::last_os_error());
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
+        if unsafe { IsDialogMessageW(window, message) } != 0 {
+            continue;
+        }
+        unsafe { TranslateMessage(message) };
+        unsafe { DispatchMessageW(message) };
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(())
+}
+
+unsafe extern "system" fn diagnostic_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<DiagnosticPrompt> };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_COMMAND if wparam as u16 == DIAGNOSTIC_CLOSE => {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            return 0;
+        }
+        WM_SIZE => {
+            let width = (lparam as u16 as i32).max(400);
+            let height = ((lparam as u64 >> 16) as u16 as i32).max(220);
+            let close = unsafe { GetDlgItem(window, i32::from(DIAGNOSTIC_CLOSE)) };
+            let text = unsafe { GetDlgItem(window, i32::from(DIAGNOSTIC_TEXT)) };
+            unsafe {
+                MoveWindow(text, 12, 12, width - 24, height - 64, 1);
+                MoveWindow(close, width - 112, height - 44, 100, 30, 1);
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            unsafe { &*prompt }.borrow_mut().done = true;
+            unsafe { DestroyWindow(window) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn worktree_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<WorktreePrompt> };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as u16;
+            let notification = ((wparam >> 16) & 0xffff) as u16;
+            if notification != BN_CLICKED || !matches!(id, WORKTREE_OPEN | WORKTREE_CLOSE) {
+                return 0;
+            }
+            let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() else {
+                return 0;
+            };
+            if id == WORKTREE_OPEN {
+                let selected = unsafe { SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
+                let Some(worktree) = usize::try_from(selected)
+                    .ok()
+                    .and_then(|index| state.worktrees.get(index))
+                else {
+                    let text = wide("Select a worktree.");
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    return 0;
+                };
+                if worktree.path == state.current {
+                    let text = wide("This worktree is already active.");
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0040) };
+                    return 0;
+                }
+                if worktree.bare {
+                    let text = wide("Bare repository worktrees cannot be opened as GUI tabs.");
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    return 0;
+                }
+                if worktree.prunable || !worktree.path.is_dir() {
+                    let text = wide(if worktree.prunable {
+                        "This linked worktree is prunable or missing and cannot be opened. Run Git worktree prune/remove first."
+                    } else {
+                        "This worktree path no longer exists."
+                    });
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    return 0;
+                }
+                state.selected = Some(worktree.path.clone());
+            }
+            state.done = true;
+            unsafe { DestroyWindow(window) };
+        }
+        WM_CLOSE => {
+            if let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
+}
+
+unsafe extern "system" fn repository_chooser_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt = unsafe {
+        GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<RepositoryChooserPrompt>
+    };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_SIZE => {
+            let Ok(state) = (unsafe { &*prompt }).try_borrow() else {
+                return 0;
+            };
+            let width = lparam as u16 as i32;
+            let height = ((lparam as u64 >> 16) as u16) as i32;
+            unsafe { layout_repository_chooser(window, &state, width, height) };
+            return 0;
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as u16;
+            let notification = ((wparam >> 16) & 0xffff) as u16;
+            if !matches!(id, CHOOSER_RECENT_LIST | CHOOSER_OPEN | CHOOSER_CANCEL) {
+                return 0;
+            }
+            let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() else {
+                return 0;
+            };
+            let double_clicked_recent =
+                state.single_select && id == CHOOSER_RECENT_LIST && notification == 2;
+            if !double_clicked_recent && notification != BN_CLICKED {
+                return 0;
+            }
+            if id == CHOOSER_CANCEL {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+                return 0;
+            }
+            let selection_count = unsafe { SendMessageW(state.recent, LB_GETSELCOUNT, 0, 0) };
+            let typed = if state.path.is_null() {
+                String::new()
+            } else {
+                get_text(state.path)
+            };
+            let mut paths = selected_repository_paths(&state, selection_count).unwrap_or_default();
+            if !typed.trim().is_empty() {
+                paths.push(PathBuf::from(typed.trim()));
+            }
+            if paths.is_empty() {
+                let text = wide(if state.single_select {
+                    "Select a recent repository."
+                } else {
+                    "Select recent repositories or enter a repository path."
+                });
+                unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                return 0;
+            }
+            state.selected = Some(paths);
+            state.done = true;
+            unsafe { DestroyWindow(window) };
+        }
+        WM_CLOSE => {
+            if let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
+}
+
+unsafe fn layout_repository_chooser(
+    window: Handle,
+    state: &RepositoryChooserPrompt,
+    width: i32,
+    height: i32,
+) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let line_height = unsafe { window_ui_line_height(window) };
+    let horizontal_margin = (line_height / 2).max(16);
+    let gap = (line_height / 3).max(8);
+    let bottom_margin = gap;
+    let label_height = line_height + gap;
+    let edit_height = line_height + gap;
+    let button_height = line_height + gap * 2;
+    let button_width = (line_height * 5).max(150);
+    let button_gap = gap;
+    let button_top = (height - bottom_margin - button_height).max(1);
+    unsafe {
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_RECENT_LABEL)),
+            horizontal_margin,
+            gap,
+            (width - horizontal_margin * 2).max(1),
+            label_height,
+            1,
+        );
+    }
+    let list_top = gap + label_height + gap;
+    if state.single_select {
+        unsafe {
+            MoveWindow(
+                state.recent,
+                horizontal_margin,
+                list_top,
+                (width - horizontal_margin * 2).max(1),
+                (button_top - gap - list_top).max(1),
+                1,
+            );
+        }
+    } else {
+        let path_edit_top = button_top - gap - edit_height;
+        let path_label_top = path_edit_top - gap - label_height;
+        unsafe {
+            MoveWindow(
+                state.recent,
+                horizontal_margin,
+                list_top,
+                (width - horizontal_margin * 2).max(1),
+                (path_label_top - gap - list_top).max(1),
+                1,
+            );
+            MoveWindow(
+                GetDlgItem(window, i32::from(CHOOSER_PATH_LABEL)),
+                horizontal_margin,
+                path_label_top,
+                (width - horizontal_margin * 2).max(1),
+                label_height,
+                1,
+            );
+            MoveWindow(
+                state.path,
+                horizontal_margin,
+                path_edit_top,
+                (width - horizontal_margin * 2).max(1),
+                edit_height,
+                1,
+            );
+        }
+    }
+    let cancel_left = (width - horizontal_margin - button_width).max(horizontal_margin);
+    let open_left = (cancel_left - button_gap - button_width).max(horizontal_margin);
+    unsafe {
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_OPEN)),
+            open_left,
+            button_top,
+            button_width,
+            button_height,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_CANCEL)),
+            cancel_left,
+            button_top,
+            button_width,
+            button_height,
+            1,
+        );
+    }
+}
+
+unsafe extern "system" fn spelling_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<SpellingPrompt> };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as u16;
+            let notification = ((wparam >> 16) & 0xffff) as u16;
+            if notification != BN_CLICKED || !matches!(id, SPELLING_APPLY | SPELLING_CLOSE) {
+                return 0;
+            }
+            let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() else {
+                return 0;
+            };
+            if id == SPELLING_APPLY {
+                let selected = unsafe { SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
+                let Some(choice) = usize::try_from(selected)
+                    .ok()
+                    .and_then(|index| state.choices.get(index))
+                    .filter(|choice| choice.suggestion.is_some())
+                else {
+                    let text = wide("Select a suggested replacement.");
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    return 0;
+                };
+                state.replacement = choice
+                    .suggestion
+                    .clone()
+                    .map(|suggestion| (choice.issue.clone(), suggestion));
+            }
+            state.done = true;
+            unsafe { DestroyWindow(window) };
+        }
+        WM_CLOSE => {
+            if let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
+}
+
+unsafe extern "system" fn repository_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<RepositoryPrompt> };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as u16;
+            let notification = ((wparam >> 16) & 0xffff) as u16;
+            if notification != BN_CLICKED
+                || !matches!(
+                    id,
+                    REPOSITORY_OK
+                        | REPOSITORY_CANCEL
+                        | REPOSITORY_BROWSE_SOURCE
+                        | REPOSITORY_BROWSE_DESTINATION
+                )
+            {
+                return 0;
+            }
+            let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() else {
+                return 0;
+            };
+            if id == REPOSITORY_CANCEL {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+                return 0;
+            }
+            if matches!(id, REPOSITORY_BROWSE_SOURCE | REPOSITORY_BROWSE_DESTINATION) {
+                let title = if id == REPOSITORY_BROWSE_SOURCE {
+                    "Choose Clone Source"
+                } else {
+                    "Choose Destination Folder"
+                };
+                match unsafe { choose_repository_folder_titled(window, title) } {
+                    Ok(Some(path)) => {
+                        set_text(
+                            if id == REPOSITORY_BROWSE_SOURCE {
+                                state.source
+                            } else {
+                                state.destination
+                            },
+                            &path.to_string_lossy(),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let text = wide(&error.to_string());
+                        unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    }
+                }
+                return 0;
+            }
+            let path = PathBuf::from(get_text(state.destination).trim());
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                let text = wide("Enter an absolute destination directory.");
+                unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                return 0;
+            }
+            let operation = if state.cloning {
+                let source = get_text(state.source).trim().to_owned();
+                if source.is_empty() {
+                    let text = wide("Enter a repository URL or local source path.");
+                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    return 0;
+                }
+                let selected = unsafe { SendMessageW(state.clone_mode, CB_GETCURSEL, 0, 0) };
+                let mode = match selected {
+                    1 => CloneMode::FullCopy,
+                    2 => CloneMode::Shared,
+                    _ => CloneMode::Standard,
+                };
+                let recursive =
+                    unsafe { SendMessageW(state.recursive, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+                RepositoryPromptOperation::Clone {
+                    source,
+                    path,
+                    mode,
+                    recursive,
+                }
+            } else {
+                RepositoryPromptOperation::Create(path)
+            };
+            state.operation = Some(operation);
+            state.done = true;
+            unsafe { DestroyWindow(window) };
+        }
+        WM_CLOSE => {
+            if let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
 }
 
 unsafe extern "system" fn push_prompt_proc(
@@ -2128,10 +5462,29 @@ unsafe extern "system" fn options_prompt_proc(
                 {
                     Ok((options, fonts)) => {
                         let global = state.showing_global;
+                        let max_recent_repositories = if global {
+                            match get_text(state.max_recent)
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|value| *value <= 100)
+                            {
+                                Some(value) => Some(value),
+                                None => {
+                                    let text =
+                                        wide("Maximum recent repositories must be 0 through 100.");
+                                    unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                                    return 0;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         state.values = Some(OptionsResult {
                             options,
                             global,
                             fonts,
+                            max_recent_repositories,
                         });
                         state.done = true;
                         unsafe { DestroyWindow(window) };
@@ -2169,6 +5522,7 @@ unsafe extern "system" fn options_prompt_proc(
                         state.repository_values.clone()
                     };
                     state.write_controls(&next);
+                    unsafe { EnableWindow(state.max_recent, i32::from(global)) };
                     state.showing_global = global;
                     set_text(
                         window,
@@ -2561,6 +5915,159 @@ unsafe extern "system" fn remote_prompt_proc(
     0
 }
 
+fn main_control_command_is_routed(id: u16, notification: u16) -> bool {
+    match id {
+        ID_REFRESH
+        | ID_STAGE
+        | ID_UNSTAGE
+        | ID_COMMIT
+        | ID_STAGE_ALL
+        | ID_UNSTAGE_ALL
+        | ID_SWITCH_BRANCH
+        | ID_AMEND_CHECK
+        | ID_CREATE_BRANCH
+        | ID_DELETE_BRANCH
+        | ID_ABORT_MERGE
+        | ID_MERGE_BRANCH
+        | ID_SIGN_OFF
+        | ID_CHECK_SPELLING
+        | ID_OPEN_SUBMODULE
+        | ID_TOGGLE_SUBMODULE
+        | ID_WORKTREES
+        | ID_STORY_ASSIGNMENT
+        | ID_STORY_DETAILS
+        | ID_STORY_REFRESH
+        | ID_GROUP_BY_STORY
+        | ID_GROUP_BY_REPOSITORY
+        | ID_EXPAND_ALL_STORIES
+        | ID_COLLAPSE_ALL_STORIES
+        | ID_REPOSITORY_TAB_LEFT
+        | ID_REPOSITORY_TAB_RIGHT
+        | ID_NEXT_REPOSITORY
+        | ID_PREVIOUS_REPOSITORY
+        | ID_TAB_CONTROLS
+        | ID_FETCH
+        | ID_PULL
+        | ID_PUSH
+        | ID_SET_UPSTREAM
+        | ID_PRUNE
+        | ID_FORCE_WITH_LEASE
+        | ID_CANCEL_OPERATION
+        | ID_EXPLORE
+        | ID_GIT_BASH
+        | ID_VISUALIZE_CURRENT
+        | ID_VISUALIZE_ALL
+        | ID_STAGE_HUNK
+        | ID_STAGE_LINE
+        | ID_REVERT_HUNK
+        | ID_REVERT_LINE
+        | ID_UNDO_REVERT
+        | ID_CREATE_TAG
+        | ID_DELETE_TAG
+        | ID_PUSH_TAG
+        | ID_DELETE_REMOTE_TAG
+        | ID_RUN_TOOL
+        | ID_BLAME
+        | ID_REMOVE_REMOTE
+        | ID_ADD_REMOTE
+        | ID_OPTIONS
+        | ID_DELETE_REMOTE_BRANCH
+        | ID_USE_OURS
+        | ID_USE_THEIRS
+        | ID_MARK_RESOLVED
+        | ID_SHOW_BASE
+        | ID_MERGE_TOOL
+        | ID_ADD_TOOL
+        | ID_REMOVE_TOOL
+        | ID_DISCARD
+        | ID_QUIT
+        | ID_ABOUT
+        | ID_OPEN_REPOSITORY
+        | ID_CHOOSE_REPOSITORIES
+        | ID_OPEN_RECENT_REPOSITORY
+        | ID_CREATE_REPOSITORY
+        | ID_CLONE_REPOSITORY
+        | ID_CLOSE_REPOSITORY
+        | ID_EDIT_UNDO
+        | ID_EDIT_REDO
+        | ID_RESCAN_ALL
+        | ID_DIFF_CONTEXT_LESS
+        | ID_DIFF_CONTEXT_MORE
+        | ID_DIFF_WHOLE_FILE
+        | ID_ONLINE_DOCUMENTATION
+        | ID_EDIT_CUT
+        | ID_EDIT_COPY
+        | ID_EDIT_PASTE
+        | ID_EDIT_DELETE
+        | ID_EDIT_SELECT_ALL
+        | ID_CHECKOUT_REVISION
+        | ID_RENAME_BRANCH
+        | ID_RESET_BRANCH
+        | ID_DATABASE_STATS
+        | ID_DATABASE_COMPRESS
+        | ID_DATABASE_VERIFY
+        | ID_DIFF_NEXT
+        | ID_DIFF_PREVIOUS
+        | ID_DIFF_SEARCH_COMMAND
+        | ID_PUSH_DIALOG => notification == BN_CLICKED,
+        ID_BROWSE_FILES => notification == BN_CLICKED,
+        ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_HISTORY_LIST => {
+            notification == LBN_SELCHANGE
+                || (notification == LBN_DBLCLK && !matches!(id, ID_HISTORY_LIST))
+        }
+        ID_BRANCH_LIST | ID_REMOTE_LIST | ID_TAG_LIST | ID_TOOL_LIST => {
+            notification == CBN_SELCHANGE
+        }
+        ID_BRANCH_NAME | ID_TAG_NAME | ID_COMMIT_MESSAGE => notification == EN_CHANGE,
+        _ => false,
+    }
+}
+
+fn main_menu_command_has_direct_handler(id: u16) -> bool {
+    matches!(
+        id,
+        ID_QUIT
+            | ID_ABOUT
+            | ID_SHOW_LAST_ERROR
+            | ID_EDIT_UNDO
+            | ID_EDIT_REDO
+            | ID_EDIT_CUT
+            | ID_EDIT_COPY
+            | ID_EDIT_PASTE
+            | ID_EDIT_DELETE
+            | ID_EDIT_SELECT_ALL
+            | ID_RESCAN_ALL
+            | ID_DIFF_CONTEXT_LESS
+            | ID_DIFF_CONTEXT_MORE
+            | ID_DIFF_WHOLE_FILE
+            | ID_ONLINE_DOCUMENTATION
+            | ID_AMEND_CHECK
+            | ID_CHECK_SPELLING
+            | ID_OPEN_SUBMODULE
+            | ID_TOGGLE_SUBMODULE
+            | ID_WORKTREES
+            | ID_STORY_ASSIGNMENT
+            | ID_GROUP_BY_STORY
+            | ID_GROUP_BY_REPOSITORY
+            | ID_EXPAND_ALL_STORIES
+            | ID_COLLAPSE_ALL_STORIES
+            | ID_TOGGLE_STORY_GROUP
+            | ID_TOGGLE_REPOSITORY_GROUP
+            | ID_STORY_DETAILS
+            | ID_STORY_REFRESH
+            | ID_REPOSITORY_TAB_LEFT
+            | ID_REPOSITORY_TAB_RIGHT
+            | ID_NEXT_REPOSITORY
+            | ID_PREVIOUS_REPOSITORY
+            | ID_CHECKOUT_REVISION
+            | ID_RENAME_BRANCH
+            | ID_RESET_BRANCH
+            | ID_DATABASE_STATS
+            | ID_DATABASE_COMPRESS
+            | ID_DATABASE_VERIFY
+    )
+}
+
 unsafe extern "system" fn window_proc(
     window: Handle,
     message: u32,
@@ -2581,82 +6088,7 @@ unsafe extern "system" fn window_proc(
     if message == WM_COMMAND {
         let id = (wparam & 0xffff) as u16;
         let notification = ((wparam >> 16) & 0xffff) as u16;
-        let handled = match id {
-            ID_REFRESH
-            | ID_STAGE
-            | ID_UNSTAGE
-            | ID_COMMIT
-            | ID_STAGE_ALL
-            | ID_UNSTAGE_ALL
-            | ID_SWITCH_BRANCH
-            | ID_AMEND_CHECK
-            | ID_CREATE_BRANCH
-            | ID_DELETE_BRANCH
-            | ID_ABORT_MERGE
-            | ID_MERGE_BRANCH
-            | ID_SIGN_OFF
-            | ID_FETCH
-            | ID_PULL
-            | ID_PUSH
-            | ID_SET_UPSTREAM
-            | ID_PRUNE
-            | ID_FORCE_WITH_LEASE
-            | ID_CANCEL_OPERATION
-            | ID_EXPLORE
-            | ID_GIT_BASH
-            | ID_VISUALIZE_CURRENT
-            | ID_VISUALIZE_ALL
-            | ID_STAGE_HUNK
-            | ID_STAGE_LINE
-            | ID_REVERT_HUNK
-            | ID_REVERT_LINE
-            | ID_UNDO_REVERT
-            | ID_CREATE_TAG
-            | ID_DELETE_TAG
-            | ID_PUSH_TAG
-            | ID_DELETE_REMOTE_TAG
-            | ID_RUN_TOOL
-            | ID_BLAME
-            | ID_REMOVE_REMOTE
-            | ID_ADD_REMOTE
-            | ID_OPTIONS
-            | ID_DELETE_REMOTE_BRANCH
-            | ID_USE_OURS
-            | ID_USE_THEIRS
-            | ID_MARK_RESOLVED
-            | ID_SHOW_BASE
-            | ID_MERGE_TOOL
-            | ID_ADD_TOOL
-            | ID_REMOVE_TOOL
-            | ID_DISCARD
-            | ID_QUIT
-            | ID_ABOUT
-            | ID_EDIT_UNDO
-            | ID_EDIT_CUT
-            | ID_EDIT_COPY
-            | ID_EDIT_PASTE
-            | ID_EDIT_DELETE
-            | ID_EDIT_SELECT_ALL
-            | ID_CHECKOUT_REVISION
-            | ID_RENAME_BRANCH
-            | ID_RESET_BRANCH
-            | ID_DATABASE_STATS
-            | ID_DATABASE_COMPRESS
-            | ID_DATABASE_VERIFY
-            | ID_DIFF_NEXT
-            | ID_DIFF_PREVIOUS
-            | ID_PUSH_DIALOG => notification == BN_CLICKED,
-            ID_BROWSE_FILES => notification == BN_CLICKED,
-            ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_HISTORY_LIST => {
-                notification == LBN_SELCHANGE
-                    || (notification == LBN_DBLCLK && !matches!(id, ID_HISTORY_LIST))
-            }
-            ID_BRANCH_LIST | ID_REMOTE_LIST | ID_TAG_LIST | ID_TOOL_LIST => {
-                notification == CBN_SELCHANGE
-            }
-            ID_BRANCH_NAME | ID_TAG_NAME => notification == EN_CHANGE,
-            _ => false,
-        };
+        let handled = lparam == 0 || main_control_command_is_routed(id, notification);
         if !handled {
             return 0;
         }
@@ -2682,6 +6114,110 @@ unsafe extern "system" fn window_proc(
             };
             unsafe { resize_controls(&mut state, lparam) };
         }
+        WM_ERASEBKGND => {
+            let result = unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            if let Ok(state) = (unsafe { &*app }).try_borrow() {
+                unsafe { draw_main_tcl_frames(window, &state, wparam as Handle) };
+            } else {
+                unsafe { request_deferred_repaint(window) };
+            }
+            return result;
+        }
+        WM_APP_REPAINT => {
+            const RDW_INVALIDATE: u32 = 0x0001;
+            const RDW_ERASE: u32 = 0x0004;
+            const RDW_ALLCHILDREN: u32 = 0x0080;
+            REPAINT_PENDING.set(false);
+            unsafe {
+                RedrawWindow(
+                    window,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                )
+            };
+            return 0;
+        }
+        WM_APP_MOVE_TAB => {
+            let source = wparam;
+            let target_display = lparam.max(0) as usize;
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                return 0;
+            };
+            let active_root = state.repository.root().to_path_buf();
+            let displayed = repository_display_indices(&state);
+            let Some(target) = displayed.get(target_display).copied() else {
+                return 0;
+            };
+            if source == target {
+                if state.worker.is_some()
+                    || state.repository_receiver.is_some()
+                    || state.refresh_receiver.is_some()
+                    || state.diff_receiver.is_some()
+                {
+                    unsafe {
+                        SendMessageW(
+                            state.repository_tabs,
+                            0x130c,
+                            repository_display_indices(&state)
+                                .iter()
+                                .position(|index| *index == state.active_repo)
+                                .unwrap_or(0),
+                            0,
+                        )
+                    };
+                    set_text(state.status_text, "Wait for the current Git operation.");
+                    return 0;
+                }
+                if unsafe { switch_repository(&mut state, source) } {
+                    let title = wide(&main_window_title(state.repository.root()));
+                    unsafe { SetWindowTextW(window, title.as_ptr()) };
+                }
+                return 0;
+            }
+            if let Some(_index) = reorder_repository(&mut state.repos, source, target) {
+                state.active_repo = state
+                    .repos
+                    .iter()
+                    .position(|repo| repo.repository.root() == active_root)
+                    .unwrap_or(state.active_repo.min(state.repos.len().saturating_sub(1)));
+                state.repository_order = state
+                    .repos
+                    .iter()
+                    .map(|repo| repo.repository.root().to_path_buf())
+                    .collect();
+                unsafe { rebuild_repository_tabs(&state) };
+                persist_win32_session(&state);
+                set_text(
+                    state.status_text,
+                    &format!("Moved repository tab to position {}.", target_display + 1),
+                );
+            }
+            return 0;
+        }
+        WM_APP_TAB_CENTRE => {
+            let tabs = unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_TABS)) };
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe {
+                SendMessageW(
+                    tabs,
+                    0x130a,
+                    wparam,
+                    &mut rect as *mut Rect as isize,
+                )
+            } == 0
+            {
+                return -1;
+            }
+            let x = (rect.left + rect.right) / 2;
+            let y = (rect.top + rect.bottom) / 2;
+            return ((y as isize) << 32) | x as isize;
+        }
         WM_DPICHANGED => {
             // Recreate DPI-scaled fonts, then accept Windows' suggested window rectangle.
             if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() {
@@ -2703,6 +6239,9 @@ unsafe extern "system" fn window_proc(
                 unsafe { relayout(&mut state) };
             }
         }
+        0x001a => unsafe {
+            InvalidateRect(window, null(), 1);
+        },
         WM_LBUTTONDOWN => {
             let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                 return 0;
@@ -2746,12 +6285,70 @@ unsafe extern "system" fn window_proc(
             let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                 return 0;
             };
-            if state.pane_drag.take().is_some() {
+            if let Some(drag) = state.pane_drag.take() {
+                if matches!(drag, PaneDrag::FileColumn) {
+                    state.file_column_pinned = true;
+                } else {
+                    state.file_list_split_pinned = true;
+                }
                 unsafe { ReleaseCapture() };
+            }
+        }
+        0x0203 => {
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                return 0;
+            };
+            let (x, y) = mouse_position(lparam);
+            if let Some(drag) = state
+                .pane_geometry
+                .zip(state.pane_bounds)
+                .and_then(|(panes, bounds)| pane_drag_at(x, y, panes, bounds))
+            {
+                match drag {
+                    PaneDrag::FileColumn => state.file_column_pinned = false,
+                    PaneDrag::StagedHeight => state.file_list_split_pinned = false,
+                }
+                unsafe { relayout(&mut state) };
+                return 0;
             }
         }
         WM_CONTEXTMENU => {
             let control = wparam as Handle;
+            if control == unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_TABS)) } {
+                let mut point = Point {
+                    x: lparam as u16 as i16 as i32,
+                    y: ((lparam as u64 >> 16) as u16 as i16) as i32,
+                };
+                if point.x == -1 || point.y == -1 {
+                    unsafe { GetCursorPos(&mut point) };
+                }
+                let screen = point;
+                unsafe { ScreenToClient(control, &mut point) };
+                if let Some(display_index) =
+                    unsafe { repository_tab_index_at(control, point.x, point.y) }
+                {
+                    let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                        return 0;
+                    };
+                    let Some(repository_index) = repository_display_indices(&state)
+                        .get(display_index)
+                        .copied()
+                    else {
+                        return 0;
+                    };
+                    if state.active_repo != repository_index
+                        && !state.worker.is_some()
+                        && !state.repository_receiver.is_some()
+                        && !state.refresh_receiver.is_some()
+                        && !state.diff_receiver.is_some()
+                    {
+                        unsafe { switch_repository(&mut state, repository_index) };
+                        unsafe { SendMessageW(control, 0x130c, display_index, 0) };
+                    }
+                    unsafe { show_repository_tab_menu(window, &mut state, screen.x, screen.y) };
+                }
+                return 0;
+            }
             let kind = if control == unsafe { GetDlgItem(window, i32::from(ID_DIFF)) } {
                 Some(ContextMenuKind::Diff)
             } else if control == unsafe { GetDlgItem(window, i32::from(ID_STAGED_LIST)) }
@@ -2796,6 +6393,41 @@ unsafe extern "system" fn window_proc(
                 return 0;
             };
             let id = (wparam & 0xffff) as u16;
+            if let Some(index) = recent_repository_command_index(id) {
+                if let Some(path) = state.recent_repositories.get(index).cloned() {
+                    unsafe { start_repository_paths(&mut state, vec![PathBuf::from(path)]) };
+                } else {
+                    set_text(
+                        state.status_text,
+                        "Recent repository is no longer available.",
+                    );
+                }
+                return 0;
+            }
+            if matches!(
+                id,
+                ID_OPEN_REPOSITORY
+                    | ID_OPEN_RECENT_REPOSITORY
+                    | ID_CHOOSE_REPOSITORIES
+                    | ID_CREATE_REPOSITORY
+                    | ID_CLONE_REPOSITORY
+                    | ID_CLOSE_REPOSITORY
+            ) {
+                match id {
+                    ID_OPEN_REPOSITORY => unsafe { open_repository(window, &mut state) },
+                    ID_OPEN_RECENT_REPOSITORY => unsafe {
+                        open_recent_repository_dialog(window, &mut state)
+                    },
+                    ID_CHOOSE_REPOSITORIES => unsafe { start_repository_chooser(&mut state) },
+                    ID_CREATE_REPOSITORY => unsafe {
+                        start_repository_operation(&mut state, false)
+                    },
+                    ID_CLONE_REPOSITORY => unsafe { start_repository_operation(&mut state, true) },
+                    ID_CLOSE_REPOSITORY => unsafe { close_repository(window, &mut state) },
+                    _ => {}
+                }
+                return 0;
+            }
             if lparam == 0 {
                 if id >= TOOL_MENU_COMMAND_BASE {
                     let index = usize::from(id - TOOL_MENU_COMMAND_BASE);
@@ -2816,20 +6448,77 @@ unsafe extern "system" fn window_proc(
                         return 0;
                     }
                     ID_ABOUT => {
-                        let text = wide(&about_text());
-                        let caption = wide("About Git GUI Rust");
-                        unsafe { MessageBoxW(window, text.as_ptr(), caption.as_ptr(), 0x0040) };
+                        if let Err(error) = unsafe { about_prompt(window, &about_text()) } {
+                            set_text(state.status_text, &error.to_string());
+                        }
                         return 0;
                     }
-                    ID_EDIT_UNDO..=ID_EDIT_SELECT_ALL => {
+                    ID_SHOW_LAST_ERROR => {
+                        if let Some(diagnostic) = state.last_diagnostic.clone() {
+                            if let Err(error) = unsafe { diagnostic_prompt(window, &diagnostic) } {
+                                set_text(state.status_text, &error.to_string());
+                            }
+                        } else {
+                            set_text(state.status_text, "No Git error details are available.");
+                        }
+                        return 0;
+                    }
+                    ID_EDIT_UNDO | ID_EDIT_REDO | ID_EDIT_CUT..=ID_EDIT_SELECT_ALL => {
                         unsafe { edit_focused_control(id) };
+                        return 0;
+                    }
+                    ID_RESCAN_ALL => {
+                        unsafe { refresh_all(&mut state) };
+                        return 0;
+                    }
+                    ID_DIFF_CONTEXT_LESS => {
+                        unsafe { change_diff_context(&mut state, false) };
+                        return 0;
+                    }
+                    ID_DIFF_CONTEXT_MORE => {
+                        unsafe { change_diff_context(&mut state, true) };
+                        return 0;
+                    }
+                    ID_DIFF_WHOLE_FILE => {
+                        unsafe { toggle_diff_whole_file(&mut state) };
+                        return 0;
+                    }
+                    ID_ONLINE_DOCUMENTATION => {
+                        match background_command("git")
+                            .args(["help", "--web", "git-gui"])
+                            .current_dir(state.repository.root())
+                            .spawn()
+                        {
+                            Ok(_) => set_text(state.status_text, "Opened Git GUI documentation."),
+                            Err(error) => set_text(state.status_text, &error.to_string()),
+                        }
                         return 0;
                     }
                     ID_AMEND_CHECK => {
                         let checked =
                             unsafe { SendMessageW(control, BM_GETCHECK, 0, 0) } == BST_CHECKED;
                         unsafe { SendMessageW(control, BM_SETCHECK, usize::from(!checked), 0) };
+                        unsafe { toggle_amend(&mut state) };
                     }
+                    ID_CHECK_SPELLING => unsafe { check_spelling(&mut state) },
+                    ID_OPEN_SUBMODULE => unsafe { open_selected_submodule(&mut state) },
+                    ID_TOGGLE_SUBMODULE => unsafe { toggle_selected_submodule(&mut state) },
+                    ID_WORKTREES => unsafe { show_worktrees(&mut state) },
+                    ID_STORY_ASSIGNMENT => unsafe { assign_story_to_active_repository(&mut state) },
+                    ID_GROUP_BY_STORY => unsafe { toggle_story_grouping(&mut state) },
+                    ID_GROUP_BY_REPOSITORY => unsafe { toggle_repository_grouping(&mut state) },
+                    ID_EXPAND_ALL_STORIES => unsafe { set_all_tab_groups(&mut state, true) },
+                    ID_COLLAPSE_ALL_STORIES => unsafe { set_all_tab_groups(&mut state, false) },
+                    ID_TOGGLE_STORY_GROUP => unsafe { toggle_active_story_group(&mut state) },
+                    ID_TOGGLE_REPOSITORY_GROUP => unsafe {
+                        toggle_active_repository_group(&mut state)
+                    },
+                    ID_STORY_DETAILS => unsafe { start_story_details_if_needed(&mut state, true) },
+                    ID_STORY_REFRESH => unsafe { start_story_details_if_needed(&mut state, true) },
+                    ID_REPOSITORY_TAB_LEFT => unsafe { move_active_repository(&mut state, true) },
+                    ID_REPOSITORY_TAB_RIGHT => unsafe { move_active_repository(&mut state, false) },
+                    ID_NEXT_REPOSITORY => unsafe { cycle_repository(&mut state, true) },
+                    ID_PREVIOUS_REPOSITORY => unsafe { cycle_repository(&mut state, false) },
                     ID_CHECKOUT_REVISION => unsafe { show_checkout_revision(&mut state) },
                     ID_RENAME_BRANCH => unsafe { rename_branch(&mut state) },
                     ID_RESET_BRANCH => unsafe { reset_branch(&mut state) },
@@ -2844,21 +6533,134 @@ unsafe extern "system" fn window_proc(
                     },
                     _ => {}
                 }
+                if main_menu_command_has_direct_handler(id) {
+                    return 0;
+                }
             }
             unsafe { handle_command(&mut state, wparam) };
         }
+        WM_NOTIFY => {
+            let header = unsafe { &*(lparam as *const NmHdr) };
+            if header.code == EN_SELCHANGE
+                && header.window_from == unsafe { GetDlgItem(window, i32::from(ID_DIFF)) }
+                && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            {
+                unsafe { update_actions(&mut state) };
+                return 0;
+            }
+            if header.window_from == unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_TABS)) } {
+                if header.code == TTN_GETDISPINFOW {
+                    let info = unsafe { &mut *(lparam as *mut NmTooltipDispInfoW) };
+                    if let Ok(state) = (unsafe { &*app }).try_borrow()
+                        && let Some(repo) = repository_display_indices(&state)
+                            .get(header.id_from)
+                            .and_then(|index| state.repos.get(*index))
+                    {
+                        let tooltip = repository_tab_tooltip(repo);
+                        let encoded = tooltip.encode_utf16().collect::<Vec<_>>();
+                        let count = encoded.len().min(info.text_buffer.len() - 1);
+                        info.text_buffer[..count].copy_from_slice(&encoded[..count]);
+                        info.text_buffer[count] = 0;
+                        info.text = info.text_buffer.as_mut_ptr();
+                    }
+                    return 0;
+                }
+                if header.code == TCN_SELCHANGE {
+                    const TCM_GETCURSEL: u32 = 0x130b;
+                    let selected = unsafe { SendMessageW(header.window_from, TCM_GETCURSEL, 0, 0) };
+                    let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                        return 0;
+                    };
+                    let selected = selected.max(0) as usize;
+                    if state.worker.is_some()
+                        || state.repository_receiver.is_some()
+                        || state.refresh_receiver.is_some()
+                        || state.diff_receiver.is_some()
+                    {
+                        let active_display = repository_display_indices(&state)
+                            .iter()
+                            .position(|index| *index == state.active_repo)
+                            .unwrap_or(0);
+                        unsafe { SendMessageW(header.window_from, 0x130c, active_display, 0) };
+                        set_text(state.status_text, "Wait for the current Git operation.");
+                        return 0;
+                    }
+                    let Some(selected) = repository_display_indices(&state).get(selected).copied()
+                    else {
+                        return 0;
+                    };
+                    if unsafe { switch_repository(&mut state, selected) } {
+                        let title = wide(&main_window_title(state.repository.root()));
+                        unsafe { SetWindowTextW(window, title.as_ptr()) };
+                    }
+                    return 0;
+                }
+            }
+        }
         WM_DRAWITEM => {
             let draw = unsafe { &*(lparam as *const DrawItemStruct) };
-            if matches!(draw.control_id as u16, ID_STAGED_LIST | ID_UNSTAGED_LIST)
-                && let Ok(state) = (unsafe { &*app }).try_borrow()
-            {
-                unsafe { draw_file_list_item(&state, draw) };
+            if PRIMARY_ACTIONS.contains(&(draw.control_id as u16)) {
+                unsafe { draw_primary_action_button(draw) };
+                return 1;
+            }
+            if draw.control_id as u16 == ID_REPOSITORY_TABS {
+                unsafe { draw_repository_tab(draw) };
+                return 1;
+            }
+            if matches!(
+                draw.control_id as u16,
+                ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_DIFF_GUTTER
+            ) {
+                let Ok(state) = (unsafe { &*app }).try_borrow() else {
+                    unsafe { request_deferred_repaint(window) };
+                    return 1;
+                };
+                match draw.control_id as u16 {
+                    ID_DIFF_GUTTER => unsafe { draw_diff_gutter(&state, draw) },
+                    _ => unsafe { draw_file_list_item(&state, draw) },
+                }
+                return 1;
+            }
+            if matches!(
+                draw.control_id as u16,
+                ID_STAGED_LABEL
+                    | ID_UNSTAGED_LABEL
+                    | ID_DIFF_HEADER_STATUS
+                    | ID_DIFF_HEADER_FILE
+                    | ID_DIFF_HEADER_PATH
+            ) {
+                unsafe { draw_colored_header(draw) };
                 return 1;
             }
         }
+        WM_CTLCOLORSTATIC => {
+            if lparam as Handle == unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_PATH)) } {
+                let dc = wparam as Handle;
+                unsafe {
+                    SetBkMode(dc, 1);
+                    SetTextColor(
+                        dc,
+                        if high_contrast_enabled() {
+                            GetSysColor(18)
+                        } else {
+                            0x00ff_0000
+                        },
+                    );
+                }
+                return unsafe { GetSysColorBrush(15) as isize };
+            }
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
         WM_INITMENUPOPUP => {
-            if let Ok(state) = (unsafe { &*app }).try_borrow() {
-                unsafe { sync_menu_popup(&state, wparam as Handle) };
+            let menu = wparam as Handle;
+            if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() {
+                if menu == state.recent_menu {
+                    if let Err(error) = unsafe { rebuild_recent_repository_menu(&mut state) } {
+                        set_text(state.status_text, &error.to_string());
+                    }
+                } else {
+                    unsafe { sync_menu_popup(&state, menu) };
+                }
             }
         }
         WM_APP_RELAYOUT => {
@@ -2872,6 +6674,12 @@ unsafe extern "system" fn window_proc(
             };
             unsafe { handle_worker_result(&mut state) };
         }
+        WM_APP_REPOSITORY => {
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                return 0;
+            };
+            unsafe { handle_repository_result(&mut state) };
+        }
         WM_APP_REFRESH => {
             let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                 return 0;
@@ -2880,36 +6688,37 @@ unsafe extern "system" fn window_proc(
                 unsafe { handle_refresh_result(&mut state) };
             }
         }
-        WM_APP_GUTTER => {
-            let Ok(state) = (unsafe { &*app }).try_borrow() else {
+        WM_APP_DIFF => {
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                 return 0;
             };
-            unsafe { sync_diff_gutter(&state) };
-        }
-        WM_CTLCOLORSTATIC => {
-            let Ok(state) = (unsafe { &*app }).try_borrow() else {
-                return unsafe { DefWindowProcW(window, message, wparam, lparam) };
-            };
-            let control = lparam as Handle;
-            let (staged_color, unstaged_color) = main_window_header_colors();
-            let diff_header_color = main_window_diff_header_color();
-            let (brush, color) = if control == state.staged_label {
-                (state.staged_header_brush, staged_color)
-            } else if control == state.unstaged_label {
-                (state.unstaged_header_brush, unstaged_color)
-            } else if control == unsafe { control_by_id(&state, ID_DIFF_HEADER_STATUS) }
-                || control == unsafe { control_by_id(&state, ID_DIFF_HEADER_PATH) }
-            {
-                (state.diff_header_brush, diff_header_color)
-            } else {
-                return unsafe { DefWindowProcW(window, message, wparam, lparam) };
-            };
-            unsafe {
-                SetBkColor(wparam as Handle, color);
-                SetTextColor(wparam as Handle, 0);
+            if wparam == state.diff_generation as usize {
+                unsafe { handle_diff_result(&mut state) };
             }
-            if !brush.is_null() {
-                return brush as isize;
+        }
+        WM_APP_CLOSE_TAB => {
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                return 0;
+            };
+            if let Some(repository_index) = repository_display_indices(&state).get(wparam).copied()
+            {
+                unsafe { close_repository_at(window, &mut state, repository_index) };
+            }
+        }
+        WM_APP_STORY => {
+            let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+                return 0;
+            };
+            unsafe { handle_story_result(&mut state) };
+        }
+        WM_APP_GUTTER => {
+            if wparam == DIFF_GUTTER_TEXT_CHANGED
+                && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            {
+                state.diff_gutter_lines = diff_line_numbers(&get_text(state.diff_view));
+            }
+            unsafe {
+                InvalidateRect(GetDlgItem(window, i32::from(ID_DIFF_GUTTER)), null(), 0);
             }
         }
         WM_DESTROY => {
@@ -2920,37 +6729,31 @@ unsafe extern "system" fn window_proc(
             }
             if let Ok(state) = (unsafe { &*app }).try_borrow() {
                 if !state.citool {
+                    persist_win32_session(&state);
                     let maximized = unsafe { IsZoomed(window) } != 0;
                     if maximized {
                         unsafe { ShowWindow(window, 9) };
                     }
-                    let mut rect = Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    if unsafe { GetWindowRect(window, &mut rect) } != 0 {
-                        let geometry = GuiWindowGeometry {
-                            x: rect.left,
-                            y: rect.top,
-                            width: rect.right - rect.left,
-                            height: rect.bottom - rect.top,
+                    if unsafe { IsIconic(window) } == 0 {
+                        let mut rect = Rect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
                         };
-                        let panes = state.pane_geometry;
-                        if let Err(error) = state
-                            .repository
-                            .save_gui_window_state(geometry, maximized, panes)
-                        {
-                            set_text(state.status_text, &error.to_string());
-                        }
-                        for brush in [
-                            state.staged_header_brush,
-                            state.unstaged_header_brush,
-                            state.diff_header_brush,
-                        ] {
-                            if !brush.is_null() {
-                                unsafe { DeleteObject(brush) };
+                        if unsafe { GetWindowRect(window, &mut rect) } != 0 {
+                            let geometry = GuiWindowGeometry {
+                                x: rect.left,
+                                y: rect.top,
+                                width: rect.right - rect.left,
+                                height: rect.bottom - rect.top,
+                            };
+                            let panes = state.pane_geometry;
+                            if let Err(error) = state
+                                .repository
+                                .save_gui_window_state(geometry, maximized, panes)
+                            {
+                                set_text(state.status_text, &error.to_string());
                             }
                         }
                     }
@@ -2971,10 +6774,50 @@ unsafe extern "system" fn window_proc(
 
 unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
     let (branch_label, staged_label, unstaged_label) = main_window_labels();
-    let (staged_color, unstaged_color) = main_window_header_colors();
-    app.staged_header_brush = unsafe { CreateSolidBrush(staged_color) };
-    app.unstaged_header_brush = unsafe { CreateSolidBrush(unstaged_color) };
-    app.diff_header_brush = unsafe { CreateSolidBrush(main_window_diff_header_color()) };
+    app.repository_tabs = unsafe {
+        create_control(
+            window,
+            "SysTabControl32",
+            "",
+            WS_CHILD | WS_TABSTOP | TCS_FOCUSNEVER | TCS_TOOLTIPS | TCS_OWNERDRAWFIXED,
+            8,
+            0,
+            1080,
+            28,
+            instance,
+            ID_REPOSITORY_TABS,
+        )
+    };
+    unsafe {
+        SetWindowSubclass(
+            app.repository_tabs,
+            Some(repository_tab_subclass_proc),
+            usize::from(ID_REPOSITORY_TABS),
+            0,
+        );
+    }
+    unsafe { rebuild_repository_tabs(app) };
+    for (id, text) in [
+        (ID_TAB_CONTROLS, "Tabs"),
+        (ID_EXPAND_ALL_STORIES, "+"),
+        (ID_COLLAPSE_ALL_STORIES, "-"),
+        (ID_RESCAN_ALL, "Rescan All"),
+    ] {
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                text,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0000_0080,
+                8,
+                8,
+                72,
+                28,
+                instance,
+                id,
+            );
+        }
+    }
     let _branch_label = unsafe {
         create_control(
             window,
@@ -2994,7 +6837,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "COMBOBOX",
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            WS_CHILD | CBS_DROPDOWNLIST,
             60,
             8,
             300,
@@ -3003,6 +6846,66 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             ID_BRANCH_LIST,
         )
     };
+    unsafe {
+        create_control(
+            window,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
+            60,
+            8,
+            300,
+            28,
+            instance,
+            ID_BRANCH_VALUE,
+        );
+    }
+    let repository_path = unsafe {
+        create_control(
+            window,
+            "STATIC",
+            &format!("Repository: {}", app.repository.root().display()),
+            WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_ENDELLIPSIS,
+            8,
+            34,
+            700,
+            28,
+            instance,
+            ID_REPOSITORY_PATH,
+        )
+    };
+    unsafe {
+        SetWindowSubclass(
+            repository_path,
+            Some(repository_path_subclass_proc),
+            usize::from(ID_REPOSITORY_PATH),
+            0,
+        );
+    }
+    for (id, text, width) in [
+        (ID_STORY_TITLE, "", 500),
+        (ID_STORY_DETAILS, "Details", 72),
+        (ID_STORY_REFRESH, "Refresh", 72),
+    ] {
+        unsafe {
+            create_control(
+                window,
+                if id == ID_STORY_TITLE {
+                    "STATIC"
+                } else {
+                    "BUTTON"
+                },
+                text,
+                WS_CHILD | WS_TABSTOP,
+                8,
+                8,
+                width,
+                28,
+                instance,
+                id,
+            );
+        }
+    }
     let _switch_branch = unsafe {
         create_control(
             window,
@@ -3130,7 +7033,14 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
                 window,
                 "BUTTON",
                 text,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | if id == ID_PUSH_DIALOG {
+                        BS_OWNERDRAW
+                    } else {
+                        0
+                    },
                 x,
                 44,
                 width,
@@ -3354,7 +7264,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "STATIC",
             staged_label,
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             8,
             116,
             340,
@@ -3370,12 +7280,13 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_VSCROLL
+                | WS_HSCROLL
                 | WS_TABSTOP
                 | LBS_NOTIFY
+                | LBS_EXTENDEDSEL
                 | LBS_NOINTEGRALHEIGHT
-                | LBS_HASSTRINGS
+                | LBS_NODATA
                 | LBS_OWNERDRAWFIXED,
             8,
             138,
@@ -3390,7 +7301,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "STATIC",
             unstaged_label,
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             8,
             402,
             340,
@@ -3406,12 +7317,13 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_VSCROLL
+                | WS_HSCROLL
                 | WS_TABSTOP
                 | LBS_NOTIFY
+                | LBS_EXTENDEDSEL
                 | LBS_NOINTEGRALHEIGHT
-                | LBS_HASSTRINGS
+                | LBS_NODATA
                 | LBS_OWNERDRAWFIXED,
             8,
             424,
@@ -3470,8 +7382,8 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_VSCROLL
+                | WS_HSCROLL
                 | WS_TABSTOP
                 | LBS_NOTIFY
                 | LBS_NOINTEGRALHEIGHT,
@@ -3548,7 +7460,6 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_VSCROLL
                 | WS_HSCROLL
                 | ES_MULTILINE
@@ -3564,12 +7475,16 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         )
     };
     unsafe { SendMessageW(app.diff_view, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024) };
+    // Like Tk's `-wrap none`: one display line per diff line keeps the gutter aligned.
+    const EM_SETTARGETDEVICE: u32 = 0x0448;
+    unsafe { SendMessageW(app.diff_view, EM_SETTARGETDEVICE, 0, 1) };
+    // Owner-drawn so each number is painted at its diff line's exact pixel position.
     let gutter = unsafe {
         create_control(
             window,
-            "EDIT",
+            "STATIC",
             "",
-            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             356,
             288,
             72,
@@ -3582,6 +7497,12 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         SetWindowSubclass(
             app.diff_view,
             Some(diff_view_subclass_proc),
+            usize::from(ID_DIFF_GUTTER),
+            0,
+        );
+        SetWindowSubclass(
+            gutter,
+            Some(diff_gutter_subclass_proc),
             usize::from(ID_DIFF_GUTTER),
             0,
         );
@@ -3610,7 +7531,8 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         );
     }
     for (id, text, x, width) in [
-        (ID_DIFF_HEADER_STATUS, "File:", 356, 44),
+        (ID_DIFF_HEADER_STATUS, "", 356, 180),
+        (ID_DIFF_HEADER_FILE, "", 536, 44),
         (ID_DIFF_HEADER_PATH, "", 400, 400),
         (ID_DIFF_NEXT, "Next Change", 810, 100),
         (ID_DIFF_PREVIOUS, "Previous Change", 704, 100),
@@ -3622,8 +7544,10 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         };
         let style = if class == "BUTTON" {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
+        } else if id == ID_DIFF_HEADER_PATH {
+            WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_OWNERDRAW
         } else {
-            WS_CHILD | WS_VISIBLE
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW
         };
         let control =
             unsafe { create_control(window, class, text, style, x, 268, width, 20, instance, id) };
@@ -3636,29 +7560,62 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
                     0,
                 )
             };
+        }
 
-            unsafe extern "system" fn diff_header_subclass_proc(
-                window: Handle,
-                message: u32,
-                wparam: usize,
-                lparam: isize,
-                _subclass_id: usize,
-                _reference_data: usize,
-            ) -> isize {
-                if matches!(message, WM_MBUTTONUP | WM_MBUTTONDBLCLK) {
-                    let parent = unsafe { GetParent(window) };
-
-                    let app =
-                        unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
-                    if !app.is_null()
-                        && let Ok(state) = (unsafe { &*app }).try_borrow()
-                    {
-                        unsafe { copy_selected_file_path(&state, message == WM_MBUTTONDBLCLK) };
-                        return 0;
-                    }
+        unsafe extern "system" fn diff_header_subclass_proc(
+            window: Handle,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            _subclass_id: usize,
+            _reference_data: usize,
+        ) -> isize {
+            if message == 0x0020 {
+                let cursor = unsafe { LoadCursorW(null_mut(), 32649 as *const u16) };
+                if !cursor.is_null() {
+                    unsafe { SetCursor(cursor) };
+                    return 1;
                 }
-                unsafe { DefSubclassProc(window, message, wparam, lparam) }
             }
+            if message == WM_LBUTTONUP {
+                let parent = unsafe { GetParent(window) };
+                let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+                if !app.is_null()
+                    && let Ok(state) = (unsafe { &*app }).try_borrow_mut()
+                {
+                    unsafe { open_selected_file(&state) };
+                    return 0;
+                }
+            }
+            if matches!(message, WM_MBUTTONUP | WM_MBUTTONDBLCLK) {
+                let parent = unsafe { GetParent(window) };
+
+                let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+                if !app.is_null()
+                    && let Ok(state) = (unsafe { &*app }).try_borrow()
+                {
+                    unsafe { copy_selected_file_path(&state, message == WM_MBUTTONDBLCLK) };
+                    return 0;
+                }
+            }
+            if message == 0x0204 {
+                let parent = unsafe { GetParent(window) };
+                let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+                if !app.is_null()
+                    && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+                {
+                    let mut point = Point {
+                        x: lparam as u16 as i16 as i32,
+                        y: ((lparam as u64 >> 16) as u16 as i16) as i32,
+                    };
+                    unsafe { ClientToScreen(window, &mut point) };
+                    unsafe {
+                        show_diff_header_menu(parent, &mut state, point.x, point.y);
+                    }
+                    return 0;
+                }
+            }
+            unsafe { DefSubclassProc(window, message, wparam, lparam) }
         }
     }
     let _refresh = unsafe {
@@ -3666,7 +7623,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             "Refresh",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             8,
             600,
             92,
@@ -3708,7 +7665,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             stage_changed_label(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             308,
             600,
             96,
@@ -3750,7 +7707,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             "Sign Off",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             612,
             600,
             84,
@@ -3759,14 +7716,27 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             ID_SIGN_OFF,
         )
     };
+    let _check_spelling = unsafe {
+        create_control(
+            window,
+            "BUTTON",
+            "Check Spelling",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            612,
+            600,
+            116,
+            28,
+            instance,
+            ID_CHECK_SPELLING,
+        )
+    };
     app.commit_message = unsafe {
         create_control(
             window,
-            "EDIT",
+            "RICHEDIT50W",
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_TABSTOP
                 | WS_VSCROLL
                 | WS_HSCROLL
@@ -3815,7 +7785,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             "Commit",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             946,
             600,
             96,
@@ -3854,21 +7824,49 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
     };
     unsafe { SendMessageW(busy, 0x040a, 1, 0) };
 
-    app.tool_menu = unsafe { create_main_menu(window) };
+    (app.tool_menu, app.recent_menu) = unsafe { create_main_menu(window) };
+    if let Err(error) = unsafe { rebuild_recent_repository_menu(app) } {
+        set_text(app.status_text, &error.to_string());
+    }
     for id in MENU_ONLY_CONTROLS
         .into_iter()
         .chain(CONFLICT_CONTROLS)
         .chain(COMPACT_MENU_CONTROLS)
         .chain(INTERNAL_TOOLBAR_CONTROLS)
-        .chain([ID_HISTORY_LABEL, ID_HISTORY_LIST])
+        .chain([
+            ID_HISTORY_LABEL,
+            ID_HISTORY_LIST,
+            ID_STORY_TITLE,
+            ID_STORY_DETAILS,
+            ID_STORY_REFRESH,
+        ])
     {
-        unsafe { ShowWindow(control_by_id(app, id), 0) };
+        if !matches!(id, ID_BRANCH_LABEL) {
+            unsafe { ShowWindow(control_by_id(app, id), 0) };
+        }
     }
     unsafe { apply_app_fonts(app) };
+    if !app.citool && !app.repo().commit_draft.is_empty() {
+        set_multiline_text(app.commit_message, &app.repo().commit_draft);
+        unsafe { style_commit_message(app) };
+        unsafe {
+            SendMessageW(
+                app.amend_check,
+                BM_SETCHECK,
+                usize::from(app.repo().amend_draft),
+                0,
+            );
+        }
+    }
     unsafe { refresh(app) };
+    persist_win32_session(app);
     if !app.citool_amend && unsafe { GetWindowTextLengthW(app.commit_message) } == 0 {
         match app.repository.load_commit_draft_backup() {
-            Ok(Some(message)) => set_multiline_text(app.commit_message, &message),
+            Ok(Some(message)) => {
+                set_multiline_text(app.commit_message, &message);
+                unsafe { style_commit_message(app) };
+                unsafe { relayout(app) };
+            }
             Ok(None) => {}
             Err(error) => set_text(app.status_text, &error.to_string()),
         }
@@ -3890,11 +7888,36 @@ unsafe extern "system" fn diff_view_subclass_proc(
     _reference_data: usize,
 ) -> isize {
     let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
-    if matches!(message, 0x0115 | WM_KEYDOWN | 0x020a) {
-        let parent = unsafe { GetParent(window) };
-        unsafe { PostMessageW(parent, WM_APP_GUTTER, 0, 0) };
+    let parent = unsafe { GetParent(window) };
+    match message {
+        WM_SETTEXT => unsafe {
+            PostMessageW(parent, WM_APP_GUTTER, DIFF_GUTTER_TEXT_CHANGED, 0);
+        },
+        // Every scroll repaints the diff, so repainting the gutter here tracks it exactly.
+        WM_PAINT => unsafe {
+            InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_GUTTER)), null(), 0);
+        },
+        _ => {}
     }
     result
+}
+
+/// Scrolls the diff when the wheel is used over the gutter, like Tcl's `ui_diff_ln`.
+unsafe extern "system" fn diff_gutter_subclass_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    _reference_data: usize,
+) -> isize {
+    if message == 0x020a {
+        let diff = unsafe { GetDlgItem(GetParent(window), i32::from(ID_DIFF)) };
+        if !diff.is_null() {
+            return unsafe { SendMessageW(diff, message, wparam, lparam) };
+        }
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 unsafe extern "system" fn diff_map_subclass_proc(
@@ -3907,21 +7930,691 @@ unsafe extern "system" fn diff_map_subclass_proc(
 ) -> isize {
     let parent = unsafe { GetParent(window) };
     let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
-    if !app.is_null()
-        && let Ok(state) = (unsafe { &*app }).try_borrow()
-    {
-        match message {
-            WM_PAINT => unsafe { draw_diff_map(window, &state) },
-            WM_LBUTTONDOWN => {
-                let y = ((lparam as u64 >> 16) as u16 as i16) as i32;
-                if unsafe { activate_diff_map_position(&state, y) } {
-                    return 0;
-                }
-            }
-            _ => {}
+    if app.is_null() {
+        return unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    }
+    let Ok(state) = (unsafe { &*app }).try_borrow() else {
+        if message == WM_PAINT {
+            unsafe { request_deferred_repaint(parent) };
         }
+        return unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    };
+    match message {
+        WM_PAINT => unsafe { draw_diff_map(window, &state) },
+        WM_LBUTTONDOWN => {
+            let y = ((lparam as u64 >> 16) as u16 as i16) as i32;
+            if unsafe { activate_diff_map_position(&state, y) } {
+                return 0;
+            }
+        }
+        _ => {}
     }
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+unsafe fn repository_tab_hit_index(window: Handle, lparam: isize) -> Option<usize> {
+    let (x, y) = mouse_position(lparam);
+    unsafe { repository_tab_index_at(window, x, y) }
+}
+
+unsafe fn repository_tab_index_at(window: Handle, x: i32, y: i32) -> Option<usize> {
+    const TCM_GETITEMCOUNT: u32 = 0x1304;
+    const TCM_GETITEMRECT: u32 = 0x130a;
+    let count = unsafe { SendMessageW(window, TCM_GETITEMCOUNT, 0, 0) }.max(0) as usize;
+    for index in 0..count {
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe {
+            SendMessageW(
+                window,
+                TCM_GETITEMRECT,
+                index,
+                &mut rect as *mut Rect as isize,
+            )
+        } != 0
+            && x >= rect.left
+            && x <= rect.right
+            && y >= rect.top
+            && y <= rect.bottom
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+unsafe extern "system" fn repository_tab_subclass_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    _reference_data: usize,
+) -> isize {
+    let parent = unsafe { GetParent(window) };
+    let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+    if app.is_null() {
+        return unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    }
+    if message == WM_MBUTTONUP {
+        const TCM_GETCURSEL: u32 = 0x130b;
+        let display_index = unsafe { SendMessageW(window, TCM_GETCURSEL, 0, 0) }.max(0) as usize;
+        unsafe { PostMessageW(parent, WM_APP_CLOSE_TAB, display_index, 0) };
+        return 0;
+    }
+    if message == WM_LBUTTONDOWN {
+        if let Some(display_index) = unsafe { repository_tab_hit_index(window, lparam) }
+            && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            && let Some(repository_index) = repository_display_indices(&state)
+                .get(display_index)
+                .copied()
+        {
+            state.repository_tab_drag = Some(repository_index);
+            unsafe { SetCapture(window) };
+            return 0;
+        }
+    }
+    if message == WM_LBUTTONUP {
+        let target = unsafe { repository_tab_hit_index(window, lparam) };
+        if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            && let Some(source) = state.repository_tab_drag.take()
+        {
+            unsafe { ReleaseCapture() };
+            if let Some(target) = target {
+                unsafe { PostMessageW(parent, WM_APP_MOVE_TAB, source, target as isize) };
+            }
+            return 0;
+        }
+    }
+    let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    if message == WM_PAINT {
+        unsafe { paint_repository_tab_strip(window) };
+        return result;
+    }
+    result
+}
+
+unsafe fn paint_repository_tab_strip(window: Handle) {
+    const TCM_GETITEMCOUNT: u32 = 0x1304;
+    const TCM_GETITEMRECT: u32 = 0x130a;
+    let dc = unsafe { GetDC(window) };
+    if dc.is_null() {
+        return;
+    }
+    let mut client = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(window, &mut client) };
+    let background = unsafe { GetSysColorBrush(15) };
+    unsafe { FillRect(dc, &client, background) };
+    let count = unsafe { SendMessageW(window, TCM_GETITEMCOUNT, 0, 0) }.max(0) as usize;
+    for item_id in 0..count {
+        let mut item_rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe {
+            SendMessageW(
+                window,
+                TCM_GETITEMRECT,
+                item_id,
+                &mut item_rect as *mut Rect as isize,
+            )
+        } == 0
+        {
+            continue;
+        }
+        let draw = DrawItemStruct {
+            control_type: 1,
+            control_id: u32::from(ID_REPOSITORY_TABS),
+            item_id: item_id as u32,
+            item_action: 1,
+            item_state: 0,
+            item_window: window,
+            dc,
+            item_rect,
+            item_data: 0,
+        };
+        unsafe { draw_repository_tab(&draw) };
+    }
+    unsafe { ReleaseDC(window, dc) };
+}
+
+unsafe fn rebuild_repository_tabs(app: &App) {
+    const TCM_FIRST: u32 = 0x1300;
+    const TCM_DELETEALLITEMS: u32 = TCM_FIRST + 9;
+    const TCM_INSERTITEMW: u32 = TCM_FIRST + 62;
+    const TCM_SETCURSEL: u32 = TCM_FIRST + 12;
+    const TCIF_TEXT: u32 = 0x0001;
+    unsafe {
+        SendMessageW(app.repository_tabs, TCM_DELETEALLITEMS, 0, 0);
+        let displayed = repository_display_indices(app);
+        let labels: Vec<(usize, String)> = displayed
+            .iter()
+            .copied()
+            .map(|repository_index| {
+                let state = &app.repos[repository_index];
+                let name = state
+                    .repository
+                    .root()
+                    .file_name()
+                    .unwrap_or(state.repository.root().as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                let story = effective_story_id(state);
+                let hidden_count = story.as_ref().map_or(0, |story| {
+                    app.repos
+                        .iter()
+                        .filter(|repo| effective_story_id(repo).as_deref() == Some(story))
+                        .count()
+                        .saturating_sub(1)
+                });
+                let label = if app.group_by_story {
+                    if story
+                        .as_ref()
+                        .is_some_and(|story| app.collapsed_stories.contains(story))
+                    {
+                        format!("Story {} (+{hidden_count})", story.unwrap())
+                    } else {
+                        repository_story_tab_label(&name, &state.current_head, story.as_deref())
+                    }
+                } else {
+                    if app.group_by_repository {
+                        let common = state.repository.common_dir();
+                        let hidden_count = app
+                            .repos
+                            .iter()
+                            .filter(|repo| repo.repository.common_dir() == common)
+                            .count()
+                            .saturating_sub(1);
+                        if app.collapsed_repositories.contains(common) {
+                            format!(
+                                "{} (+{hidden_count})",
+                                common
+                                    .file_name()
+                                    .unwrap_or(common.as_os_str())
+                                    .to_string_lossy()
+                            )
+                        } else {
+                            repository_tab_label(&name, &state.current_head)
+                        }
+                    } else {
+                        repository_tab_label(&name, &state.current_head)
+                    }
+                };
+                (repository_index, label)
+            })
+            .collect();
+        TAB_PAINT.with(|paint| {
+            *paint.borrow_mut() = labels
+                .iter()
+                .map(|(repository_index, label)| RepositoryTabPaint {
+                    text: label.clone(),
+                    group_color: repository_tab_group_color(app, *repository_index),
+                })
+                .collect();
+        });
+        let dc = GetDC(app.repository_tabs);
+        let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.ui);
+        let previous = if dc.is_null() || font.is_null() {
+            null_mut()
+        } else {
+            SelectObject(dc, font)
+        };
+        let mut line_height = 22;
+        let mut max_text_width = 0;
+        if !dc.is_null() {
+            let mut size = Point { x: 0, y: 0 };
+            let sample = wide("Ag");
+            GetTextExtentPoint32W(dc, sample.as_ptr(), 2, &mut size);
+            line_height = size.y.max(8);
+            for (_, label) in &labels {
+                let text = wide(label);
+                GetTextExtentPoint32W(
+                    dc,
+                    text.as_ptr(),
+                    text.len().saturating_sub(1) as i32,
+                    &mut size,
+                );
+                max_text_width = max_text_width.max(size.x);
+            }
+            if !previous.is_null() {
+                SelectObject(dc, previous);
+            }
+            ReleaseDC(app.repository_tabs, dc);
+        }
+        if let Some(fonts) = app.fonts.as_ref() {
+            line_height = fonts.ui_line;
+        }
+        let (tab_width, tab_height) = repository_tab_item_size(max_text_width, line_height);
+        SendMessageW(
+            app.repository_tabs,
+            0x1329,
+            0,
+            (tab_height << 16 | tab_width) as isize,
+        );
+        // Variable-width tabs size to their text plus this padding per side; reserve the
+        // insets `draw_repository_tab` uses, including the group badge when shown.
+        let badges = displayed
+            .iter()
+            .any(|repository| repository_tab_group_color(app, *repository).is_some());
+        let horizontal_padding = if badges { 26 } else { 12 };
+        const TCM_SETPADDING: u32 = 0x132b;
+        SendMessageW(
+            app.repository_tabs,
+            TCM_SETPADDING,
+            0,
+            (3 << 16 | horizontal_padding) as isize,
+        );
+        for (display_index, (repository_index, label)) in labels.into_iter().enumerate() {
+            let mut text = wide(&label);
+            let item = TabControlItemW {
+                mask: TCIF_TEXT,
+                state: 0,
+                state_mask: 0,
+                text: text.as_mut_ptr(),
+                text_max: text.len() as i32,
+                image: -1,
+                lparam: repository_index as isize,
+            };
+            SendMessageW(
+                app.repository_tabs,
+                TCM_INSERTITEMW,
+                display_index,
+                &item as *const TabControlItemW as isize,
+            );
+        }
+        let selected = displayed
+            .iter()
+            .position(|index| *index == app.active_repo)
+            .unwrap_or(0);
+        SendMessageW(app.repository_tabs, TCM_SETCURSEL, selected, 0);
+        ShowWindow(app.repository_tabs, SW_SHOW);
+        InvalidateRect(app.repository_tabs, null(), 0);
+        let repository_path = GetDlgItem(
+            GetParent(app.repository_tabs),
+            i32::from(ID_REPOSITORY_PATH),
+        );
+        if !repository_path.is_null() {
+            let label = wide(&format!("Repository: {}", app.repository.root().display()));
+            SendMessageW(repository_path, WM_SETTEXT, 0, label.as_ptr() as isize);
+        }
+    }
+}
+
+fn repository_tab_item_size(text_width: i32, line_height: i32) -> (i32, i32) {
+    let horizontal_padding = line_height.saturating_mul(28) / 15;
+    (
+        (text_width + horizontal_padding).max(96),
+        (line_height + 10).clamp(28, 44),
+    )
+}
+
+fn repository_display_indices(app: &App) -> Vec<usize> {
+    repository_display_indices_from(
+        &app.repos,
+        app.active_repo,
+        app.group_by_story,
+        &app.collapsed_stories,
+        app.group_by_repository,
+        &app.collapsed_repositories,
+    )
+}
+
+fn repository_display_indices_from(
+    repos: &[Win32RepoState],
+    active: usize,
+    group_by_story: bool,
+    collapsed_stories: &std::collections::HashSet<String>,
+    group_by_repository: bool,
+    collapsed_repositories: &std::collections::HashSet<PathBuf>,
+) -> Vec<usize> {
+    if group_by_repository {
+        let mut seen = std::collections::HashSet::new();
+        let active_common = repos
+            .get(active)
+            .map(|repo| repo.repository.common_dir().to_path_buf());
+        return repos
+            .iter()
+            .enumerate()
+            .filter_map(|(index, repo)| {
+                let common = repo.repository.common_dir().to_path_buf();
+                if !collapsed_repositories.contains(&common) {
+                    return Some(index);
+                }
+                if active_common.as_ref() == Some(&common) && index != active {
+                    return None;
+                }
+                seen.insert(common).then_some(index)
+            })
+            .collect();
+    }
+    if !group_by_story {
+        return (0..repos.len()).collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let active_story = repos.get(active).and_then(effective_story_id);
+    repos
+        .iter()
+        .enumerate()
+        .filter_map(|(index, repo)| match effective_story_id(repo) {
+            Some(story) if collapsed_stories.contains(&story) => {
+                if active_story.as_deref() == Some(&story) && index != active {
+                    return None;
+                }
+                seen.insert(story).then_some(index)
+            }
+            _ => Some(index),
+        })
+        .collect()
+}
+
+fn effective_story_id(repo: &Win32RepoState) -> Option<String> {
+    repo.story_override
+        .clone()
+        .or_else(|| story_id_from_branch(&repo.current_head))
+}
+
+fn repository_story_tab_label(repository: &str, branch: &str, story: Option<&str>) -> String {
+    let repository_label = repository_tab_label(repository, branch);
+    story.map_or(repository_label.clone(), |story| {
+        format!("Story {story} | {repository_label}")
+    })
+}
+
+fn repository_tab_group_color(app: &App, repository_index: usize) -> Option<u32> {
+    let repo = app.repos.get(repository_index)?;
+    let key = if app.group_by_story {
+        PathBuf::from(effective_story_id(repo)?)
+    } else if app.group_by_repository {
+        repo.repository.common_dir().to_path_buf()
+    } else {
+        return None;
+    };
+    let colors = [
+        0x00_9a_79_4e,
+        0x00_4f_a1_59,
+        0x00_59_57_e1,
+        0x00_a1_7a_b0,
+        0x00_2b_8e_f2,
+    ];
+    let hash = key.to_string_lossy().bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(33) + usize::from(byte)
+    });
+    Some(colors[hash % colors.len()])
+}
+
+/// Paints one tab from the cached `TAB_PAINT` data, never from `App`, so it also works
+/// while a tab switch holds the app borrowed. The selection comes from the control itself.
+unsafe fn draw_repository_tab(draw: &DrawItemStruct) {
+    const TCM_GETCURSEL: u32 = 0x130b;
+    let Some((text, group_color)) = TAB_PAINT.with(|paint| {
+        paint
+            .borrow()
+            .get(draw.item_id as usize)
+            .map(|item| (item.text.clone(), item.group_color))
+    }) else {
+        return;
+    };
+    let selected =
+        unsafe { SendMessageW(draw.item_window, TCM_GETCURSEL, 0, 0) } == draw.item_id as isize;
+    let (background_color, border_color) = repository_tab_colors(selected);
+    let strip = unsafe { GetSysColorBrush(15) };
+    unsafe { FillRect(draw.dc, &draw.item_rect, strip) };
+    let face = repository_tab_face(draw.item_rect, selected);
+    let border = unsafe { CreateSolidBrush(border_color) };
+    let background = unsafe { CreateSolidBrush(background_color) };
+    let outer = repository_tab_polygon(face);
+    let inner_bottom = if selected {
+        face.bottom
+    } else {
+        face.bottom - 1
+    };
+    let inner = repository_tab_polygon(Rect {
+        left: face.left + 1,
+        top: face.top + 1,
+        right: face.right - 1,
+        bottom: inner_bottom,
+    });
+    // Polygon otherwise adds the DC's default black outline to both fills.
+    let pen = unsafe { CreatePen(5, 0, 0) };
+    let previous_pen = unsafe { SelectObject(draw.dc, pen) };
+    let previous_brush = unsafe { SelectObject(draw.dc, border) };
+    unsafe { Polygon(draw.dc, outer.as_ptr(), outer.len() as i32) };
+    unsafe { SelectObject(draw.dc, background) };
+    unsafe { Polygon(draw.dc, inner.as_ptr(), inner.len() as i32) };
+    unsafe {
+        SelectObject(draw.dc, previous_brush);
+        SelectObject(draw.dc, previous_pen);
+        DeleteObject(pen);
+        DeleteObject(border);
+        DeleteObject(background);
+    }
+    let text = wide(&text);
+    let icon_size = 20;
+    let icon_left = face.left + 8;
+    let icon_top = face.top + (face.bottom - face.top - icon_size) / 2;
+    if let Some(color) = group_color {
+        let icon = Rect {
+            left: icon_left,
+            top: icon_top,
+            right: icon_left + icon_size,
+            bottom: icon_top + icon_size,
+        };
+        let brush = unsafe { CreateSolidBrush(color) };
+        unsafe {
+            FillRect(draw.dc, &icon, brush);
+            DeleteObject(brush);
+        }
+    }
+    let text_left = if group_color.is_some() {
+        icon_left + icon_size + 7
+    } else {
+        face.left + 8
+    };
+    let font = unsafe { SendMessageW(draw.item_window, WM_GETFONT, 0, 0) } as Handle;
+    let previous_font = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    unsafe {
+        SetBkMode(draw.dc, 1);
+        SetTextColor(draw.dc, if selected { 0x0000_0000 } else { 0x0040_4040 });
+        let mut text_rect = Rect {
+            left: text_left,
+            top: face.top + 2,
+            right: face.right - 9,
+            bottom: face.bottom - 2,
+        };
+        DrawTextW(
+            draw.dc,
+            text.as_ptr(),
+            text.len().saturating_sub(1) as i32,
+            &mut text_rect,
+            0x0004 | 0x0020 | 0x0800 | 0x8000,
+        );
+        if !previous_font.is_null() {
+            SelectObject(draw.dc, previous_font);
+        }
+    }
+}
+fn repository_tab_colors(selected: bool) -> (u32, u32) {
+    if selected {
+        (0x00ff_ffff, 0x00a6_a6a6)
+    } else {
+        (0x00d9_d9d9, 0x00bf_bfbf)
+    }
+}
+
+fn repository_tab_face(item: Rect, selected: bool) -> Rect {
+    Rect {
+        left: item.left + 2,
+        top: item.top + 2,
+        right: (item.right - 2).max(item.left + 3),
+        bottom: if selected {
+            item.bottom
+        } else {
+            (item.bottom - 2).max(item.top + 3)
+        },
+    }
+}
+
+fn repository_tab_polygon(face: Rect) -> [Point; 6] {
+    [
+        Point {
+            x: face.left + 4,
+            y: face.top,
+        },
+        Point {
+            x: face.right - 4,
+            y: face.top,
+        },
+        Point {
+            x: face.right,
+            y: face.top + 4,
+        },
+        Point {
+            x: face.right,
+            y: face.bottom,
+        },
+        Point {
+            x: face.left,
+            y: face.bottom,
+        },
+        Point {
+            x: face.left,
+            y: face.top + 4,
+        },
+    ]
+}
+
+fn sort_repository_tabs(app: &mut App) {
+    if (!app.group_by_story && !app.group_by_repository) || app.repos.len() < 2 {
+        return;
+    }
+    let active_root = app.repository.root().to_path_buf();
+    if app.group_by_repository {
+        app.repos
+            .sort_by_key(|repo| repo.repository.common_dir().to_string_lossy().into_owned());
+    } else {
+        app.repos.sort_by(|left, right| {
+            let key = |repo: &Win32RepoState| match effective_story_id(repo) {
+                Some(story) => (0, story.parse::<u64>().unwrap_or(u64::MAX), story),
+                None => (1, u64::MAX, String::new()),
+            };
+            key(left).cmp(&key(right))
+        });
+    }
+    if let Some(index) = App::repository_index(&app.repos, &active_root) {
+        app.active_repo = index;
+    }
+}
+
+fn restore_repository_tab_order(app: &mut App) {
+    let active_root = app.repository.root().to_path_buf();
+    let rank: HashMap<PathBuf, usize> = app
+        .repository_order
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, path)| (path, index))
+        .collect();
+    app.repos.sort_by_key(|repo| {
+        rank.get(repo.repository.root())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    if let Some(index) = App::repository_index(&app.repos, &active_root) {
+        app.active_repo = index;
+    }
+}
+
+fn repository_tab_label(repository: &str, _branch: &str) -> String {
+    repository.to_owned()
+}
+
+fn repository_tab_tooltip(repo: &Win32RepoState) -> String {
+    let path = repo.repository.root().display();
+    let branch = (!repo.current_head.is_empty())
+        .then(|| repo.current_head.as_str())
+        .unwrap_or("(no branch)");
+    let story = match (&repo.story_id, &repo.story_details) {
+        (Some(id), Win32StoryDetailsState::Ready(details)) => {
+            format!("\nStory {id}: {} [{}]", details.title, details.state)
+        }
+        (Some(id), Win32StoryDetailsState::Loading) => format!("\nStory {id}: loading..."),
+        (Some(id), Win32StoryDetailsState::Error(error)) => {
+            format!("\nStory {id}: {error}")
+        }
+        (Some(id), Win32StoryDetailsState::Idle) => format!("\nStory {id}"),
+        (None, _) => String::new(),
+    };
+    format!("{path}\n{branch}{story}")
+}
+
+fn story_details_message(details: &StoryDetails) -> String {
+    format!(
+        "{} | {}\nWork item {}\n\n{}",
+        details.title, details.state, details.id, details.description
+    )
+}
+
+unsafe fn update_story_controls(app: &App) {
+    let visible = app.story_id.is_some();
+    for id in [ID_STORY_TITLE, ID_STORY_DETAILS, ID_STORY_REFRESH] {
+        unsafe { ShowWindow(control_by_id(app, id), if visible { SW_SHOW } else { 0 }) };
+    }
+    if visible {
+        let summary = app.story_id.as_deref().map_or_else(String::new, |story| {
+            let status = match &app.story_details {
+                Win32StoryDetailsState::Ready(details) => details.title.clone(),
+                Win32StoryDetailsState::Error(_) => "Unavailable (Details / Refresh)".to_owned(),
+                Win32StoryDetailsState::Idle | Win32StoryDetailsState::Loading => {
+                    "Loading...".to_owned()
+                }
+            };
+            format!("Story: {story} - {status}")
+        });
+        set_text(unsafe { control_by_id(app, ID_STORY_TITLE) }, &summary);
+        unsafe {
+            EnableWindow(
+                control_by_id(app, ID_STORY_REFRESH),
+                i32::from(!matches!(
+                    app.story_details,
+                    Win32StoryDetailsState::Loading
+                )),
+            )
+        };
+    }
+}
+
+fn update_story_identity(repo: &mut Win32RepoState, organization: Result<Option<String>, String>) {
+    let story_id = repo
+        .story_override
+        .clone()
+        .or_else(|| story_id_from_branch(&repo.current_head));
+    let (organization, organization_error) = match organization {
+        Ok(organization) => (organization, None),
+        Err(error) => (None, Some(error)),
+    };
+    let changed = story_id != repo.story_id || organization != repo.ado_organization;
+    repo.story_id = story_id;
+    repo.ado_organization = organization;
+    if let Some(error) = organization_error {
+        repo.story_details = Win32StoryDetailsState::Error(error);
+    } else if changed || matches!(repo.story_details, Win32StoryDetailsState::Idle) {
+        repo.story_details = Win32StoryDetailsState::Idle;
+    }
 }
 
 unsafe fn create_control(
@@ -3940,7 +8633,11 @@ unsafe fn create_control(
     let title = wide(title);
     unsafe {
         CreateWindowExW(
-            0,
+            if tcl_framed_control(id) {
+                WS_EX_CLIENTEDGE
+            } else {
+                0
+            },
             class_name.as_ptr(),
             title.as_ptr(),
             style,
@@ -3967,6 +8664,7 @@ fn mouse_position(lparam: isize) -> (i32, i32) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LayoutMetrics {
     line: i32,
+    commit_line: i32,
     row: i32,
     label: i32,
     gap: i32,
@@ -3977,8 +8675,9 @@ impl LayoutMetrics {
         let line = line.max(8);
         Self {
             line,
+            commit_line: line,
             row: line + 12,
-            label: line + 6,
+            label: line + 2,
             gap: (line / 2).max(4),
         }
     }
@@ -4022,6 +8721,7 @@ struct PaneBounds {
     header_top: i32,
     list_top: i32,
     content_bottom: i32,
+    file_content_bottom: i32,
     gap: i32,
     min_column: i32,
     max_column: i32,
@@ -4126,18 +8826,6 @@ fn main_layout(
 
     let toolbar = [
         vec![
-            label(ID_BRANCH_LABEL),
-            fixed(ID_BRANCH_LIST, 300),
-            button(ID_SWITCH_BRANCH),
-            FlowItem {
-                flex: true,
-                ..fixed(ID_BRANCH_NAME, 160)
-            },
-            button(ID_OPTIONS),
-            button(ID_CREATE_BRANCH),
-            button(ID_DELETE_BRANCH),
-        ],
-        vec![
             label(ID_REMOTE_LABEL),
             fixed(ID_REMOTE_LIST, 190),
             button(ID_FETCH),
@@ -4169,7 +8857,126 @@ fn main_layout(
             button(ID_REMOVE_TOOL),
         ],
     ];
-    let mut top = left;
+    let tab_top = 2;
+    let tab_left = 4;
+    let tab_height = m.line + 10;
+    let mut top = tab_top
+        + if shown(ID_REPOSITORY_TABS) {
+            tab_height + 1
+        } else {
+            0
+        };
+    rects.push((
+        ID_REPOSITORY_TABS,
+        LayoutRect {
+            x: tab_left,
+            y: tab_top,
+            width: right - left,
+            height: tab_height,
+        },
+    ));
+    let tab_button_gap = m.gap / 2;
+    let tab_buttons = [
+        (ID_TAB_CONTROLS, compact(ID_TAB_CONTROLS).width),
+        (ID_EXPAND_ALL_STORIES, m.scale(20)),
+        (ID_COLLAPSE_ALL_STORIES, m.scale(20)),
+        (ID_RESCAN_ALL, compact(ID_RESCAN_ALL).width),
+    ];
+    let tab_buttons_width = tab_buttons.iter().map(|(_, width)| *width).sum::<i32>()
+        + tab_button_gap * (tab_buttons.len() as i32 - 1);
+    let tab_x = (right - tab_buttons_width).max(tab_left);
+    let tabs = rects
+        .iter_mut()
+        .find(|(id, _)| *id == ID_REPOSITORY_TABS)
+        .expect("repository tabs layout");
+    tabs.1.width = (tab_x - tab_left - tab_button_gap).max(1);
+    let mut tab_control_x = tab_x;
+    for (id, tab_button_width) in tab_buttons {
+        rects.push((
+            id,
+            LayoutRect {
+                x: tab_control_x,
+                y: tab_top + 2,
+                width: tab_button_width,
+                height: (tab_height - 4).max(20),
+            },
+        ));
+        tab_control_x += tab_button_width + tab_button_gap;
+    }
+    let metadata_width = right - left;
+    let metadata_column = metadata_width / 4;
+    let branch_label_width = label(ID_BRANCH_LABEL).width;
+    let story_visible = shown(ID_STORY_TITLE);
+    let details_width = button(ID_STORY_DETAILS).width;
+    let refresh_width = button(ID_STORY_REFRESH).width;
+    let story_left = left + metadata_width / 2 + m.gap;
+    let inline_story = story_visible
+        && right - story_left - details_width - refresh_width - m.gap * 2 >= m.scale(160);
+    rects.push((
+        ID_REPOSITORY_PATH,
+        LayoutRect {
+            x: left,
+            y: top,
+            width: metadata_column.max(1),
+            height: m.label,
+        },
+    ));
+    rects.push((
+        ID_BRANCH_LABEL,
+        LayoutRect {
+            x: left + metadata_column + m.gap,
+            y: top,
+            width: branch_label_width.min((metadata_column - m.gap).max(1)),
+            height: m.label,
+        },
+    ));
+    rects.push((
+        ID_BRANCH_VALUE,
+        LayoutRect {
+            x: left
+                + metadata_column
+                + m.gap
+                + branch_label_width.min((metadata_column - m.gap).max(1)),
+            y: top,
+            width: ((if inline_story {
+                left + metadata_width / 2
+            } else {
+                right
+            })
+                - (left
+                    + metadata_column
+                    + m.gap
+                    + branch_label_width.min((metadata_column - m.gap).max(1))))
+            .min(metadata_column)
+            .max(1),
+            height: m.label,
+        },
+    ));
+    let metadata_top = top;
+    top += m.label + m.gap;
+    if story_visible {
+        let story_left = if inline_story { story_left } else { left };
+        let title_width =
+            (right - story_left - details_width - refresh_width - m.gap * 2).max(m.scale(80));
+        for (id, x, width) in [
+            (ID_STORY_TITLE, story_left, title_width),
+            (ID_STORY_DETAILS, story_left + title_width + m.gap, details_width),
+            (ID_STORY_REFRESH, right - refresh_width, refresh_width),
+        ] {
+            rects.push((
+                id,
+                LayoutRect {
+                    x,
+                    y: if inline_story { metadata_top } else { top },
+                    width,
+                    height: m.label,
+                },
+            ));
+        }
+        if !inline_story {
+            top += m.label + m.gap;
+        }
+    }
     for row in toolbar.into_iter().map(visible) {
         if !row.is_empty() {
             top = flow_layout(&row, left, top, right, m.row, m.gap, &mut rects) + m.gap;
@@ -4177,36 +8984,38 @@ fn main_layout(
     }
     let header_top = top;
 
-    let min_column = 240.min(width / 2).max(80);
-    let max_column = (width - m.scale(420)).clamp(min_column, m.scale(380).max(min_column));
+    let min_column = 300.max(width / 5).min(width / 2).max(80);
+    let max_column = (width * 2 / 5).min(width - m.scale(420)).max(min_column);
     let file_column = panes
         .map(|panes| panes.file_column)
         .unwrap_or(width / 4)
         .clamp(min_column, max_column);
-    let column_right = file_column - 8;
-    let pane_left = file_column + 4;
+    // The two panes meet the 5px sash edge-to-edge, like Tcl's Panedwindow.
+    let column_right = file_column - 2;
+    let pane_left = file_column + 3;
 
     let status_y = (height - 8 - m.label).max(header_top);
-    let bottom_buttons = visible(PRIMARY_ACTIONS.into_iter().map(button).collect());
+    let bottom_buttons = visible(PRIMARY_ACTIONS.into_iter().map(compact).collect());
     let buttons_width = bottom_buttons
         .iter()
         .map(|item| item.width)
         .max()
         .unwrap_or(m.scale(96))
-        .clamp(112, 150);
-    let buttons_right = left + buttons_width;
-    let commit_left = buttons_right + m.gap;
-    let compact_row = m.line;
-    let compact_gap = (m.gap / 3).max(2);
-    let band_height = (bottom_buttons.len() as i32 * compact_row
-        + (bottom_buttons.len() as i32 - 1).max(0) * compact_gap)
-        .max(m.line * 5 + 8);
+        .max(96);
+    let action_left = pane_left;
+    let buttons_right = action_left + buttons_width;
+    let compact_gap = 0;
+    let commit_left = buttons_right + compact_gap;
+    let compact_row = m.row;
+    let button_stack_height = bottom_buttons.len() as i32 * compact_row
+        + (bottom_buttons.len() as i32 - 1).max(0) * compact_gap;
+    let band_height = button_stack_height.max(m.commit_line * 9);
     let band_top = (status_y - m.gap - band_height).max(header_top + m.label);
     for (index, item) in bottom_buttons.into_iter().enumerate() {
         rects.push((
             item.id,
             LayoutRect {
-                x: left,
+                x: action_left,
                 y: band_top + index as i32 * (compact_row + compact_gap),
                 width: buttons_width,
                 height: compact_row,
@@ -4260,11 +9069,13 @@ fn main_layout(
         },
     ));
     let content_bottom = (band_top - m.label - m.gap).max(header_top + m.label);
+    let file_content_bottom = (status_y - m.gap).max(header_top + m.label);
 
     let list_width = (column_right - left).max(m.scale(40));
     let list_top = header_top + m.label + 2;
-    let lists_space = content_bottom - list_top - (m.gap + m.label + 2);
-    let min_list = m.row.min(lists_space / 2).max(1);
+    let lists_space = file_content_bottom - list_top - (m.gap + m.label + 2);
+    let list_row = file_list_row_height(m.line);
+    let min_list = (list_row * 3).min(lists_space / 2).max(1);
     let max_staged = (lists_space - min_list).max(min_list);
     let staged_height = panes
         .map(|panes| panes.staged_height)
@@ -4279,7 +9090,7 @@ fn main_layout(
         (
             ID_STAGED_LIST,
             staged_top,
-            (content_bottom - staged_top).max(1),
+            (file_content_bottom - staged_top).max(1),
         ),
     ] {
         rects.push((
@@ -4317,7 +9128,12 @@ fn main_layout(
             &header, pane_left, header_top, right, m.label, m.gap, &mut rects,
         )
     };
-    let history_top = header_bottom + 2;
+    let history_top = header_bottom
+        + if !header.is_empty() || shown(ID_HISTORY_LIST) {
+            2
+        } else {
+            0
+        };
     let pane_width = (right - pane_left).max(m.scale(120));
     let available = content_bottom - history_top;
     let history_visible = shown(ID_HISTORY_LIST);
@@ -4331,12 +9147,19 @@ fn main_layout(
     };
     let diff_header_top = history_top + history_height + if history_visible { m.gap } else { 0 };
     let diff_top = diff_header_top + m.label;
+    let button_region_width = m.scale(214);
+    let file_width = m.scale(44);
+    let minimum_path_width = m.scale(80);
+    let status_width =
+        (pane_width - button_region_width - file_width - minimum_path_width).clamp(1, m.scale(190));
+    let path_width = (pane_width - status_width - file_width - button_region_width).max(1);
     for (id, x, width) in [
-        (ID_DIFF_HEADER_STATUS, pane_left, m.scale(44)),
+        (ID_DIFF_HEADER_STATUS, pane_left, status_width),
+        (ID_DIFF_HEADER_FILE, pane_left + status_width, file_width),
         (
             ID_DIFF_HEADER_PATH,
-            pane_left + m.scale(44),
-            (pane_width - m.scale(258)).max(m.scale(80)),
+            pane_left + status_width + file_width,
+            path_width,
         ),
         (ID_DIFF_PREVIOUS, right - m.scale(214), m.scale(100)),
         (ID_DIFF_NEXT, right - m.scale(106), m.scale(100)),
@@ -4364,31 +9187,33 @@ fn main_layout(
     }
     let gutter_width = m.scale(72);
     let map_width = m.scale(12);
+    let diff_frame_left = pane_left + 2;
+    let diff_frame_width = pane_width - 4;
     rects.push((
         ID_DIFF_GUTTER,
         LayoutRect {
-            x: pane_left,
-            y: diff_top,
+            x: diff_frame_left,
+            y: diff_top + 2,
             width: gutter_width,
-            height: (content_bottom - diff_top).max(1),
+            height: (content_bottom - diff_top - 4).max(1),
         },
     ));
     rects.push((
         ID_DIFF_MAP,
         LayoutRect {
-            x: pane_left + gutter_width,
-            y: diff_top,
+            x: diff_frame_left + gutter_width,
+            y: diff_top + 2,
             width: map_width,
-            height: (content_bottom - diff_top).max(1),
+            height: (content_bottom - diff_top - 4).max(1),
         },
     ));
     rects.push((
         ID_DIFF,
         LayoutRect {
-            x: pane_left + gutter_width + map_width,
-            y: diff_top,
-            width: pane_width - gutter_width - map_width,
-            height: (content_bottom - diff_top).max(1),
+            x: diff_frame_left + gutter_width + map_width,
+            y: diff_top + 2,
+            width: diff_frame_width - gutter_width - map_width,
+            height: (content_bottom - diff_top - 4).max(1),
         },
     ));
 
@@ -4411,6 +9236,7 @@ fn main_layout(
             header_top,
             list_top,
             content_bottom,
+            file_content_bottom,
             gap: m.gap,
             min_column,
             max_column,
@@ -4421,8 +9247,9 @@ fn main_layout(
 }
 
 fn pane_drag_at(x: i32, y: i32, panes: GuiPaneGeometry, bounds: PaneBounds) -> Option<PaneDrag> {
-    let vertical =
-        (panes.file_column - x).abs() <= 4 && y >= bounds.header_top && y <= bounds.content_bottom;
+    let vertical = (panes.file_column - x).abs() <= 4
+        && y >= bounds.header_top
+        && y <= bounds.file_content_bottom;
     if vertical {
         return Some(PaneDrag::FileColumn);
     }
@@ -4501,13 +9328,20 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
         unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size) };
         size
     };
-    let metrics = LayoutMetrics::from_line_height(measure("Ag").y);
+    let mut metrics = LayoutMetrics::from_line_height(
+        app.fonts
+            .as_ref()
+            .map_or_else(|| measure("Ag").y, |fonts| fonts.ui_line),
+    );
+    if let Some(fonts) = app.fonts.as_ref() {
+        metrics.commit_line = fonts.diff_line;
+    }
     let text_width = |id: u16| {
         let text = match id {
             // Reserve room for the longest refresh text so the header does not reflow.
             ID_HISTORY_LABEL => "Recent Commits (unavailable)".to_owned(),
-            ID_STAGE_HUNK => "Unstage Hunk".to_owned(),
-            ID_STAGE_LINE => "Unstage Lines".to_owned(),
+            ID_STAGE_HUNK => "Unstage Hunk From Commit".to_owned(),
+            ID_STAGE_LINE => "Unstage Lines From Commit".to_owned(),
             _ => get_text(unsafe { control_by_id(app, id) }).replace('&', ""),
         };
         measure(&text).x
@@ -4517,16 +9351,71 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
         let control = unsafe { control_by_id(app, id) };
         !control.is_null() && unsafe { GetWindowLongPtrW(control, -16) } as u32 & WS_VISIBLE != 0
     };
-    let layout = main_layout(
-        width,
-        height,
-        metrics,
-        app.pane_geometry,
-        &text_width,
-        &shown,
-    );
-    for list in [app.staged_list, app.unstaged_list] {
-        unsafe { SendMessageW(list, LB_SETITEMHEIGHT, 0, (metrics.line + 10) as isize) };
+    let mut panes = app.pane_geometry;
+    if app.autosize_file_lists
+        && !app.file_column_pinned
+        && app.pane_drag != Some(PaneDrag::FileColumn)
+    {
+        let content_width = app
+            .statuses
+            .iter()
+            .map(|status| measure(&status.path.to_string_lossy()).x + 40)
+            .max()
+            .unwrap_or(0);
+        let staged_height = panes.map_or(0, |panes| panes.staged_height);
+        panes = Some(GuiPaneGeometry {
+            file_column: content_width,
+            staged_height,
+        });
+    }
+    let mut layout = main_layout(width, height, metrics, panes, &text_width, &shown);
+    if app.autosize_file_lists
+        && !app.file_list_split_pinned
+        && app.pane_drag != Some(PaneDrag::StagedHeight)
+    {
+        let available = (layout.bounds.file_content_bottom
+            - layout.bounds.list_top
+            - layout.bounds.gap
+            - metrics.label
+            - 2)
+        .max(1);
+        let unstaged_count = app.unstaged_labels.len();
+        let staged_count = app.staged_labels.len();
+        let mut split = layout.panes;
+        split.staged_height = file_list_split_height(
+            available,
+            unstaged_count,
+            staged_count,
+            file_list_row_height(metrics.line),
+        );
+        layout = main_layout(width, height, metrics, Some(split), &text_width, &shown);
+    }
+    for list in [app.staged_list, app.unstaged_list, app.history_list] {
+        unsafe {
+            SendMessageW(
+                list,
+                LB_SETITEMHEIGHT,
+                0,
+                file_list_row_height(metrics.line) as isize,
+            )
+        };
+    }
+    let commit_columns = app.commit_message_columns;
+    let diff_font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
+    if !diff_font.is_null() {
+        let ui_font = unsafe { SelectObject(dc, diff_font) };
+        let character_width = measure("0").x.max(1);
+        fit_diff_gutter(&mut layout.rects, character_width);
+        if let Some((_, rect)) = layout
+            .rects
+            .iter_mut()
+            .find(|(id, _)| *id == ID_COMMIT_MESSAGE)
+        {
+            rect.width = commit_editor_width(commit_columns, character_width, rect.width);
+        }
+        if !ui_font.is_null() {
+            unsafe { SelectObject(dc, ui_font) };
+        }
     }
     if !previous.is_null() {
         unsafe { SelectObject(dc, previous) };
@@ -4534,12 +9423,263 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
     unsafe { ReleaseDC(window, dc) };
     app.pane_geometry = Some(layout.panes);
     app.pane_bounds = Some(layout.bounds);
-    for (id, rect) in layout.rects {
+    for (id, mut rect) in layout.rects {
+        if matches!(id, ID_STAGED_LIST | ID_UNSTAGED_LIST) {
+            rect.x += 2;
+            rect.y += 2;
+            rect.width = (rect.width - 4).max(1);
+            rect.height = (rect.height - 4).max(1);
+        }
         let control = unsafe { control_by_id(app, id) };
         if !control.is_null() {
-            unsafe { MoveWindow(control, rect.x, rect.y, rect.width, rect.height, 1) };
+            unsafe {
+                MoveWindow(control, rect.x, rect.y, rect.width, rect.height, 1);
+                if matches!(
+                    id,
+                    ID_STAGED_LABEL
+                        | ID_UNSTAGED_LABEL
+                        | ID_DIFF_HEADER_STATUS
+                        | ID_DIFF_HEADER_FILE
+                        | ID_DIFF_HEADER_PATH
+                ) {
+                    InvalidateRect(control, null(), 1);
+                }
+            }
         }
     }
+    unsafe {
+        InvalidateRect(app.commit_message, null(), 1);
+        UpdateWindow(app.commit_message);
+    }
+    unsafe { InvalidateRect(app.repository_tabs, null(), 0) };
+    unsafe { update_file_list_scroll_extents(app) };
+    unsafe { InvalidateRect(window, null(), 1) };
+}
+
+fn tcl_framed_control(id: u16) -> bool {
+    matches!(
+        id,
+        ID_HISTORY_LIST | ID_COMMIT_MESSAGE
+    )
+}
+
+unsafe fn draw_main_tcl_frames(window: Handle, app: &App, dc: Handle) {
+    if dc.is_null() {
+        return;
+    }
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let border = if high_contrast {
+        unsafe { GetSysColorBrush(18) }
+    } else {
+        unsafe { CreateSolidBrush(0x00bf_bfbf) }
+    };
+    for list in [app.unstaged_list, app.staged_list] {
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(list, &mut rect) } == 0 {
+            continue;
+        }
+        let mut first = Point {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut last = Point {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        unsafe {
+            ScreenToClient(window, &mut first);
+            ScreenToClient(window, &mut last);
+            FrameRect(
+                dc,
+                &Rect {
+                    left: first.x - 2,
+                    top: first.y - 2,
+                    right: last.x + 2,
+                    bottom: last.y + 2,
+                },
+                border,
+            );
+        }
+    }
+    let mut tabs = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut client = tabs;
+    if unsafe { GetWindowRect(app.repository_tabs, &mut tabs) } != 0
+        && unsafe { GetClientRect(window, &mut client) } != 0
+    {
+        let mut bottom = Point {
+            x: tabs.left,
+            y: tabs.bottom,
+        };
+        unsafe {
+            ScreenToClient(window, &mut bottom);
+            FillRect(
+                dc,
+                &Rect {
+                    left: 4,
+                    top: bottom.y,
+                    right: client.right - 8,
+                    bottom: bottom.y + 1,
+                },
+                border,
+            );
+        }
+    }
+    let gutter = unsafe { control_by_id(app, ID_DIFF_GUTTER) };
+    let diff = unsafe { control_by_id(app, ID_DIFF) };
+    if !gutter.is_null() && !diff.is_null() {
+        let mut gutter_bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut diff_bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetWindowRect(gutter, &mut gutter_bounds);
+            GetWindowRect(diff, &mut diff_bounds);
+        }
+        let mut first = Point {
+            x: gutter_bounds.left,
+            y: gutter_bounds.top,
+        };
+        let mut last = Point {
+            x: diff_bounds.right,
+            y: diff_bounds.bottom,
+        };
+        unsafe {
+            ScreenToClient(window, &mut first);
+            ScreenToClient(window, &mut last);
+        }
+        let outer = Rect {
+            left: first.x - 2,
+            top: first.y - 2,
+            right: last.x + 2,
+            bottom: last.y + 2,
+        };
+        unsafe {
+            FillRect(dc, &outer, GetSysColorBrush(15));
+            FillRect(
+                dc,
+                &Rect {
+                    left: outer.left,
+                    top: outer.top,
+                    right: outer.right,
+                    bottom: outer.top + 1,
+                },
+                border,
+            );
+            FillRect(
+                dc,
+                &Rect {
+                    left: outer.left,
+                    top: outer.top + 1,
+                    right: outer.left + 1,
+                    bottom: outer.bottom,
+                },
+                border,
+            );
+            FillRect(
+                dc,
+                &Rect {
+                    left: outer.right - 1,
+                    top: outer.top,
+                    right: outer.right,
+                    bottom: outer.bottom,
+                },
+                border,
+            );
+            FillRect(
+                dc,
+                &Rect {
+                    left: outer.left,
+                    top: outer.bottom - 1,
+                    right: outer.right,
+                    bottom: outer.bottom,
+                },
+                border,
+            );
+        }
+    }
+    if let (Some(panes), Some(bounds)) = (app.pane_geometry, app.pane_bounds) {
+        let sash = Rect {
+            left: panes.file_column - 2,
+            top: bounds.header_top,
+            right: panes.file_column + 3,
+            bottom: bounds.file_content_bottom,
+        };
+        unsafe {
+            FillRect(dc, &sash, GetSysColorBrush(15));
+        }
+    }
+    if !high_contrast && !border.is_null() {
+        unsafe { DeleteObject(border) };
+    }
+}
+
+unsafe fn update_file_list_scroll_extents(app: &App) {
+    let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.ui);
+    for (list, labels) in [
+        (app.unstaged_list, app.unstaged_labels.as_slice()),
+        (app.staged_list, app.staged_labels.as_slice()),
+    ] {
+        let dc = unsafe { GetDC(list) };
+        if dc.is_null() {
+            continue;
+        }
+        let previous = if font.is_null() {
+            null_mut()
+        } else {
+            unsafe { SelectObject(dc, font) }
+        };
+        let mut extent = 0;
+        let dpi = unsafe { GetDpiForWindow(list) };
+        for label in labels {
+            let path = label
+                .split_once("  ")
+                .map_or(label.as_str(), |(_, path)| path);
+            let text = wide(path);
+            let mut size = Point { x: 0, y: 0 };
+            unsafe {
+                GetTextExtentPoint32W(
+                    dc,
+                    text.as_ptr(),
+                    text.len().saturating_sub(1) as i32,
+                    &mut size,
+                )
+            };
+            extent = extent.max(file_list_horizontal_extent(size.x, dpi));
+        }
+        if !previous.is_null() {
+            unsafe { SelectObject(dc, previous) };
+        }
+        unsafe {
+            ReleaseDC(list, dc);
+            SendMessageW(list, LB_SETHORIZONTALEXTENT, extent.max(1) as usize, 0);
+        }
+    }
+}
+
+fn file_list_horizontal_extent(path_width: i32, dpi: u32) -> i32 {
+    path_width.max(0) + dpi_scale(TCL_FILE_ICON_WIDTH + 15, dpi)
+}
+
+fn dpi_scale(value: i32, dpi: u32) -> i32 {
+    (value * dpi.max(96) as i32 + 48) / 96
 }
 
 unsafe fn control_by_id(app: &App, id: u16) -> Handle {
@@ -4554,11 +9694,30 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
         (
             "&Repository",
             &[
+                ("Open Repository in New Tab...", ID_OPEN_REPOSITORY),
+                (
+                    "&Choose Repositories...\tCtrl+Shift+P",
+                    ID_CHOOSE_REPOSITORIES,
+                ),
+                ("Create New Repository...", ID_CREATE_REPOSITORY),
+                ("Clone Existing Repository...", ID_CLONE_REPOSITORY),
+                ("Clo&se Tab", ID_CLOSE_REPOSITORY),
+                ("Move Active Tab &Left", ID_REPOSITORY_TAB_LEFT),
+                ("Move Active Tab &Right", ID_REPOSITORY_TAB_RIGHT),
+                ("Story &Assignment...", ID_STORY_ASSIGNMENT),
+                ("Group Tabs by &Story", ID_GROUP_BY_STORY),
+                ("Group Tabs by &Repository", ID_GROUP_BY_REPOSITORY),
+                ("&Expand All Groups", ID_EXPAND_ALL_STORIES),
+                ("&Collapse All Groups", ID_COLLAPSE_ALL_STORIES),
+                ("", 0),
                 ("&Explore Working Copy", ID_EXPLORE),
                 ("&Git Bash", ID_GIT_BASH),
                 ("", 0),
                 ("&Browse Branch Files...", ID_BROWSE_FILES),
                 ("Bla&me Selected File", ID_BLAME),
+                ("Open &Submodule in Tab", ID_OPEN_SUBMODULE),
+                ("&Worktrees...", ID_WORKTREES),
+                ("ADO Story &Details...", ID_STORY_DETAILS),
                 ("", 0),
                 ("Visualize Current Branch's &History", ID_VISUALIZE_CURRENT),
                 ("Visualize All Branch Hi&story", ID_VISUALIZE_ALL),
@@ -4573,14 +9732,15 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
         (
             "&Edit",
             &[
-                ("&Undo", ID_EDIT_UNDO),
+                ("&Undo\tCtrl+Z", ID_EDIT_UNDO),
+                ("&Redo\tCtrl+Y", ID_EDIT_REDO),
                 ("", 0),
-                ("Cu&t", ID_EDIT_CUT),
-                ("&Copy", ID_EDIT_COPY),
-                ("&Paste", ID_EDIT_PASTE),
-                ("&Delete", ID_EDIT_DELETE),
+                ("Cu&t\tCtrl+X", ID_EDIT_CUT),
+                ("&Copy\tCtrl+C", ID_EDIT_COPY),
+                ("&Paste\tCtrl+V", ID_EDIT_PASTE),
+                ("&Delete\tDel", ID_EDIT_DELETE),
                 ("", 0),
-                ("Select &All", ID_EDIT_SELECT_ALL),
+                ("Select &All\tCtrl+A", ID_EDIT_SELECT_ALL),
                 ("", 0),
                 ("&Options...", ID_OPTIONS),
             ],
@@ -4600,8 +9760,10 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
             "&Commit",
             &[
                 ("&Amend Last Commit", ID_AMEND_CHECK),
+                ("Check Spelling...", ID_CHECK_SPELLING),
                 ("", 0),
                 ("&Rescan\tCtrl+R", ID_REFRESH),
+                ("Rescan All &Tabs\tShift+F5", ID_RESCAN_ALL),
                 ("", 0),
                 ("&Stage To Commit", ID_STAGE),
                 ("Stage &Changed Files To Commit", ID_STAGE_ALL),
@@ -4614,6 +9776,13 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
                 ("Revert Hun&k", ID_REVERT_HUNK),
                 ("Revert L&ine", ID_REVERT_LINE),
                 ("Und&o Revert", ID_UNDO_REVERT),
+                ("", 0),
+                ("Show &Less Context\tCtrl+-", ID_DIFF_CONTEXT_LESS),
+                ("Show &More Context\tCtrl+=", ID_DIFF_CONTEXT_MORE),
+                ("Always Show Entire &File", ID_DIFF_WHOLE_FILE),
+                ("Ne&xt Change\tF3", ID_DIFF_NEXT),
+                ("&Previous Change\tShift+F3", ID_DIFF_PREVIOUS),
+                ("&Find Text...\tCtrl+F", ID_DIFF_SEARCH_COMMAND),
                 ("", 0),
                 ("Si&gn Off\tCtrl+S", ID_SIGN_OFF),
                 ("Commi&t\tCtrl+Enter", ID_COMMIT),
@@ -4663,7 +9832,14 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
                 ("&Remove...", ID_REMOVE_TOOL),
             ],
         ),
-        ("&Help", &[("&About Git GUI Rust", ID_ABOUT)]),
+        (
+            "&Help",
+            &[
+                ("&Last Git Error Details...", ID_SHOW_LAST_ERROR),
+                ("&About Git GUI Rust", ID_ABOUT),
+                ("&Online Documentation", ID_ONLINE_DOCUMENTATION),
+            ],
+        ),
     ]
 }
 
@@ -4769,14 +9945,15 @@ unsafe fn rebuild_tools_menu(app: &App, scopes: &[GuiToolConfigScope], base: Opt
     }
 }
 
-unsafe fn create_main_menu(window: Handle) -> Handle {
+unsafe fn create_main_menu(window: Handle) -> (Handle, Handle) {
     const MF_POPUP: u32 = 0x0010;
     const MF_SEPARATOR: u32 = 0x0800;
     let bar = unsafe { CreateMenu() };
     if bar.is_null() {
-        return null_mut();
+        return (null_mut(), null_mut());
     }
     let mut tools_popup = null_mut();
+    let mut recent_popup = null_mut();
     for (title, items) in main_menu_items() {
         let popup = unsafe { CreatePopupMenu() };
         if popup.is_null() {
@@ -4788,6 +9965,20 @@ unsafe fn create_main_menu(window: Handle) -> Handle {
             } else {
                 let label = wide(label);
                 unsafe { AppendMenuW(popup, 0, usize::from(id), label.as_ptr()) };
+            }
+            if title == "&Repository" && id == ID_OPEN_REPOSITORY {
+                recent_popup = unsafe { CreatePopupMenu() };
+                let recent_label = wide("Open &Recent In New Tab\tCtrl+Shift+O");
+                if !recent_popup.is_null() {
+                    unsafe {
+                        AppendMenuW(
+                            popup,
+                            MF_POPUP,
+                            recent_popup as usize,
+                            recent_label.as_ptr(),
+                        )
+                    };
+                }
             }
         }
         let title = wide(title);
@@ -4801,7 +9992,212 @@ unsafe fn create_main_menu(window: Handle) -> Handle {
         }
     }
     unsafe { SetMenu(window, bar) };
-    tools_popup
+    (tools_popup, recent_popup)
+}
+
+unsafe fn rebuild_recent_repository_menu(app: &mut App) -> io::Result<()> {
+    const MF_BYPOSITION: u32 = 0x0400;
+    if app.recent_menu.is_null() {
+        return Ok(());
+    }
+    let open_paths = app
+        .repos
+        .iter()
+        .map(|repo| repo.repository.root().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let configured = read_recent_repository_paths()?;
+    let limit = read_recent_repository_limit()?;
+    app.recent_repositories = merge_recent_repository_paths(&open_paths, &configured, limit);
+    while unsafe { GetMenuItemCount(app.recent_menu) } > 0 {
+        unsafe { DeleteMenu(app.recent_menu, 0, MF_BYPOSITION) };
+    }
+    for (index, path) in app.recent_repositories.iter().enumerate() {
+        let label = wide(path);
+        unsafe {
+            AppendMenuW(
+                app.recent_menu,
+                0,
+                usize::from(RECENT_REPOSITORY_COMMAND_BASE) + index,
+                label.as_ptr(),
+            )
+        };
+    }
+    if app.recent_repositories.is_empty() {
+        let empty = wide("No recent repositories");
+        unsafe { AppendMenuW(app.recent_menu, 0x0001, 0, empty.as_ptr()) };
+    }
+    Ok(())
+}
+
+unsafe fn show_repository_tab_menu(window: Handle, app: &mut App, x: i32, y: i32) {
+    const MF_GRAYED: u32 = 0x0001;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (label, id, enabled) in [
+        ("Open Repository...", ID_OPEN_REPOSITORY, true),
+        ("Story Assignment...", ID_STORY_ASSIGNMENT, true),
+        (
+            if app
+                .collapsed_repositories
+                .contains(app.repository.common_dir())
+            {
+                "Expand Repository Group"
+            } else {
+                "Collapse Repository Group"
+            },
+            ID_TOGGLE_REPOSITORY_GROUP,
+            app.group_by_repository,
+        ),
+        (
+            if app
+                .repo()
+                .story_id
+                .as_deref()
+                .is_some_and(|story| app.collapsed_stories.contains(story))
+            {
+                "Expand Story"
+            } else {
+                "Collapse Story"
+            },
+            ID_TOGGLE_STORY_GROUP,
+            app.group_by_story && app.repo().story_id.is_some(),
+        ),
+        ("Close Tab", ID_CLOSE_REPOSITORY, app.repos.len() > 1),
+        (
+            "Move Left",
+            ID_REPOSITORY_TAB_LEFT,
+            !app.group_by_story && !app.group_by_repository && app.active_repo > 0,
+        ),
+        (
+            "Move Right",
+            ID_REPOSITORY_TAB_RIGHT,
+            !app.group_by_story
+                && !app.group_by_repository
+                && app.active_repo + 1 < app.repos.len(),
+        ),
+    ] {
+        let text = wide(label);
+        unsafe {
+            AppendMenuW(
+                menu,
+                if enabled { 0 } else { MF_GRAYED },
+                usize::from(id),
+                text.as_ptr(),
+            )
+        };
+    }
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            window,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    if selected > 0 {
+        unsafe { handle_command(app, selected as usize) };
+    }
+}
+
+unsafe fn show_tab_controls_menu(app: &mut App) {
+    const MF_CHECKED: u32 = 0x0008;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const MF_GRAYED: u32 = 0x0001;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TAB_GROUP_NONE: u16 = 0x0f00;
+    let button = unsafe { control_by_id(app, ID_TAB_CONTROLS) };
+    let parent = unsafe { GetParent(app.staged_list) };
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if button.is_null() || unsafe { GetWindowRect(button, &mut rect) } == 0 {
+        return;
+    }
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (label, id, checked) in [
+        (
+            "Repository",
+            ID_GROUP_BY_REPOSITORY,
+            app.group_by_repository,
+        ),
+        ("Story", ID_GROUP_BY_STORY, app.group_by_story),
+        (
+            "None",
+            TAB_GROUP_NONE,
+            !app.group_by_repository && !app.group_by_story,
+        ),
+    ] {
+        let text = wide(label);
+        unsafe {
+            AppendMenuW(
+                menu,
+                if checked { MF_CHECKED } else { 0 },
+                usize::from(id),
+                text.as_ptr(),
+            );
+        }
+    }
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
+    for (label, id) in [
+        ("Expand All Groups", ID_EXPAND_ALL_STORIES),
+        ("Collapse All Groups", ID_COLLAPSE_ALL_STORIES),
+    ] {
+        let text = wide(label);
+        unsafe {
+            AppendMenuW(
+                menu,
+                if app.group_by_story || app.group_by_repository {
+                    0
+                } else {
+                    MF_GRAYED
+                },
+                usize::from(id),
+                text.as_ptr(),
+            );
+        }
+    }
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            rect.left,
+            rect.bottom,
+            0,
+            parent,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    match selected as u16 {
+        0 => {}
+        TAB_GROUP_NONE => unsafe { disable_tab_grouping(app) },
+        ID_GROUP_BY_REPOSITORY if app.group_by_repository => {}
+        ID_GROUP_BY_STORY if app.group_by_story => {}
+        ID_GROUP_BY_REPOSITORY if app.group_by_story => {
+            unsafe { toggle_story_grouping(app) };
+            unsafe { toggle_repository_grouping(app) };
+        }
+        ID_GROUP_BY_STORY if app.group_by_repository => {
+            unsafe { toggle_repository_grouping(app) };
+            unsafe { toggle_story_grouping(app) };
+        }
+        id => unsafe { handle_command(app, usize::from(id)) },
+    }
 }
 
 unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind, x: i32, y: i32) {
@@ -4826,13 +10222,57 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             append("Revert File...", ID_DISCARD);
         }
         ContextMenuKind::Diff => {
-            append("Stage/Unstage Hunk", ID_STAGE_HUNK);
-            append("Stage/Unstage Lines", ID_STAGE_LINE);
+            append(
+                &get_text(unsafe { control_by_id(app, ID_STAGE_HUNK) }),
+                ID_STAGE_HUNK,
+            );
+            append(
+                &get_text(unsafe { control_by_id(app, ID_STAGE_LINE) }),
+                ID_STAGE_LINE,
+            );
             separator();
             append("Revert Hunk", ID_REVERT_HUNK);
-            append("Revert Lines", ID_REVERT_LINE);
+            append(
+                &get_text(unsafe { control_by_id(app, ID_REVERT_LINE) }),
+                ID_REVERT_LINE,
+            );
             append("Undo Revert", ID_UNDO_REVERT);
+            separator();
+            append("Next Change\tF3", ID_DIFF_NEXT);
+            append("Previous Change\tShift+F3", ID_DIFF_PREVIOUS);
+            append("Find Text...\tCtrl+F", ID_DIFF_SEARCH_COMMAND);
+            separator();
+            append("Show Less Context", ID_DIFF_CONTEXT_LESS);
+            append("Show More Context", ID_DIFF_CONTEXT_MORE);
+            append("Always Show Entire File", ID_DIFF_WHOLE_FILE);
+            separator();
+            append("Refresh", ID_REFRESH);
+            append("Copy\tCtrl+C", ID_EDIT_COPY);
+            append("Select All\tCtrl+A", ID_EDIT_SELECT_ALL);
+            append("Copy All", ID_COPY_DIFF_ALL);
+            separator();
+            append("Encoding: Default (Git/config)", ID_ENCODING_DEFAULT);
+            append("Encoding: UTF-8", ID_ENCODING_UTF8);
+            append("Encoding: windows-1252", ID_ENCODING_WINDOWS_1252);
+            append("Encoding: windows-1255", ID_ENCODING_WINDOWS_1255);
+            append("Encoding: Shift_JIS", ID_ENCODING_SHIFT_JIS);
+            append("Encoding: ISO-8859-1", ID_ENCODING_ISO_8859_1);
         }
+    }
+    if matches!(kind, ContextMenuKind::File)
+        && app
+            .selected_file
+            .as_ref()
+            .and_then(|selection| {
+                app.statuses
+                    .iter()
+                    .find(|status| status.path == selection.path)
+            })
+            .is_some_and(|status| status.is_submodule)
+    {
+        separator();
+        append("Expand/Collapse Nested Changes", ID_TOGGLE_SUBMODULE);
+        append("Open Submodule in Tab", ID_OPEN_SUBMODULE);
     }
     separator();
     append("Copy Path", ID_COPY_PATH);
@@ -4861,8 +10301,62 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             ID_COPY_PATH | ID_COPY_UNIX_PATH => unsafe {
                 copy_selected_file_path(app, id == ID_COPY_UNIX_PATH)
             },
+            ID_EDIT_COPY | ID_EDIT_SELECT_ALL => unsafe { edit_control(app.diff_view, id) },
+            ID_COPY_DIFF_ALL => unsafe { copy_diff_all(app) },
+            ID_ENCODING_DEFAULT
+            | ID_ENCODING_UTF8
+            | ID_ENCODING_WINDOWS_1252
+            | ID_ENCODING_WINDOWS_1255
+            | ID_ENCODING_SHIFT_JIS
+            | ID_ENCODING_ISO_8859_1 => unsafe { set_diff_encoding(app, id) },
             _ => unsafe { handle_command(app, id as usize) },
         }
+    }
+}
+
+unsafe fn open_selected_file(app: &App) {
+    let Some(selection) = &app.selected_file else {
+        return;
+    };
+    if let Err(error) = app.repository.open_working_copy_file(&selection.path) {
+        set_text(app.status_text, &error.to_string());
+    }
+}
+
+unsafe fn show_diff_header_menu(window: Handle, app: &mut App, x: i32, y: i32) {
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (label, id) in [
+        ("Copy Path", ID_COPY_PATH),
+        ("Copy Unix Path", ID_COPY_UNIX_PATH),
+        ("Open", ID_OPEN_SELECTED_FILE),
+    ] {
+        let text = wide(label);
+        unsafe { AppendMenuW(menu, 0, usize::from(id), text.as_ptr()) };
+    }
+    unsafe { sync_menu_popup(app, menu) };
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            window,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    match selected as u16 {
+        ID_COPY_PATH | ID_COPY_UNIX_PATH => unsafe {
+            copy_selected_file_path(app, selected as u16 == ID_COPY_UNIX_PATH)
+        },
+        ID_OPEN_SELECTED_FILE => unsafe { open_selected_file(app) },
+        _ => {}
     }
 }
 
@@ -4876,6 +10370,16 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
             continue;
         };
         if id == 0 {
+            continue;
+        }
+        if (RECENT_REPOSITORY_COMMAND_BASE
+            ..RECENT_REPOSITORY_COMMAND_BASE + RECENT_REPOSITORY_COMMAND_COUNT as u16)
+            .contains(&id)
+        {
+            let enabled = app.worker.is_none()
+                && app.refresh_receiver.is_none()
+                && app.diff_receiver.is_none();
+            unsafe { EnableMenuItem(menu, u32::from(id), if enabled { 0 } else { MF_GRAYED }) };
             continue;
         }
         if id >= TOOL_MENU_COMMAND_BASE {
@@ -4901,6 +10405,139 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                 let enabled = app.worker.is_none()
                     && unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } != BST_CHECKED;
                 unsafe { EnableMenuItem(menu, u32::from(id), if enabled { 0 } else { MF_GRAYED }) };
+            } else if matches!(
+                id,
+                ID_RESCAN_ALL
+                    | ID_CREATE_REPOSITORY
+                    | ID_CLONE_REPOSITORY
+                    | ID_DIFF_CONTEXT_LESS
+                    | ID_DIFF_CONTEXT_MORE
+                    | ID_DIFF_WHOLE_FILE
+                    | ID_DIFF_SEARCH_COMMAND
+                    | ID_OPEN_SUBMODULE
+                    | ID_TOGGLE_SUBMODULE
+                    | ID_WORKTREES
+                    | ID_STORY_ASSIGNMENT
+                    | ID_GROUP_BY_STORY
+                    | ID_GROUP_BY_REPOSITORY
+                    | ID_TOGGLE_REPOSITORY_GROUP
+                    | ID_EXPAND_ALL_STORIES
+                    | ID_COLLAPSE_ALL_STORIES
+                    | ID_REPOSITORY_TAB_LEFT
+                    | ID_REPOSITORY_TAB_RIGHT
+                    | ID_SHOW_LAST_ERROR
+            ) {
+                let enabled = match id {
+                    ID_RESCAN_ALL => app.worker.is_none() && app.refresh_receiver.is_none(),
+                    ID_CREATE_REPOSITORY | ID_CLONE_REPOSITORY => {
+                        app.worker.is_none()
+                            && app.repository_receiver.is_none()
+                            && app.refresh_receiver.is_none()
+                            && app.diff_receiver.is_none()
+                    }
+                    ID_CHOOSE_REPOSITORIES | ID_OPEN_RECENT_REPOSITORY => {
+                        app.worker.is_none() && app.repository_receiver.is_none()
+                    }
+                    ID_DIFF_CONTEXT_LESS => {
+                        app.worker.is_none() && app.diff_options.context_lines > 1
+                    }
+                    ID_DIFF_CONTEXT_MORE => {
+                        app.worker.is_none() && app.diff_options.context_lines < 99
+                    }
+                    ID_DIFF_WHOLE_FILE => app.worker.is_none() && app.selected_file.is_some(),
+                    ID_DIFF_SEARCH_COMMAND => app.selected_file.is_some(),
+                    ID_STORY_ASSIGNMENT
+                    | ID_GROUP_BY_STORY
+                    | ID_GROUP_BY_REPOSITORY
+                    | ID_TOGGLE_REPOSITORY_GROUP => {
+                        app.worker.is_none() && app.refresh_receiver.is_none()
+                    }
+                    ID_EXPAND_ALL_STORIES => {
+                        active_tab_groups_can_expand(app)
+                            && app.worker.is_none()
+                            && app.refresh_receiver.is_none()
+                    }
+                    ID_COLLAPSE_ALL_STORIES => {
+                        active_tab_groups_can_collapse(app)
+                            && app.worker.is_none()
+                            && app.refresh_receiver.is_none()
+                    }
+                    ID_SHOW_LAST_ERROR => app.last_diagnostic.is_some(),
+                    ID_OPEN_SUBMODULE => {
+                        app.worker.is_none()
+                            && app
+                                .selected_file
+                                .as_ref()
+                                .and_then(|selection| {
+                                    app.statuses
+                                        .iter()
+                                        .find(|status| status.path == selection.path)
+                                })
+                                .is_some_and(|status| status.is_submodule)
+                    }
+                    ID_TOGGLE_SUBMODULE => {
+                        app.worker.is_none()
+                            && app
+                                .selected_file
+                                .as_ref()
+                                .and_then(|selection| {
+                                    app.statuses
+                                        .iter()
+                                        .find(|status| status.path == selection.path)
+                                })
+                                .is_some_and(|status| status.is_submodule)
+                    }
+                    ID_WORKTREES => app.worker.is_none(),
+                    ID_REPOSITORY_TAB_LEFT => {
+                        app.worker.is_none()
+                            && !app.group_by_story
+                            && !app.group_by_repository
+                            && app.active_repo > 0
+                    }
+                    ID_REPOSITORY_TAB_RIGHT => {
+                        app.worker.is_none()
+                            && !app.group_by_story
+                            && !app.group_by_repository
+                            && app.active_repo + 1 < app.repos.len()
+                    }
+                    _ => true,
+                };
+                unsafe { EnableMenuItem(menu, u32::from(id), if enabled { 0 } else { MF_GRAYED }) };
+                if id == ID_GROUP_BY_STORY {
+                    unsafe {
+                        CheckMenuItem(
+                            menu,
+                            u32::from(id),
+                            if app.group_by_story { MF_CHECKED } else { 0 },
+                        )
+                    };
+                }
+                if id == ID_GROUP_BY_REPOSITORY {
+                    unsafe {
+                        CheckMenuItem(
+                            menu,
+                            u32::from(id),
+                            if app.group_by_repository {
+                                MF_CHECKED
+                            } else {
+                                0
+                            },
+                        )
+                    };
+                }
+                if id == ID_DIFF_WHOLE_FILE {
+                    unsafe {
+                        CheckMenuItem(
+                            menu,
+                            u32::from(id),
+                            if app.diff_options.whole_file {
+                                MF_CHECKED
+                            } else {
+                                0
+                            },
+                        )
+                    };
+                }
             }
             continue;
         }
@@ -4923,6 +10560,7 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
 unsafe fn edit_focused_control(id: u16) {
     const EM_SETSEL: u32 = 0x00b1;
     const EM_UNDO: u32 = 0x00c7;
+    const EM_REDO: u32 = 0x00c8;
     const WM_CUT: u32 = 0x0300;
     const WM_COPY: u32 = 0x0301;
     const WM_PASTE: u32 = 0x0302;
@@ -4933,6 +10571,7 @@ unsafe fn edit_focused_control(id: u16) {
     }
     let (message, wparam, lparam) = match id {
         ID_EDIT_UNDO => (EM_UNDO, 0, 0),
+        ID_EDIT_REDO => (EM_REDO, 0, 0),
         ID_EDIT_CUT => (WM_CUT, 0, 0),
         ID_EDIT_COPY => (WM_COPY, 0, 0),
         ID_EDIT_PASTE => (WM_PASTE, 0, 0),
@@ -4941,6 +10580,98 @@ unsafe fn edit_focused_control(id: u16) {
         _ => return,
     };
     unsafe { SendMessageW(focus, message, wparam, lparam) };
+}
+
+unsafe fn edit_control(window: Handle, id: u16) {
+    const WM_COPY: u32 = 0x0301;
+    const EM_SETSEL: u32 = 0x00b1;
+    let message = match id {
+        ID_EDIT_COPY => WM_COPY,
+        ID_EDIT_SELECT_ALL => EM_SETSEL,
+        _ => return,
+    };
+    unsafe {
+        SetFocus(window);
+        SendMessageW(
+            window,
+            message,
+            0,
+            if id == ID_EDIT_SELECT_ALL { -1 } else { 0 },
+        );
+    }
+}
+
+unsafe fn copy_diff_all(app: &App) {
+    const WM_COPY: u32 = 0x0301;
+    const EM_GETSEL: u32 = 0x00b0;
+    const EM_SETSEL: u32 = 0x00b1;
+    let mut start = 0u32;
+    let mut end = 0u32;
+    unsafe {
+        SetFocus(app.diff_view);
+        SendMessageW(
+            app.diff_view,
+            EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize,
+        );
+        SendMessageW(app.diff_view, EM_SETSEL, 0, -1);
+        SendMessageW(app.diff_view, WM_COPY, 0, 0);
+        SendMessageW(app.diff_view, EM_SETSEL, start as usize, end as isize);
+    }
+}
+
+unsafe fn set_diff_encoding(app: &mut App, id: u16) {
+    let Some(path) = app
+        .selected_file
+        .as_ref()
+        .map(|selection| selection.path.clone())
+    else {
+        set_text(app.status_text, "Select a file first.");
+        return;
+    };
+    let encoding = match id {
+        ID_ENCODING_DEFAULT => None,
+        ID_ENCODING_UTF8 => Some("UTF-8"),
+        ID_ENCODING_WINDOWS_1252 => Some("windows-1252"),
+        ID_ENCODING_WINDOWS_1255 => Some("windows-1255"),
+        ID_ENCODING_SHIFT_JIS => Some("Shift_JIS"),
+        ID_ENCODING_ISO_8859_1 => Some("ISO-8859-1"),
+        _ => return,
+    };
+    if let Some(encoding) = encoding {
+        app.repo_mut()
+            .file_encoding_overrides
+            .insert(path, encoding.to_owned());
+        set_text(
+            app.status_text,
+            &format!("Diff encoding override: {encoding}. Partial edits are disabled."),
+        );
+    } else {
+        app.repo_mut().file_encoding_overrides.remove(&path);
+        set_text(
+            app.status_text,
+            "Using the default diff encoding from Git/config.",
+        );
+    }
+    unsafe { show_selected_diff(app) };
+}
+
+unsafe fn change_diff_context(app: &mut App, more: bool) {
+    let previous = app.diff_options.context_lines;
+    app.diff_options.context_lines = if more {
+        previous.saturating_add(1).min(99)
+    } else {
+        previous.saturating_sub(1).max(1)
+    };
+    if app.diff_options.context_lines == previous {
+        return;
+    }
+    unsafe { show_selected_diff(app) };
+    set_text(
+        app.status_text,
+        &format!("Diff context: {} lines.", app.diff_options.context_lines),
+    );
 }
 
 /// Shows merge-only buttons while a merge or conflict is active; requests a relayout on change.
@@ -5010,8 +10741,18 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
             select_file(app, false);
             change_index(app, true);
         },
+        (ID_TOGGLE_SUBMODULE, BN_CLICKED) => unsafe { toggle_selected_submodule(app) },
         (ID_HISTORY_LIST, LBN_SELCHANGE) => unsafe { select_commit(app) },
-        (ID_BRANCH_LIST, CBN_SELCHANGE) => unsafe { update_actions(app) },
+        (ID_TAB_CONTROLS, BN_CLICKED) => unsafe { show_tab_controls_menu(app) },
+        (ID_EXPAND_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, true) },
+        (ID_COLLAPSE_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, false) },
+        (ID_STORY_DETAILS | ID_STORY_REFRESH, BN_CLICKED) => unsafe {
+            start_story_details_if_needed(app, true)
+        },
+        (ID_BRANCH_LIST, CBN_SELCHANGE) => unsafe {
+            match_selected_tracking_branch(app);
+            update_actions(app);
+        },
         (ID_BRANCH_NAME, EN_CHANGE) => unsafe { update_actions(app) },
         (ID_SWITCH_BRANCH, BN_CLICKED) => unsafe { switch_branch(app) },
         (ID_MERGE_BRANCH, BN_CLICKED) => unsafe { merge_branch(app) },
@@ -5020,6 +10761,11 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         (ID_ABORT_MERGE, BN_CLICKED) => unsafe { abort_merge(app) },
         (ID_DISCARD, BN_CLICKED) => unsafe { discard_changes(app) },
         (ID_SIGN_OFF, BN_CLICKED) => unsafe { sign_off(app) },
+        (ID_CHECK_SPELLING, BN_CLICKED) => unsafe { check_spelling(app) },
+        (ID_COMMIT_MESSAGE, EN_CHANGE) => unsafe {
+            style_commit_message(app);
+            update_actions(app);
+        },
         (ID_REMOTE_LIST, CBN_SELCHANGE) => unsafe { update_actions(app) },
         (ID_FETCH, BN_CLICKED) => unsafe { begin_network_operation(app, NetworkOperation::Fetch) },
         (ID_PULL, BN_CLICKED) => unsafe { begin_network_operation(app, NetworkOperation::Pull) },
@@ -5077,7 +10823,20 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         (ID_OPTIONS, BN_CLICKED) => unsafe { show_options(app) },
         (ID_DIFF_NEXT, BN_CLICKED) => unsafe { navigate_diff_change(app, true) },
         (ID_DIFF_PREVIOUS, BN_CLICKED) => unsafe { navigate_diff_change(app, false) },
+        (ID_DIFF_SEARCH_COMMAND, BN_CLICKED) => unsafe { prompt_diff_search(app) },
+        (ID_DIFF_CONTEXT_LESS, BN_CLICKED) => unsafe { change_diff_context(app, false) },
+        (ID_DIFF_CONTEXT_MORE, BN_CLICKED) => unsafe { change_diff_context(app, true) },
+        (ID_DIFF_WHOLE_FILE, BN_CLICKED) => unsafe { toggle_diff_whole_file(app) },
         (ID_BROWSE_FILES, BN_CLICKED) => unsafe { show_file_browser(app) },
+        (ID_OPEN_REPOSITORY, BN_CLICKED) => unsafe {
+            open_repository(GetParent(app.staged_list), app)
+        },
+        (ID_CHOOSE_REPOSITORIES, BN_CLICKED) => unsafe { start_repository_chooser(app) },
+        (ID_CREATE_REPOSITORY, BN_CLICKED) => unsafe { start_repository_operation(app, false) },
+        (ID_CLONE_REPOSITORY, BN_CLICKED) => unsafe { start_repository_operation(app, true) },
+        (ID_CLOSE_REPOSITORY, BN_CLICKED) => unsafe {
+            close_repository(GetParent(app.staged_list), app)
+        },
         _ => {}
     }
 }
@@ -5103,6 +10862,23 @@ unsafe fn begin_network_operation(app: &mut App, operation: NetworkOperation) {
         set_text(
             app.status_text,
             "A Git network operation is already running.",
+        );
+        return;
+    }
+    if matches!(operation, NetworkOperation::Pull | NetworkOperation::Push) && app.merge_in_progress
+    {
+        set_text(
+            app.status_text,
+            "Finish or abort the merge before Pull or Push.",
+        );
+        return;
+    }
+    if operation == NetworkOperation::Push
+        && unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED
+    {
+        set_text(
+            app.status_text,
+            "Leave Amend mode before Push so the branch tip is unambiguous.",
         );
         return;
     }
@@ -5176,8 +10952,18 @@ unsafe fn begin_network_operation(app: &mut App, operation: NetworkOperation) {
                 }
             }
         })();
+        let cancelled = token.is_cancelled();
         let _ = sender.send(WorkerResult {
-            result,
+            result: result.map_err(|error: io::Error| {
+                if cancelled && error.kind() == io::ErrorKind::Interrupted {
+                    io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Git operation cancelled. Refresh completed before retrying.",
+                    )
+                } else {
+                    error
+                }
+            }),
             refresh: true,
             preview: None,
             completion: None,
@@ -5200,6 +10986,14 @@ unsafe fn show_push_dialog(app: &mut App) {
             app.status_text,
             "A background operation is already running.",
         );
+        return;
+    }
+    if app.merge_in_progress {
+        set_text(app.status_text, "Finish or abort the merge before Push.");
+        return;
+    }
+    if unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED {
+        set_text(app.status_text, "Leave Amend mode before Push.");
         return;
     }
     let parent = unsafe { GetParent(app.staged_list) };
@@ -5512,6 +11306,10 @@ unsafe fn push_prompt(
             return Err(io::Error::last_os_error());
         }
         let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
         if unsafe { IsDialogMessageW(window, message) } != 0 {
             continue;
         }
@@ -5832,6 +11630,10 @@ unsafe fn tag_prompt(parent: Handle, name: &str) -> io::Result<Option<TagPromptV
             return Err(io::Error::last_os_error());
         }
         let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            continue;
+        }
         if unsafe { IsDialogMessageW(window, message) } != 0 {
             continue;
         }
@@ -6230,6 +12032,7 @@ unsafe fn show_options(app: &mut App) {
         options: updated,
         global,
         fonts: updated_fonts,
+        max_recent_repositories,
     } = result;
     unsafe {
         start_local_mutation(
@@ -6237,6 +12040,7 @@ unsafe fn show_options(app: &mut App) {
             LocalMutation::SaveOptions {
                 options: updated,
                 global,
+                max_recent_repositories,
                 fonts: (updated_fonts != fonts).then_some(updated_fonts),
             },
         )
@@ -6262,6 +12066,7 @@ unsafe fn file_browser(parent: Handle, root: &std::path::Path) -> io::Result<()>
         files: Vec::new(),
         visible_files: Vec::new(),
         blame: Vec::new(),
+        blame_repository: None,
         worker: None,
         worker_generation: 0,
         done: false,
@@ -6454,6 +12259,7 @@ unsafe fn file_browser(parent: Handle, root: &std::path::Path) -> io::Result<()>
 
 fn load_browser_files(prompt: &mut BrowserPrompt, committed: bool, window: Handle) {
     let root = prompt.repository.root().to_path_buf();
+    prompt.blame_repository = None;
     let revision = get_text(prompt.revision);
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Loading files...");
@@ -6462,52 +12268,43 @@ fn load_browser_files(prompt: &mut BrowserPrompt, committed: bool, window: Handl
         let result = Repository::open(root).and_then(|repository| {
             if committed {
                 repository
-                    .tree_files(revision.trim())
+                    .tree_entries_with_submodules(revision.trim())
                     .map(|files| {
                         files
                             .into_iter()
                             .map(|file| BrowserFile {
                                 path: file.path.clone(),
+                                repository_path: file.repository_path.clone(),
+                                repository_root: file.repository_root.clone(),
                                 committed: Some(file),
                                 is_submodule: false,
                             })
                             .collect()
                     })
-                    .and_then(|mut files: Vec<BrowserFile>| {
-                        files.extend(
-                            repository
-                                .tree_submodules(revision.trim())?
-                                .into_iter()
-                                .map(|file| BrowserFile {
-                                    path: file.path.clone(),
-                                    committed: Some(file),
-                                    is_submodule: true,
-                                }),
-                        );
-                        files.sort_by(|left, right| left.path.cmp(&right.path));
-                        Ok(files)
+                    .map(|mut files: Vec<BrowserFile>| {
+                        for file in &mut files {
+                            file.is_submodule = file
+                                .committed
+                                .as_ref()
+                                .is_some_and(|entry| entry.is_submodule);
+                        }
+                        files
                     })
             } else {
-                let mut files = repository
-                    .working_tree_files()?
-                    .into_iter()
-                    .map(|path| BrowserFile {
-                        path,
-                        committed: None,
-                        is_submodule: false,
+                repository
+                    .working_tree_files_with_submodules()
+                    .map(|files| {
+                        files
+                            .into_iter()
+                            .map(|file| BrowserFile {
+                                path: file.path,
+                                repository_path: file.repository_path,
+                                repository_root: file.repository_root,
+                                committed: None,
+                                is_submodule: file.is_submodule,
+                            })
+                            .collect()
                     })
-                    .collect::<Vec<_>>();
-                for status in repository.status()? {
-                    if status.is_submodule && !files.iter().any(|file| file.path == status.path) {
-                        files.push(BrowserFile {
-                            path: status.path,
-                            committed: None,
-                            is_submodule: true,
-                        });
-                    }
-                }
-                files.sort_by(|left, right| left.path.cmp(&right.path));
-                Ok(files)
             }
         });
         let _ = sender.send(BrowserWorkerResult::Files {
@@ -6554,6 +12351,7 @@ fn handle_browser_worker(prompt: &mut BrowserPrompt, window: Handle) {
                 prompt.committed = committed;
                 prompt.files = files;
                 prompt.blame.clear();
+                prompt.blame_repository = None;
                 filter_browser_files(prompt);
                 set_text(prompt.preview, "Select a file to preview.");
                 unsafe {
@@ -6640,7 +12438,7 @@ fn show_browser_file(prompt: &mut BrowserPrompt) {
     else {
         return;
     };
-    let root = prompt.repository.root().to_path_buf();
+    let root = file.repository_root.clone();
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Loading preview...");
     let window = unsafe { GetParent(prompt.preview) as usize };
@@ -6654,27 +12452,34 @@ fn show_browser_file(prompt: &mut BrowserPrompt) {
                         entry.commit_id, entry.object_id
                     )
                 });
-                let status = repository.open_submodule(&file.path).and_then(|nested| {
-                    nested.status().map(|statuses| {
-                        if statuses.is_empty() {
-                            "Submodule working tree: clean".to_owned()
-                        } else {
-                            format!(
-                                "Submodule working tree:\n{}",
-                                statuses
-                                    .into_iter()
-                                    .map(|status| format!(
-                                        "{}{}  {}",
-                                        status.index_status,
-                                        status.worktree_status,
-                                        status.path.display()
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            )
-                        }
-                    })
-                });
+                let submodule_path = file
+                    .committed
+                    .as_ref()
+                    .map(|entry| &entry.repository_path)
+                    .unwrap_or(&file.repository_path);
+                let status = repository
+                    .open_submodule(submodule_path)
+                    .and_then(|nested| {
+                        nested.status().map(|statuses| {
+                            if statuses.is_empty() {
+                                "Submodule working tree: clean".to_owned()
+                            } else {
+                                format!(
+                                    "Submodule working tree:\n{}",
+                                    statuses
+                                        .into_iter()
+                                        .map(|status| format!(
+                                            "{}{}  {}",
+                                            status.index_status,
+                                            status.worktree_status,
+                                            status.path.display()
+                                        ))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                )
+                            }
+                        })
+                    });
                 return Ok(match (committed_metadata, status) {
                     (Some(metadata), Ok(status)) => {
                         format!("Submodule '{}'\n{metadata}\n{status}", file.path.display())
@@ -6692,7 +12497,7 @@ fn show_browser_file(prompt: &mut BrowserPrompt) {
             let bytes = if let Some(committed) = file.committed {
                 repository.blob_contents(&committed.object_id)
             } else {
-                repository.working_tree_file_contents(&file.path)
+                repository.working_tree_file_contents(&file.repository_path)
             }?;
             if bytes.contains(&0) {
                 Ok(format!("Binary file: {} bytes", bytes.len()))
@@ -6733,8 +12538,8 @@ fn open_browser_submodule(prompt: &mut BrowserPrompt, window: Handle) {
         set_text(prompt.preview, "Select a submodule first.");
         return;
     };
-    let root = prompt.repository.root().to_path_buf();
-    let path = file.path.clone();
+    let root = file.repository_root.clone();
+    let path = file.repository_path.clone();
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Opening submodule...");
     let window_address = window as usize;
@@ -6767,13 +12572,15 @@ fn show_browser_blame(prompt: &mut BrowserPrompt) {
         );
         return;
     };
-    let root = prompt.repository.root().to_path_buf();
+    let root = committed.repository_root.clone();
+    prompt.blame_repository = Some(root.clone());
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Loading blame...");
     let window = unsafe { GetParent(prompt.preview) as usize };
     thread::spawn(move || {
-        let result = Repository::open(root)
-            .and_then(|repository| repository.blame_file(&committed.commit_id, &committed.path));
+        let result = Repository::open(root).and_then(|repository| {
+            repository.blame_file(&committed.commit_id, &committed.repository_path)
+        });
         let _ = sender.send(BrowserWorkerResult::Blame { generation, result });
         unsafe { PostMessageW(window as Handle, WM_APP_WORKER, 0, 0) };
     });
@@ -6820,7 +12627,14 @@ fn show_browser_blame_parent(prompt: &mut BrowserPrompt) {
         set_text(prompt.preview, "Place the caret on a blame line first.");
         return;
     };
-    match prompt.repository.blame_parent(&line) {
+    let Some(repository_root) = prompt.blame_repository.clone() else {
+        set_text(
+            prompt.preview,
+            "Load a committed file before navigating blame.",
+        );
+        return;
+    };
+    match Repository::open(repository_root).and_then(|repository| repository.blame_parent(&line)) {
         Ok(parent) => {
             prompt.blame = parent.lines;
             set_multiline_text(prompt.preview, &format_blame_lines(&prompt.blame));
@@ -6834,7 +12648,13 @@ fn show_browser_blame_history(prompt: &mut BrowserPrompt) {
         set_text(prompt.preview, "Place the caret on a blame line first.");
         return;
     };
-    let root = prompt.repository.root().to_path_buf();
+    let Some(root) = prompt.blame_repository.clone() else {
+        set_text(
+            prompt.preview,
+            "Load a committed file before showing history.",
+        );
+        return;
+    };
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Loading nearby history...");
     let window = unsafe { GetParent(prompt.preview) as usize };
@@ -6875,7 +12695,13 @@ fn show_browser_commit_detail(prompt: &mut BrowserPrompt) {
         set_text(prompt.preview, "Place the caret on a blame line first.");
         return;
     };
-    let root = prompt.repository.root().to_path_buf();
+    let Some(root) = prompt.blame_repository.clone() else {
+        set_text(
+            prompt.preview,
+            "Load a committed file before showing details.",
+        );
+        return;
+    };
     let (sender, receiver) = mpsc::channel();
     let generation = start_browser_worker(prompt, receiver, "Loading commit detail...");
     let window = unsafe { GetParent(prompt.preview) as usize };
@@ -6942,6 +12768,9 @@ unsafe fn options_prompt(
 ) -> io::Result<Option<OptionsResult>> {
     let prompt = Box::new(RefCell::new(OptionsPrompt {
         prune: null_mut(),
+        match_tracking: null_mut(),
+        restore_tabs: null_mut(),
+        max_recent: null_mut(),
         trust_mtime: null_mut(),
         warn_detached: null_mut(),
         whole_file: null_mut(),
@@ -7026,6 +12855,20 @@ unsafe fn options_prompt(
                 OPTIONS_TRUST_MTIME,
             )
         };
+        state.match_tracking = unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                "Match selected remote branch when creating a branch",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                20,
+                92,
+                500,
+                28,
+                instance,
+                OPTIONS_MATCH_TRACKING,
+            )
+        };
         state.warn_detached = unsafe {
             create_control(
                 window,
@@ -7033,11 +12876,25 @@ unsafe fn options_prompt(
                 "Warn before committing on a detached HEAD",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 20,
-                92,
+                128,
                 500,
                 28,
                 instance,
                 OPTIONS_WARN_DETACHED,
+            )
+        };
+        state.restore_tabs = unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                "Reopen tabs from last session",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                20,
+                164,
+                500,
+                28,
+                instance,
+                OPTIONS_RESTORE_TABS,
             )
         };
         state.whole_file = unsafe {
@@ -7047,7 +12904,7 @@ unsafe fn options_prompt(
                 "Always show the entire file in diffs",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 20,
-                128,
+                200,
                 500,
                 28,
                 instance,
@@ -7061,7 +12918,7 @@ unsafe fn options_prompt(
                 "Diff context lines (0-99)",
                 WS_CHILD | WS_VISIBLE,
                 20,
-                174,
+                246,
                 220,
                 24,
                 instance,
@@ -7075,7 +12932,7 @@ unsafe fn options_prompt(
                 &options.diff_context_lines.to_string(),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                 248,
-                170,
+                242,
                 72,
                 28,
                 instance,
@@ -7096,63 +12953,63 @@ unsafe fn options_prompt(
                 id,
             )
         };
-        state.show_untracked = checkbox("Show untracked files", 210, OPTIONS_SHOW_UNTRACKED);
-        state.autosize = checkbox("Autosize file lists", 244, OPTIONS_AUTOSIZE);
-        state.textconv = checkbox("Enable textconv previews", 278, OPTIONS_TEXTCONV);
+        state.show_untracked = checkbox("Show untracked files", 282, OPTIONS_SHOW_UNTRACKED);
+        state.autosize = checkbox("Autosize file lists", 316, OPTIONS_AUTOSIZE);
+        state.textconv = checkbox("Enable textconv previews", 350, OPTIONS_TEXTCONV);
         for (label, value, y, id, target) in [
             (
                 "User name",
                 options.user_name.clone(),
-                322,
+                394,
                 OPTIONS_USER_NAME,
                 0,
             ),
             (
                 "User email",
                 options.user_email.clone(),
-                356,
+                428,
                 OPTIONS_USER_EMAIL,
                 1,
             ),
             (
                 "GUI merge tool",
                 options.merge_tool.clone(),
-                390,
+                462,
                 OPTIONS_MERGE_TOOL,
                 2,
             ),
             (
                 "Diff options",
                 options.diff_opts.clone(),
-                424,
+                496,
                 OPTIONS_DIFF_OPTS,
                 3,
             ),
             (
                 "Browser command",
                 options.browser_command.clone(),
-                458,
+                530,
                 OPTIONS_BROWSER,
                 4,
             ),
             (
                 "Branch template",
                 options.new_branch_template.clone(),
-                492,
+                564,
                 OPTIONS_BRANCH_TEMPLATE,
                 5,
             ),
             (
                 "Spelling dictionary",
                 options.spelling_dictionary.clone(),
-                526,
+                598,
                 OPTIONS_SPELLING,
                 6,
             ),
             (
                 "Commit width (0-99)",
                 options.commit_message_width.to_string(),
-                560,
+                632,
                 OPTIONS_COMMIT_WIDTH,
                 7,
             ),
@@ -7196,8 +13053,8 @@ unsafe fn options_prompt(
                 _ => state.commit_width = control,
             }
         }
-        state.merge_summary = checkbox("Merge summary", 600, OPTIONS_MERGE_SUMMARY);
-        state.merge_diffstat = checkbox("Merge diffstat", 634, OPTIONS_MERGE_DIFFSTAT);
+        state.merge_summary = checkbox("Merge summary", 672, OPTIONS_MERGE_SUMMARY);
+        state.merge_diffstat = checkbox("Merge diffstat", 706, OPTIONS_MERGE_DIFFSTAT);
         let _verbosity_label = unsafe {
             create_control(
                 window,
@@ -7205,7 +13062,7 @@ unsafe fn options_prompt(
                 "Merge verbosity (1-5)",
                 WS_CHILD | WS_VISIBLE,
                 20,
-                674,
+                746,
                 180,
                 24,
                 instance,
@@ -7219,7 +13076,7 @@ unsafe fn options_prompt(
                 &options.merge_verbosity.to_string(),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                 210,
-                670,
+                742,
                 72,
                 28,
                 instance,
@@ -7228,8 +13085,10 @@ unsafe fn options_prompt(
         };
         for (control, checked) in [
             (state.prune, options.prune_during_fetch),
+            (state.match_tracking, options.match_tracking_branch),
             (state.trust_mtime, options.trust_modification_time),
             (state.warn_detached, options.warn_detached_commit),
+            (state.restore_tabs, options.restore_tabs),
             (state.whole_file, options.diff_whole_file),
             (state.show_untracked, options.show_untracked),
             (state.autosize, options.autosize_file_lists),
@@ -7243,7 +13102,7 @@ unsafe fn options_prompt(
         }
         state.global = checkbox(
             "Edit global defaults (all repositories)",
-            716,
+            788,
             OPTIONS_GLOBAL,
         );
         if state.global_values.is_none() {
@@ -7293,6 +13152,15 @@ unsafe fn options_prompt(
             OPTIONS_DIFF_FONT_SIZE,
         );
         static_text("Sizes: points (6-72), or negative pixels.", 580, 192, 290);
+        static_text("Maximum recent repositories (0-100)", 580, 236, 290);
+        state.max_recent = edit(
+            &read_recent_repository_limit()?.to_string(),
+            580,
+            264,
+            80,
+            OPTIONS_MAX_RECENT,
+        );
+        unsafe { EnableWindow(state.max_recent, i32::from(state.showing_global)) };
         let _save = unsafe {
             create_control(
                 window,
@@ -7300,7 +13168,7 @@ unsafe fn options_prompt(
                 "Save",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 336,
-                760,
+                832,
                 92,
                 30,
                 instance,
@@ -7314,7 +13182,7 @@ unsafe fn options_prompt(
                 "Cancel",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 436,
-                760,
+                832,
                 92,
                 30,
                 instance,
@@ -8456,12 +14324,26 @@ unsafe fn handle_worker_result(app: &mut App) {
             app.worker_token = None;
             app.worker_cancellable = false;
             let success = result.result.is_ok();
+            let interrupted = result
+                .result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted);
             let message = result
                 .result
                 .map_err(|error| error.to_string())
                 .unwrap_or_else(|error| error);
+            if !success && !message.trim().is_empty() {
+                app.last_diagnostic = Some(message.clone());
+            }
             unsafe { update_actions(app) };
             let mut close_citool = false;
+            let mut display_result_message = true;
+            if matches!(&completion, Some(WorkerCompletion::AmendEntryFailed)) && !success {
+                unsafe { SendMessageW(app.amend_check, BM_SETCHECK, 0, 0) };
+                app.new_commit_draft = None;
+                app.amend_draft = false;
+                unsafe { update_commit_label(app) };
+            }
             if success {
                 match completion {
                     Some(WorkerCompletion::Revert(undo)) => {
@@ -8472,6 +14354,7 @@ unsafe fn handle_worker_result(app: &mut App) {
                     }
                     Some(WorkerCompletion::Commit) => {
                         app.citool_committed = true;
+                        app.new_commit_draft = None;
                         set_text(app.commit_message, "");
                         unsafe { SendMessageW(app.amend_check, BM_SETCHECK, 0, 0) };
                         unsafe { update_commit_label(app) };
@@ -8481,28 +14364,75 @@ unsafe fn handle_worker_result(app: &mut App) {
                         apply_app_fonts(app);
                     },
                     Some(WorkerCompletion::Output(output)) => {
-                        let text = wide(&output);
-                        let caption = wide("Database Operation");
-                        unsafe {
-                            MessageBoxW(
-                                GetParent(app.staged_list),
-                                text.as_ptr(),
-                                caption.as_ptr(),
-                                0x0040,
-                            )
-                        };
+                        if let Err(error) =
+                            unsafe { diagnostic_prompt(GetParent(app.staged_list), &output) }
+                        {
+                            set_text(app.status_text, &error.to_string());
+                        }
+                    }
+                    Some(WorkerCompletion::Spelling(original, issues)) => {
+                        display_result_message = false;
+                        let current = get_text(app.commit_message);
+                        if current != original {
+                            set_text(
+                                app.status_text,
+                                "The commit message changed. Run Check Spelling again.",
+                            );
+                        } else {
+                            set_text(
+                                app.status_text,
+                                if issues.is_empty() {
+                                    "No spelling issues found."
+                                } else {
+                                    "Select a spelling suggestion."
+                                },
+                            );
+                            match unsafe { spelling_prompt(GetParent(app.staged_list), issues) } {
+                                Ok(Some((issue, replacement))) => {
+                                    match replace_spelling_issue(&current, &issue, &replacement) {
+                                        Ok(message) => {
+                                            set_multiline_text(app.commit_message, &message);
+                                            unsafe { style_commit_message(app) };
+                                            set_text(
+                                                app.status_text,
+                                                "Applied spelling suggestion; check again to verify.",
+                                            );
+                                        }
+                                        Err(error) => {
+                                            set_text(app.status_text, &error.to_string());
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => set_text(app.status_text, &error.to_string()),
+                            }
+                        }
+                    }
+                    Some(WorkerCompletion::Amend(message, entering)) => {
+                        set_multiline_text(app.commit_message, &message);
+                        unsafe { style_commit_message(app) };
+                        if !entering {
+                            app.new_commit_draft = None;
+                        }
+                    }
+                    Some(WorkerCompletion::AmendEntryFailed) => {}
+                    Some(WorkerCompletion::SubmoduleStatus(path, statuses)) => {
+                        app.expanded_submodules.insert(path, statuses);
+                        unsafe { rebuild_file_lists(app) };
                     }
                     None => {}
                 }
             }
             if success && should_refresh {
                 unsafe { refresh(app) };
+            } else if interrupted {
+                unsafe { refresh(app) };
             }
             if let Some(preview) = preview {
                 unsafe { set_diff_text(app.diff_view, &preview) };
             }
             if !close_citool {
-                if !message.is_empty() {
+                if display_result_message && !message.is_empty() {
                     set_text(app.status_text, &message);
                 }
             } else {
@@ -8528,6 +14458,18 @@ unsafe fn unstage_all(app: &mut App) {
     unsafe { start_local_mutation(app, LocalMutation::UnstageAll) };
 }
 
+unsafe fn check_spelling(app: &mut App) {
+    let message = get_text(app.commit_message);
+    if message.trim().is_empty() {
+        set_text(
+            app.status_text,
+            "Enter a commit message before checking spelling.",
+        );
+        return;
+    }
+    unsafe { start_local_mutation(app, LocalMutation::CheckSpelling(message)) };
+}
+
 unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
     if app.worker.is_some() {
         set_text(
@@ -8536,9 +14478,19 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
         );
         return;
     }
+    let refresh_after = !matches!(
+        &mutation,
+        LocalMutation::CheckSpelling(_) | LocalMutation::LoadSubmoduleStatus(_)
+    );
     let status = match &mutation {
         LocalMutation::Stage(path) => format!("Staging '{}'...", path.display()),
         LocalMutation::Unstage(path) => format!("Unstaging '{}'...", path.display()),
+        LocalMutation::StageSelected(paths) => {
+            format!("Staging {} selected files...", paths.len())
+        }
+        LocalMutation::UnstageSelected(paths) => {
+            format!("Unstaging {} selected files...", paths.len())
+        }
         LocalMutation::StageAll => "Staging all changes...".to_owned(),
         LocalMutation::UnstageAll => "Unstaging all changes...".to_owned(),
         LocalMutation::StageHunk { unstage, .. } | LocalMutation::StageLines { unstage, .. } => {
@@ -8553,6 +14505,9 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
         LocalMutation::UndoRevert(_) => "Undoing last revert...".to_owned(),
         LocalMutation::Discard(path) => {
             format!("Discarding changes to '{}'...", path.display())
+        }
+        LocalMutation::DiscardSelected(paths) => {
+            format!("Discarding changes to {} selected files...", paths.len())
         }
         LocalMutation::Commit { amend, .. } => {
             if *amend {
@@ -8583,8 +14538,15 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
         LocalMutation::DatabaseStatistics => "Reading database statistics...".to_owned(),
         LocalMutation::DatabaseCompress => "Compressing object database...".to_owned(),
         LocalMutation::DatabaseVerify => "Verifying object database...".to_owned(),
+        LocalMutation::CheckSpelling(_) => "Checking commit message spelling...".to_owned(),
+        LocalMutation::PrepareAmend(_) => "Preparing amend message...".to_owned(),
+        LocalMutation::LeaveAmend(_) => "Restoring new-commit draft...".to_owned(),
+        LocalMutation::LoadSubmoduleStatus(path) => {
+            format!("Loading nested changes in '{}'...", path.display())
+        }
     };
     let root = app.repository.root().to_path_buf();
+    let amend_entry = matches!(&mutation, LocalMutation::PrepareAmend(_));
     let (sender, receiver) = mpsc::channel();
     let window = unsafe { GetParent(app.staged_list) as usize };
     thread::spawn(move || {
@@ -8600,6 +14562,18 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                     repository.unstage(&path)?;
                     format!("Unstaged '{}'.", path.display())
                 }
+                LocalMutation::StageSelected(paths) => {
+                    for path in &paths {
+                        repository.stage(path)?;
+                    }
+                    format!("Staged {} selected files.", paths.len())
+                }
+                LocalMutation::UnstageSelected(paths) => {
+                    for path in &paths {
+                        repository.unstage(path)?;
+                    }
+                    format!("Unstaged {} selected files.", paths.len())
+                }
                 LocalMutation::StageAll => {
                     repository.stage_all()?;
                     "Staged all changes.".to_owned()
@@ -8611,10 +14585,17 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                 LocalMutation::StageHunk {
                     path,
                     hunk_index,
+                    expected_patch,
                     unstage,
                     options,
                 } => {
-                    repository.apply_diff_hunk_with_options(&path, hunk_index, unstage, options)?;
+                    repository.apply_diff_hunk_patch_with_options(
+                        &path,
+                        hunk_index,
+                        unstage,
+                        options,
+                        &expected_patch,
+                    )?;
                     if unstage {
                         "Hunk unstaged.".to_owned()
                     } else {
@@ -8638,15 +14619,9 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                 LocalMutation::RevertHunk {
                     path,
                     hunk_index,
-                    untracked,
+                    expected_patch,
                     options,
                 } => {
-                    let diff = if untracked {
-                        repository.untracked_diff_with_options(&path, options)?
-                    } else {
-                        repository.diff_with_options(&path, false, options)?
-                    };
-                    let expected_patch = diff_hunk_patch(&diff, hunk_index)?;
                     let undo = repository.revert_diff_hunk_with_undo(
                         &path,
                         hunk_index,
@@ -8673,6 +14648,12 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                 LocalMutation::Discard(path) => {
                     repository.discard_worktree(&path)?;
                     format!("Discarded unstaged changes to '{}'.", path.display())
+                }
+                LocalMutation::DiscardSelected(paths) => {
+                    for path in &paths {
+                        repository.discard_worktree(path)?;
+                    }
+                    format!("Discarded changes to {} selected files.", paths.len())
                 }
                 LocalMutation::Commit { message, amend } => {
                     let subject = message.trim().lines().next().unwrap_or("commit").to_owned();
@@ -8721,7 +14702,11 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                     options,
                     global,
                     fonts,
+                    max_recent_repositories,
                 } => {
+                    if let Some(limit) = max_recent_repositories {
+                        write_recent_repository_limit(limit)?;
+                    }
                     if global {
                         repository.save_global_gui_behavior_options(&options)?;
                     } else {
@@ -8765,16 +14750,54 @@ unsafe fn start_local_mutation(app: &mut App, mutation: LocalMutation) {
                     }));
                     "Database verification complete.".to_owned()
                 }
+                LocalMutation::CheckSpelling(message) => {
+                    let issues = repository.spellcheck_commit_message(&message)?;
+                    let count = issues.len();
+                    completion = Some(WorkerCompletion::Spelling(message, issues));
+                    if count == 0 {
+                        "No spelling issues found.".to_owned()
+                    } else {
+                        format!("Found {count} possible spelling issue(s).")
+                    }
+                }
+                LocalMutation::PrepareAmend(saved) => {
+                    let message = repository.last_commit_message()?;
+                    if message.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "Amend requires a previous commit.",
+                        ));
+                    }
+                    completion = Some(WorkerCompletion::Amend(message, true));
+                    let _ = saved;
+                    "Loaded the previous commit message for amend.".to_owned()
+                }
+                LocalMutation::LeaveAmend(saved) => {
+                    let message = repository
+                        .prepared_commit_message_after_amend(&saved)?
+                        .unwrap_or(saved);
+                    completion = Some(WorkerCompletion::Amend(message, false));
+                    "Restored the new-commit draft.".to_owned()
+                }
+                LocalMutation::LoadSubmoduleStatus(path) => {
+                    let nested = repository.open_submodule(&path)?;
+                    let statuses = nested.status()?;
+                    completion = Some(WorkerCompletion::SubmoduleStatus(path, statuses));
+                    "Loaded nested submodule changes.".to_owned()
+                }
             };
             Ok((message, completion))
         })();
         let (result, completion) = match result {
             Ok((message, completion)) => (Ok(message), completion),
-            Err(error) => (Err(error), None),
+            Err(error) => (
+                Err(error),
+                amend_entry.then_some(WorkerCompletion::AmendEntryFailed),
+            ),
         };
         let _ = sender.send(WorkerResult {
             result,
-            refresh: true,
+            refresh: refresh_after,
             preview: None,
             completion,
         });
@@ -8804,7 +14827,7 @@ unsafe fn start_local_branch_operation(app: &mut App, operation: LocalBranchOper
             format!("Checking out '{revision}' in detached HEAD...")
         }
         LocalBranchOperation::Merge(branch) => format!("Merging '{branch}'..."),
-        LocalBranchOperation::Create(branch) => format!("Creating '{branch}'..."),
+        LocalBranchOperation::Create { name, .. } => format!("Creating '{name}'..."),
         LocalBranchOperation::Delete(branch) => format!("Deleting '{branch}'..."),
     };
     let root = app.repository.root().to_path_buf();
@@ -8819,8 +14842,8 @@ unsafe fn start_local_branch_operation(app: &mut App, operation: LocalBranchOper
                     Ok(format!("Switched to '{branch}'."))
                 }
                 LocalBranchOperation::CheckoutTracking(branch) => {
-                    repository.checkout_remote_tracking_branch(&branch)?;
-                    Ok(format!("Checked out '{branch}' in detached HEAD."))
+                    let local = repository.checkout_remote_tracking_branch_as_local(&branch)?;
+                    Ok(format!("Created or switched to local branch '{local}'."))
                 }
                 LocalBranchOperation::CheckoutDetached(revision) => {
                     repository.checkout_revision_detached(&revision)?;
@@ -8832,9 +14855,12 @@ unsafe fn start_local_branch_operation(app: &mut App, operation: LocalBranchOper
                         Ok("Merge conflicts: resolve, commit, or Abort Merge.".to_owned())
                     }
                 },
-                LocalBranchOperation::Create(branch) => {
-                    repository.create_and_switch_branch(&branch)?;
-                    Ok(format!("Created and switched to '{branch}'."))
+                LocalBranchOperation::Create {
+                    name,
+                    tracking_start,
+                } => {
+                    repository.create_and_switch_branch_from(&name, tracking_start.as_deref())?;
+                    Ok(format!("Created and switched to '{name}'."))
                 }
                 LocalBranchOperation::Delete(branch) => {
                     repository.delete_branch(&branch)?;
@@ -8883,7 +14909,15 @@ unsafe fn show_checkout_revision(app: &mut App) {
         );
         return;
     }
-    let choices = checkout_revision_choices(&app.branches, &app.remote_branches, &app.tags);
+    let mut choices = checkout_revision_choices(&app.branches, &app.remote_branches, &app.tags);
+    for choice in &mut choices {
+        if let Ok(summary) = app.repository.revision_summary(&choice.reference) {
+            choice.label = format!(
+                "{}  —  {}  —  {} · {} · {}",
+                choice.label, summary.subject, summary.author, summary.date, summary.short_hash
+            );
+        }
+    }
     let parent = unsafe { GetParent(app.branch_list) };
     let value = match unsafe { checkout_prompt(parent, choices) } {
         Ok(Some(value)) => value,
@@ -8948,6 +14982,16 @@ unsafe fn merge_branch(app: &mut App) {
 }
 
 unsafe fn create_branch(app: &mut App) {
+    let selected = unsafe { SendMessageW(app.branch_list, CB_GETCURSEL, 0, 0) };
+    let tracking_start = selected_branch(app, selected)
+        .filter(|(_, local)| !local)
+        .and_then(|(branch, _)| {
+            app.repository
+                .match_tracking_branch()
+                .ok()
+                .filter(|v| *v)
+                .map(|_| branch)
+        });
     let length = unsafe { GetWindowTextLengthW(app.branch_name) };
     if length <= 0 {
         let parent = unsafe { GetParent(app.branch_list) };
@@ -8966,7 +15010,15 @@ unsafe fn create_branch(app: &mut App) {
             set_text(app.status_text, "Enter a branch name.");
             return;
         }
-        unsafe { start_local_branch_operation(app, LocalBranchOperation::Create(name)) };
+        unsafe {
+            start_local_branch_operation(
+                app,
+                LocalBranchOperation::Create {
+                    name,
+                    tracking_start,
+                },
+            )
+        };
         return;
     }
 
@@ -8974,7 +15026,15 @@ unsafe fn create_branch(app: &mut App) {
     let copied =
         unsafe { GetWindowTextW(app.branch_name, buffer.as_mut_ptr(), buffer.len() as i32) };
     let name = String::from_utf16_lossy(&buffer[..copied.max(0) as usize]);
-    unsafe { start_local_branch_operation(app, LocalBranchOperation::Create(name)) };
+    unsafe {
+        start_local_branch_operation(
+            app,
+            LocalBranchOperation::Create {
+                name,
+                tracking_start,
+            },
+        )
+    };
 }
 
 unsafe fn delete_branch(app: &mut App) {
@@ -9094,6 +15154,26 @@ fn selected_branch_choice(
         })
 }
 
+fn tracking_branch_name(tracking_ref: &str) -> Option<&str> {
+    tracking_ref
+        .strip_prefix("refs/remotes/")?
+        .split_once('/')
+        .map(|(_, branch)| branch)
+        .filter(|branch| !branch.is_empty())
+}
+
+unsafe fn match_selected_tracking_branch(app: &App) {
+    if !app.repository.match_tracking_branch().unwrap_or(false) {
+        return;
+    }
+    let selected = unsafe { SendMessageW(app.branch_list, CB_GETCURSEL, 0, 0) };
+    if let Some((branch, false)) = selected_branch(app, selected)
+        && let Some(name) = tracking_branch_name(&branch)
+    {
+        set_text(app.branch_name, name);
+    }
+}
+
 unsafe fn abort_merge(app: &mut App) {
     let prompt = wide(&format!(
         "Abort the merge on '{}'? This discards conflict-resolution work.",
@@ -9120,6 +15200,56 @@ unsafe fn refresh(app: &mut App) {
     unsafe { refresh_state(app, true) };
 }
 
+unsafe fn refresh_all(app: &mut App) {
+    if app.refresh_receiver.is_some() {
+        app.refresh_generation = app.refresh_generation.wrapping_add(1);
+    }
+    let generation = app.refresh_generation.wrapping_add(1);
+    app.refresh_generation = generation;
+    let active_repo = app.active_repo;
+    let mut repository_indices = vec![active_repo];
+    repository_indices.extend((0..app.repos.len()).filter(|index| *index != active_repo));
+    let repositories = repository_indices
+        .iter()
+        .map(|index| {
+            (
+                *index,
+                app.repos[*index].repository.clone(),
+                app.repos[*index].story_override.clone(),
+                app.repos[*index].amend_draft,
+            )
+        })
+        .collect::<Vec<_>>();
+    let (sender, receiver) = mpsc::channel();
+    let window = unsafe { GetParent(app.staged_list) as usize };
+    for (repository_index, repository, story_override, amend) in repositories {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let result = load_refresh_data(&repository, story_override, amend, true);
+            if sender
+                .send(RefreshResult {
+                    generation,
+                    repository_index,
+                    include_history: true,
+                    result,
+                })
+                .is_ok()
+            {
+                unsafe { PostMessageW(window as Handle, WM_APP_REFRESH, generation as usize, 0) };
+            }
+        });
+    }
+    drop(sender);
+    app.refresh_pending = app.repos.len();
+    app.refresh_total = app.repos.len();
+    app.refresh_receiver = Some(receiver);
+    set_text(
+        app.status_text,
+        &format!("Scanning repositories 0/{}...", app.repos.len()),
+    );
+    unsafe { update_actions(app) };
+}
+
 unsafe fn refresh_state(app: &mut App, include_history: bool) {
     if app.refresh_receiver.is_some() {
         app.refresh_generation = app.refresh_generation.wrapping_add(1);
@@ -9127,35 +15257,129 @@ unsafe fn refresh_state(app: &mut App, include_history: bool) {
     let generation = app.refresh_generation.wrapping_add(1);
     app.refresh_generation = generation;
     let repository = app.repository.clone();
+    let story_override = app.story_override.clone();
+    let amend = app.amend_draft
+        || unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    let repository_index = app.active_repo;
     let (sender, receiver) = mpsc::channel();
     let window = unsafe { GetParent(app.staged_list) as usize };
     thread::spawn(move || {
-        let result = (|| {
-            let snapshot = repository.snapshot_for_gui()?;
-            let branches = repository.branches()?;
-            let remotes = repository.remotes()?;
-            let remote_branches = repository.remote_tracking_branches()?;
-            let commits = include_history
-                .then(|| repository.recent_commits(30))
-                .transpose()?;
-            Ok(RefreshData {
-                snapshot,
-                branches,
-                remotes,
-                remote_branches,
-                commits,
-            })
-        })();
+        let result = load_refresh_data(&repository, story_override, amend, include_history);
         let _ = sender.send(RefreshResult {
             generation,
+            repository_index,
             include_history,
             result,
         });
         unsafe { PostMessageW(window as Handle, WM_APP_REFRESH, generation as usize, 0) };
     });
+    app.refresh_pending = 1;
+    app.refresh_total = 1;
     app.refresh_receiver = Some(receiver);
     set_text(app.status_text, "Scanning repository...");
     unsafe { update_actions(app) };
+}
+
+fn load_refresh_data(
+    repository: &Repository,
+    story_override: Option<String>,
+    amend: bool,
+    include_history: bool,
+) -> io::Result<RefreshData> {
+    let (snapshot, refs, remotes, commits, comment_prefix, amend_metadata, gui_options, tags) =
+        std::thread::scope(|scope| {
+            let snapshot = scope.spawn(|| {
+                if amend {
+                    repository.amend_snapshot_for_gui()
+                } else {
+                    repository.snapshot_for_gui()
+                }
+            });
+            let refs = scope.spawn(|| repository.branches_and_remote_tracking());
+            let remotes = scope.spawn(|| repository.remotes());
+            let commits = include_history.then(|| scope.spawn(|| repository.recent_commits(30)));
+            let comment_prefix = scope.spawn(|| repository.commit_comment_prefix());
+            let amend_metadata = amend.then(|| scope.spawn(|| repository.last_commit_metadata()));
+            let gui_options = scope.spawn(|| {
+                repository
+                    .gui_behavior_options()
+                    .map_err(|error| error.to_string())
+            });
+            let tags = scope.spawn(|| repository.tags().map_err(|error| error.to_string()));
+            (
+                snapshot.join().expect("snapshot refresh worker panicked"),
+                refs.join().expect("ref refresh worker panicked"),
+                remotes.join().expect("remote refresh worker panicked"),
+                commits.map(|worker| worker.join().expect("history refresh worker panicked")),
+                comment_prefix
+                    .join()
+                    .expect("comment-prefix refresh worker panicked"),
+                amend_metadata.map(|worker| worker.join().expect("amend metadata worker panicked")),
+                gui_options.join().expect("GUI options worker panicked"),
+                tags.join().expect("tag refresh worker panicked"),
+            )
+        });
+    let snapshot = snapshot?;
+    let (branches, remote_branches) = refs?;
+    let remotes = remotes?;
+    let commits = commits.transpose()?;
+    let comment_prefix = comment_prefix?;
+    let amend_metadata = amend_metadata.transpose()?.flatten();
+    let has_story = story_override.is_some() || story_id_from_branch(&snapshot.head).is_some();
+    let ado_organization = if has_story {
+        repository
+            .ado_organization()
+            .and_then(|remote| match remote {
+                Some(organization) => Ok(Some(organization)),
+                None => read_default_ado_organization(),
+            })
+            .map_err(|error| error.to_string())
+    } else {
+        repository
+            .ado_organization()
+            .map_err(|error| error.to_string())
+    };
+    Ok(RefreshData {
+        snapshot,
+        branches,
+        remotes,
+        remote_branches,
+        commits,
+        comment_prefix,
+        amend_metadata,
+        gui_options,
+        tags,
+        ado_organization,
+    })
+}
+
+fn apply_refresh_data_to_repository(
+    repo: &mut Win32RepoState,
+    include_history: bool,
+    data: RefreshData,
+) {
+    repo.branches = data.branches;
+    repo.remote_branches = data.remote_branches;
+    repo.remotes = data.remotes;
+    repo.current_head = data.snapshot.head;
+    repo.statuses = data.snapshot.statuses;
+    repo.merge_in_progress = data.snapshot.merge_in_progress;
+    repo.upstream = data.snapshot.upstream;
+    repo.comment_prefix = data.comment_prefix;
+    repo.amend_metadata = data.amend_metadata;
+    if let Ok(tags) = data.tags {
+        repo.tags = tags;
+    }
+    update_story_identity(repo, data.ado_organization);
+    if include_history {
+        repo.commits = data.commits.unwrap_or_default();
+    }
+    if repo.merge_in_progress {
+        if let Some(draft) = repo.new_commit_draft.take() {
+            repo.commit_draft = draft;
+        }
+        repo.amend_draft = false;
+    }
 }
 
 unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: RefreshData) {
@@ -9168,6 +15392,11 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
         remotes,
         remote_branches,
         commits,
+        comment_prefix,
+        amend_metadata,
+        gui_options,
+        tags,
+        ado_organization,
     } = data;
     {
         let selected_remote = selected_remote(app);
@@ -9175,21 +15404,48 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
         let statuses = snapshot.statuses;
         let merge_in_progress = snapshot.merge_in_progress;
         let merge_message = snapshot.merge_message;
+        let entered_merge = merge_in_progress && !app.merge_in_progress;
         app.upstream = snapshot.upstream;
         app.branches = branches;
         app.remote_branches = remote_branches;
         app.current_head = head.clone();
         app.merge_in_progress = merge_in_progress;
         app.remotes = remotes;
+        app.comment_prefix = comment_prefix;
+        app.amend_metadata = amend_metadata;
         app.statuses = statuses;
+        update_story_identity(app.repo_mut(), ado_organization);
+        unsafe { update_story_controls(app) };
+        unsafe { relayout(app) };
+        unsafe { rebuild_repository_tabs(app) };
+        let active_submodules = app
+            .statuses
+            .iter()
+            .filter(|status| status.is_submodule)
+            .map(|status| status.path.clone())
+            .collect::<std::collections::HashSet<_>>();
+        app.expanded_submodules
+            .retain(|path, _| active_submodules.contains(path));
+        if entered_merge {
+            if let Some(draft) = app.new_commit_draft.take() {
+                set_multiline_text(app.commit_message, &draft);
+                app.commit_draft = draft;
+                unsafe { style_commit_message(app) };
+            }
+            app.amend_draft = false;
+            unsafe { SendMessageW(app.amend_check, BM_SETCHECK, 0, 0) };
+        }
         if merge_in_progress
             && let Some(message) = merge_message
             && unsafe { GetWindowTextLengthW(app.commit_message) } == 0
         {
             set_multiline_text(app.commit_message, &message);
+            unsafe { style_commit_message(app) };
         }
         app.staged_indices.clear();
         app.unstaged_indices.clear();
+        app.staged_nested_rows.clear();
+        app.unstaged_nested_rows.clear();
         app.selected_file = None;
         unsafe {
             SendMessageW(app.staged_list, LB_RESETCONTENT, 0, 0);
@@ -9219,6 +15475,7 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
         if let Some(index) = selected_branch {
             unsafe { SendMessageW(app.branch_list, CB_SETCURSEL, index, 0) };
         }
+        set_text(unsafe { control_by_id(app, ID_BRANCH_VALUE) }, &head);
         let mut selected_remote_index = None;
         for (index, remote) in app.remotes.iter().enumerate() {
             let label = wide(remote);
@@ -9231,8 +15488,10 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
         if let Some(index) = remote_index {
             unsafe { SendMessageW(app.remote_list(), CB_SETCURSEL, index, 0) };
         }
-        let options_error = match app.repository.gui_behavior_options() {
+        let options_error = match gui_options {
             Ok(options) => {
+                app.commit_message_columns = options.commit_message_width;
+                app.autosize_file_lists = options.autosize_file_lists;
                 app.diff_options = DiffOptions {
                     context_lines: options.diff_context_lines,
                     whole_file: options.diff_whole_file,
@@ -9255,53 +15514,66 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
                 SendMessageW(control_by_id(app, ID_PRUNE), BM_SETCHECK, 0, 0);
             }
         }
-        let tag_error = unsafe { refresh_tags(app) };
+        let selected_tag = selected_tag(app);
+        unsafe { SendMessageW(app.tag_list(), CB_RESETCONTENT, 0, 0) };
+        let tag_error = match tags {
+            Ok(tags) => {
+                app.tags = tags;
+                let selected_index = app
+                    .tags
+                    .iter()
+                    .position(|tag| selected_tag.as_deref() == Some(tag));
+                for tag in &app.tags {
+                    let label = wide(tag);
+                    unsafe {
+                        SendMessageW(app.tag_list(), CB_ADDSTRING, 0, label.as_ptr() as isize)
+                    };
+                }
+                if let Some(index) = selected_index {
+                    unsafe { SendMessageW(app.tag_list(), CB_SETCURSEL, index, 0) };
+                }
+                None
+            }
+            Err(error) => {
+                app.tags.clear();
+                Some(error)
+            }
+        };
         let tool_error = unsafe { refresh_tools(app) };
-        for (index, status) in app.statuses.iter().enumerate() {
-            if status.is_staged() {
-                app.staged_indices.push(index);
-                let label = wide(&format!(
-                    "{} {}  {}",
-                    file_status_glyph(status, true),
-                    status.index_status,
-                    status.path.display()
-                ));
-                unsafe { SendMessageW(app.staged_list, LB_ADDSTRING, 0, label.as_ptr() as isize) };
-            }
-            if status.is_unstaged() {
-                app.unstaged_indices.push(index);
-                let label = wide(&format!(
-                    "{} {}  {}",
-                    file_status_glyph(status, false),
-                    if status.index_status == '?' {
-                        '?'
-                    } else {
-                        status.worktree_status
-                    },
-                    status.path.display()
-                ));
-                unsafe {
-                    SendMessageW(app.unstaged_list, LB_ADDSTRING, 0, label.as_ptr() as isize)
-                };
-            }
-        }
+        unsafe { rebuild_file_lists(app) };
         set_text(app.staged_label, staged_label);
         set_text(app.unstaged_label, unstaged_label);
         if include_history {
             app.commits = commits.unwrap_or_default();
             unsafe { SendMessageW(app.history_list, LB_RESETCONTENT, 0, 0) };
+            let mut history_extent = 0;
             for commit in &app.commits {
-                let label = wide(&format!(
+                let display = format!(
                     "{} {} {} ({})",
                     commit.short_hash, commit.date, commit.subject, commit.author
-                ));
+                );
+                let label = wide(&display);
+                if let Some(fonts) = app.fonts.as_ref() {
+                    history_extent = history_extent.max(
+                        unsafe { measure_text_width(app.history_list, fonts.ui, &display) } + 8,
+                    );
+                }
                 unsafe { SendMessageW(app.history_list, LB_ADDSTRING, 0, label.as_ptr() as isize) };
+            }
+            unsafe {
+                SendMessageW(
+                    app.history_list,
+                    LB_SETHORIZONTALEXTENT,
+                    history_extent.max(1) as usize,
+                    0,
+                );
             }
             set_text(
                 app.history_label,
                 &format!("Recent Commits ({})", app.commits.len()),
             );
         }
+        unsafe { update_commit_label(app) };
         if let Some(error) = tag_error.or(tool_error).or(options_error) {
             set_text(app.status_text, &error);
         } else {
@@ -9324,8 +15596,14 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
                 app.status_text,
                 &format!(
                     "{head} | {upstream} | {} staged, {} unstaged | {} tags",
-                    app.staged_indices.len(),
-                    app.unstaged_indices.len(),
+                    app.statuses
+                        .iter()
+                        .filter(|status| status.is_staged())
+                        .count(),
+                    app.statuses
+                        .iter()
+                        .filter(|status| status.is_unstaged())
+                        .count(),
                     app.tags.len()
                 ),
             );
@@ -9338,6 +15616,14 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
                 app.diff_view,
                 "Select a staged or unstaged file to view its diff.",
             );
+        }
+        if previous_selection.is_none() {
+            set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
+            set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
+            set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
+            unsafe {
+                InvalidateRect(control_by_id(app, ID_DIFF_MAP), null(), 1);
+            }
         }
         if let Some(previous) = previous_selection {
             let (list, indices) = if previous.staged {
@@ -9354,15 +15640,341 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
                     SendMessageW(list, LB_SETCURSEL, row, 0);
                 }
                 app.selected_file = Some(previous);
+                app.diff_restore_position = previous_diff_position;
                 unsafe { show_selected_diff(app) };
-                if let Some(position) = previous_diff_position {
-                    unsafe { restore_diff_view_position(app.diff_view, position) };
-                }
                 unsafe { update_actions(app) };
             }
         }
+        unsafe { style_commit_message(app) };
+    }
+    unsafe { start_story_details_if_needed(app, false) };
+    unsafe { request_deferred_repaint(GetParent(app.staged_list)) };
+}
+
+unsafe fn start_story_details_if_needed(app: &mut App, force: bool) {
+    if app.story_receiver.is_some() {
+        if force {
+            set_text(app.status_text, "Wait for the current ADO story lookup.");
+        }
+        return;
+    }
+    if force {
+        app.show_story_details_after_load = true;
+    }
+    let repository_index = app.active_repo;
+    let (story_id, organization) = {
+        let repo = &app.repos[repository_index];
+        if matches!(repo.story_details, Win32StoryDetailsState::Loading) {
+            return;
+        }
+        if !force && !matches!(repo.story_details, Win32StoryDetailsState::Idle) {
+            return;
+        }
+        (repo.story_id.clone(), repo.ado_organization.clone())
+    };
+    let (Some(story_id), Some(organization)) = (story_id, organization) else {
+        let error = match &app.repos[repository_index].story_details {
+            Win32StoryDetailsState::Error(error) => error.clone(),
+            _ if app.repos[repository_index].story_id.is_none() => {
+            "Story details require a branch such as t/12345 or story/12345."
+                .to_owned()
+            }
+            _ => {
+            "Story details require an Azure DevOps remote or a configured Azure CLI organization."
+                .to_owned()
+            }
+        };
+        app.repos[repository_index].story_details = Win32StoryDetailsState::Error(error.clone());
+        if force {
+            let parent = unsafe { GetParent(app.staged_list) };
+            let caption = wide("ADO Story Details");
+            let message = wide(&error);
+            unsafe { MessageBoxW(parent, message.as_ptr(), caption.as_ptr(), 0x0000_0010) };
+            app.show_story_details_after_load = false;
+        }
+        return;
+    };
+    let generation = app.story_generation.wrapping_add(1);
+    app.story_generation = generation;
+    app.repos[repository_index].story_details = Win32StoryDetailsState::Loading;
+    unsafe { update_story_controls(app) };
+    unsafe { relayout(app) };
+    let (sender, receiver) = mpsc::channel();
+    app.story_receiver = Some(receiver);
+    let window = unsafe { GetParent(app.staged_list) as usize };
+    let story_key = story_id.clone();
+    let organization_key = organization.clone();
+    thread::spawn(move || {
+        let result = fetch_story_details(&story_key, &organization_key);
+        let _ = sender.send(StoryWorkerResult {
+            generation,
+            repository_index,
+            story_id: story_key,
+            organization: organization_key,
+            result,
+        });
+        unsafe { PostMessageW(window as Handle, WM_APP_STORY, generation as usize, 0) };
+    });
+}
+
+fn is_valid_story_id(story_id: &str) -> bool {
+    !story_id.is_empty()
+        && !story_id.starts_with('0')
+        && story_id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+unsafe fn assign_story_to_active_repository(app: &mut App) {
+    let parent = unsafe { GetParent(app.staged_list) };
+    let current = app
+        .story_override
+        .clone()
+        .unwrap_or_else(|| story_id_from_branch(&app.current_head).unwrap_or_default());
+    let result = unsafe {
+        named_value_prompt(
+            parent,
+            Vec::new(),
+            "Story Assignment",
+            &format!(
+                "Story number for {} (blank = detect from branch). Current: {}",
+                app.repository
+                    .root()
+                    .file_name()
+                    .unwrap_or(app.repository.root().as_os_str())
+                    .to_string_lossy(),
+                if current.is_empty() {
+                    "automatic"
+                } else {
+                    &current
+                }
+            ),
+            "Save",
+        )
+    };
+    let Some((_, value)) = result.unwrap_or_else(|error| {
+        set_text(app.status_text, &error.to_string());
+        None
+    }) else {
+        return;
+    };
+    let story_override = value.trim();
+    if !story_override.is_empty() && !is_valid_story_id(story_override) {
+        set_text(
+            app.status_text,
+            "Enter a positive story ID without leading zeroes.",
+        );
+        return;
+    }
+    app.story_override = (!story_override.is_empty()).then(|| story_override.to_owned());
+    app.story_id = app
+        .story_override
+        .clone()
+        .or_else(|| story_id_from_branch(&app.current_head));
+    app.story_details = Win32StoryDetailsState::Idle;
+    app.story_generation = app.story_generation.wrapping_add(1);
+    app.story_receiver = None;
+    sort_repository_tabs(app);
+    unsafe { rebuild_repository_tabs(app) };
+    persist_win32_session(app);
+    // Manual assignments may introduce the first story on a GitHub/non-ADO remote.
+    // Refresh asynchronously so the fallback Azure CLI organization is resolved
+    // before the story worker starts.
+    unsafe { refresh(app) };
+}
+
+unsafe fn toggle_story_grouping(app: &mut App) {
+    app.group_by_story = !app.group_by_story;
+    if app.group_by_story {
+        app.group_by_repository = false;
+        sort_repository_tabs(app);
+    } else {
+        restore_repository_tab_order(app);
+    }
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    set_text(
+        app.status_text,
+        if app.group_by_story {
+            "Tabs grouped and ordered by story."
+        } else {
+            "Story grouping disabled; tab order restored."
+        },
+    );
+}
+
+unsafe fn toggle_active_story_group(app: &mut App) {
+    let Some(story) = effective_story_id(app.repo()) else {
+        set_text(app.status_text, "Select a tab assigned to a story first.");
+        return;
+    };
+    if !app.collapsed_stories.remove(&story) {
+        app.collapsed_stories.insert(story.clone());
+    }
+    sort_repository_tabs(app);
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    let status = if app.collapsed_stories.contains(&story) {
+        format!("Collapsed story {story}.")
+    } else {
+        format!("Expanded story {story}.")
+    };
+    set_text(app.status_text, &status);
+}
+
+fn story_ids(repos: &[Win32RepoState]) -> std::collections::HashSet<String> {
+    repos.iter().filter_map(effective_story_id).collect()
+}
+
+unsafe fn toggle_active_repository_group(app: &mut App) {
+    let common = app.repository.common_dir().to_path_buf();
+    if !app.collapsed_repositories.remove(&common) {
+        app.collapsed_repositories.insert(common.clone());
+    }
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    set_text(
+        app.status_text,
+        if app.collapsed_repositories.contains(&common) {
+            "Collapsed linked repository group."
+        } else {
+            "Expanded linked repository group."
+        },
+    );
+}
+
+unsafe fn set_all_tab_groups(app: &mut App, expanded: bool) {
+    if !app.group_by_story && !app.group_by_repository {
+        set_text(
+            app.status_text,
+            "Enable repository or story grouping first.",
+        );
+        return;
+    }
+    if app.group_by_story {
+        if expanded {
+            app.collapsed_stories.clear();
+        } else {
+            app.collapsed_stories = story_ids(&app.repos);
+        }
+    } else if expanded {
+        app.collapsed_repositories.clear();
+    } else {
+        app.collapsed_repositories = app
+            .repos
+            .iter()
+            .map(|repo| repo.repository.common_dir().to_path_buf())
+            .collect();
+    }
+    unsafe { rebuild_repository_tabs(app) };
+    unsafe { update_actions(app) };
+    persist_win32_session(app);
+    set_text(
+        app.status_text,
+        if expanded {
+            "Expanded all tab groups."
+        } else {
+            "Collapsed all tab groups."
+        },
+    );
+}
+
+fn active_tab_groups_can_expand(app: &App) -> bool {
+    if app.group_by_story {
+        !app.collapsed_stories.is_empty()
+    } else if app.group_by_repository {
+        !app.collapsed_repositories.is_empty()
+    } else {
+        false
     }
 }
+
+fn active_tab_groups_can_collapse(app: &App) -> bool {
+    if app.group_by_story {
+        let mut counts = std::collections::HashMap::new();
+        for story in app.repos.iter().filter_map(effective_story_id) {
+            *counts.entry(story).or_insert(0usize) += 1;
+        }
+        counts
+            .iter()
+            .any(|(story, count)| *count > 1 && !app.collapsed_stories.contains(story))
+    } else if app.group_by_repository {
+        let mut counts = std::collections::HashMap::new();
+        for common in app
+            .repos
+            .iter()
+            .map(|repo| repo.repository.common_dir().to_path_buf())
+        {
+            *counts.entry(common).or_insert(0usize) += 1;
+        }
+        counts
+            .iter()
+            .any(|(common, count)| *count > 1 && !app.collapsed_repositories.contains(common))
+    } else {
+        false
+    }
+}
+
+unsafe fn handle_story_result(app: &mut App) {
+    let Some(receiver) = app.story_receiver.as_ref() else {
+        return;
+    };
+    let completed = match receiver.try_recv() {
+        Ok(completed) => completed,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            app.story_receiver = None;
+            if app.show_story_details_after_load {
+                let parent = unsafe { GetParent(app.staged_list) };
+                let message = wide("ADO story details worker disconnected.");
+                let caption = wide("ADO Story Details");
+                unsafe { MessageBoxW(parent, message.as_ptr(), caption.as_ptr(), 0x0000_0010) };
+                app.show_story_details_after_load = false;
+            }
+            return;
+        }
+    };
+    app.story_receiver = None;
+    if completed.generation != app.story_generation {
+        return;
+    }
+    let Some(repo) = app.repos.get_mut(completed.repository_index) else {
+        return;
+    };
+    if repo.story_id.as_deref() != Some(completed.story_id.as_str())
+        || repo.ado_organization.as_deref() != Some(completed.organization.as_str())
+    {
+        return;
+    }
+    let mut dialog = None;
+    match completed.result {
+        Ok(details) => {
+            if completed.repository_index == app.active_repo && app.show_story_details_after_load {
+                dialog = Some((story_details_message(&details), 0x0000_0040));
+            }
+            repo.story_details = Win32StoryDetailsState::Ready(details);
+        }
+        Err(error) => {
+            if completed.repository_index == app.active_repo && app.show_story_details_after_load {
+                dialog = Some((error.clone(), 0x0000_0010));
+            }
+            repo.story_details = Win32StoryDetailsState::Error(error);
+        }
+    }
+    if let Some((message, kind)) = dialog {
+        let parent = unsafe { GetParent(app.staged_list) };
+        let caption = wide("ADO Story Details");
+        let message = wide(&message);
+        unsafe { MessageBoxW(parent, message.as_ptr(), caption.as_ptr(), kind) };
+        app.show_story_details_after_load = false;
+    }
+    if completed.repository_index == app.active_repo {
+        unsafe { update_story_controls(app) };
+        unsafe { relayout(app) };
+    }
+}
+
 unsafe fn handle_refresh_result(app: &mut App) {
     let Some(receiver) = app.refresh_receiver.as_ref() else {
         return;
@@ -9371,25 +15983,126 @@ unsafe fn handle_refresh_result(app: &mut App) {
         Ok(result) => {
             if result.generation != app.refresh_generation {
                 app.refresh_receiver = None;
+                app.refresh_pending = 0;
+                app.refresh_total = 0;
+                if result.repository_index != app.active_repo {
+                    unsafe { update_actions(app) };
+                    return;
+                }
                 return;
             }
-            app.refresh_receiver = None;
-            match result.result {
-                Ok(data) => unsafe { apply_refresh_state(app, result.include_history, data) },
-                Err(error) => unsafe { apply_refresh_error(app, error) },
+            app.refresh_pending = app.refresh_pending.saturating_sub(1);
+            if result.repository_index == app.active_repo {
+                match result.result {
+                    Ok(data) => unsafe { apply_refresh_state(app, result.include_history, data) },
+                    Err(error) => unsafe { apply_refresh_error(app, error) },
+                }
+            } else {
+                match result.result {
+                    Ok(data) => {
+                        if let Some(repo) = app.repos.get_mut(result.repository_index) {
+                            apply_refresh_data_to_repository(repo, result.include_history, data);
+                            unsafe { rebuild_repository_tabs(app) };
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(repo) = app.repos.get(result.repository_index) {
+                            set_text(
+                                app.status_text,
+                                &format!("{}: {error}", repo.repository.root().display()),
+                            );
+                        }
+                    }
+                }
+            }
+            if app.refresh_pending == 0 {
+                app.refresh_receiver = None;
+                app.refresh_total = 0;
+            } else {
+                let completed = app.refresh_total.saturating_sub(app.refresh_pending);
+                set_text(
+                    app.status_text,
+                    &format!(
+                        "Scanned repositories {completed}/{}; continuing...",
+                        app.refresh_total
+                    ),
+                );
+            }
+            if let Some(warning) = app.startup_warning.take() {
+                set_text(app.status_text, &warning);
             }
             unsafe { update_actions(app) };
         }
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => {
             app.refresh_receiver = None;
+            app.refresh_pending = 0;
+            app.refresh_total = 0;
             set_text(app.status_text, "Repository refresh worker disconnected.");
             unsafe { update_actions(app) };
         }
     }
 }
 
+unsafe fn handle_repository_result(app: &mut App) {
+    let Some(receiver) = app.repository_receiver.as_ref() else {
+        return;
+    };
+    match receiver.try_recv() {
+        Ok(completed) => {
+            app.repository_receiver = None;
+            let window = unsafe { GetParent(app.staged_list) };
+            let mut first_opened = None;
+            let mut errors = Vec::new();
+            for (path, result) in completed.results {
+                match result {
+                    Ok(repository) => {
+                        let root = repository.root().to_string_lossy().into_owned();
+                        app.recent_repositories
+                            .retain(|existing| !same_recent_repository_path(existing, &root));
+                        app.recent_repositories.push(root);
+                        let index = app.add_repository(repository);
+                        first_opened.get_or_insert(index);
+                    }
+                    Err(error) => errors.push(format!("{}: {error}", path.display())),
+                }
+            }
+            if let Some(index) = first_opened {
+                unsafe {
+                    rebuild_repository_tabs(app);
+                    relayout(app);
+                    switch_repository(app, index);
+                    let title = wide(&main_window_title(app.repository.root()));
+                    SetWindowTextW(window, title.as_ptr());
+                }
+                persist_win32_session(app);
+                if errors.is_empty() {
+                    set_text(app.status_text, "Repositories opened.");
+                } else {
+                    set_text(
+                        app.status_text,
+                        &format!("Some repositories failed: {}", errors.join("; ")),
+                    );
+                }
+            } else if !errors.is_empty() {
+                set_text(
+                    app.status_text,
+                    &format!("Repository operation failed: {}", errors.join("; ")),
+                );
+            }
+            unsafe { update_actions(app) };
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            app.repository_receiver = None;
+            set_text(app.status_text, "Repository operation worker disconnected.");
+            unsafe { update_actions(app) };
+        }
+    }
+}
+
 unsafe fn apply_refresh_error(app: &mut App, error: io::Error) {
+    app.last_diagnostic = Some(error.to_string());
     app.statuses.clear();
     app.branches.clear();
     app.remote_branches.clear();
@@ -9399,8 +16112,13 @@ unsafe fn apply_refresh_error(app: &mut App, error: io::Error) {
     app.remotes.clear();
     app.tags.clear();
     app.gui_tools.clear();
+    app.story_id = None;
+    app.ado_organization = None;
+    app.story_details = Win32StoryDetailsState::Idle;
     app.staged_indices.clear();
     app.unstaged_indices.clear();
+    app.staged_nested_rows.clear();
+    app.unstaged_nested_rows.clear();
     app.selected_file = None;
     unsafe {
         SendMessageW(app.staged_list, LB_RESETCONTENT, 0, 0);
@@ -9427,32 +16145,6 @@ fn observe_window_focus(app: &mut App, focused: bool) -> bool {
 
 fn window_focus_regained(was_focused: bool, previous: Option<bool>, focused: bool) -> bool {
     was_focused && previous == Some(false) && focused
-}
-
-unsafe fn refresh_tags(app: &mut App) -> Option<String> {
-    let selected = selected_tag(app);
-    unsafe { SendMessageW(app.tag_list(), CB_RESETCONTENT, 0, 0) };
-    match app.repository.tags() {
-        Ok(tags) => {
-            app.tags = tags;
-            let mut selected_index = None;
-            for (index, tag) in app.tags.iter().enumerate() {
-                let label = wide(tag);
-                unsafe { SendMessageW(app.tag_list(), CB_ADDSTRING, 0, label.as_ptr() as isize) };
-                if selected.as_deref() == Some(tag) {
-                    selected_index = Some(index);
-                }
-            }
-            if let Some(index) = selected_index {
-                unsafe { SendMessageW(app.tag_list(), CB_SETCURSEL, index, 0) };
-            }
-            None
-        }
-        Err(error) => {
-            app.tags.clear();
-            Some(error.to_string())
-        }
-    }
 }
 
 unsafe fn refresh_tools(app: &mut App) -> Option<String> {
@@ -9545,18 +16237,66 @@ unsafe fn update_actions(app: &App) {
     let amend_available = !app.commits.is_empty();
     let amend_selected = amend_available
         && unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
-    let worker_running = app.worker.is_some() || app.refresh_receiver.is_some();
+    let worker_running = app.worker.is_some()
+        || app.repository_receiver.is_some()
+        || app.refresh_receiver.is_some()
+        || app.diff_receiver.is_some();
     let progress = unsafe { control_by_id(app, ID_BUSY_PROGRESS) };
     if !progress.is_null() {
+        const PBM_SETPOS: u32 = 0x0402;
+        const PBM_SETRANGE32: u32 = 0x0406;
         unsafe {
             ShowWindow(progress, if worker_running { SW_SHOW } else { 0 });
-            SendMessageW(progress, 0x040a, usize::from(worker_running), 0);
+            if app.refresh_receiver.is_some() && app.refresh_total > 0 {
+                SendMessageW(progress, 0x040a, 0, 0);
+                SendMessageW(progress, PBM_SETRANGE32, 0, 100);
+                if let Some((_, percentage)) =
+                    refresh_progress(app.refresh_total, app.refresh_pending)
+                {
+                    SendMessageW(progress, PBM_SETPOS, percentage, 0);
+                }
+            } else {
+                SendMessageW(progress, 0x040a, usize::from(worker_running), 0);
+            }
         }
     }
     let remote_selected = selected_remote(app).is_some();
     let file_selection = app.selected_file.is_some();
+    let submodule_selection = app
+        .selected_file
+        .as_ref()
+        .and_then(|selection| {
+            app.statuses
+                .iter()
+                .find(|status| status.path == selection.path)
+        })
+        .is_some_and(|status| status.is_submodule);
     let unmerged_selection = unsafe { selected_unmerged_path(app) }.is_some();
     let partial_revert_available = unstaged_selection;
+    let has_encoding_override = app.selected_file.as_ref().is_some_and(|selection| {
+        app.repo()
+            .file_encoding_overrides
+            .contains_key(&selection.path)
+    });
+    let partial_actions_available = file_selection
+        && !has_encoding_override
+        && !unmerged_selection
+        && !app.diff_is_binary
+        && !app.diff_uses_textconv
+        && app.diff_legacy_encoding.is_none()
+        && !submodule_selection;
+    let partial_hunk_available = partial_actions_available
+        && unsafe { selected_diff_position(app) }
+            .and_then(|position| position.hunk_index)
+            .is_some();
+    let selected_change_count = if partial_actions_available {
+        unsafe { selected_diff_changes(app) }
+            .map(|changes| changes.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let partial_line_available = selected_change_count > 0;
     let tag_selected = selected_tag(app).is_some();
     let tool = selected_tool(app);
     let tool_runnable = tool
@@ -9572,9 +16312,30 @@ unsafe fn update_actions(app: &App) {
         (ID_UNSTAGE, staged_selection && !worker_running),
         (ID_STAGE_ALL, has_unstaged && !worker_running),
         (ID_UNSTAGE_ALL, has_staged && !worker_running),
+        (ID_OPEN_SUBMODULE, submodule_selection && !worker_running),
+        (ID_TOGGLE_SUBMODULE, submodule_selection && !worker_running),
+        (ID_WORKTREES, !worker_running),
+        (
+            ID_REPOSITORY_TAB_LEFT,
+            !worker_running
+                && !app.group_by_story
+                && !app.group_by_repository
+                && app.active_repo > 0,
+        ),
+        (
+            ID_REPOSITORY_TAB_RIGHT,
+            !worker_running
+                && !app.group_by_story
+                && !app.group_by_repository
+                && app.active_repo + 1 < app.repos.len(),
+        ),
         (
             ID_DISCARD,
             unstaged_selection && !unmerged_selection && !worker_running,
+        ),
+        (
+            ID_CHECK_SPELLING,
+            !worker_running && unsafe { GetWindowTextLengthW(app.commit_message) } > 0,
         ),
         (ID_COMMIT, (has_staged || amend_selected) && !worker_running),
         (ID_AMEND_CHECK, amend_available && !worker_running),
@@ -9611,21 +16372,15 @@ unsafe fn update_actions(app: &App) {
             ID_BROWSE_FILES,
             !worker_running && !app.current_head.is_empty(),
         ),
-        (
-            ID_STAGE_HUNK,
-            file_selection && !unmerged_selection && !worker_running,
-        ),
-        (
-            ID_STAGE_LINE,
-            file_selection && !unmerged_selection && !worker_running,
-        ),
+        (ID_STAGE_HUNK, partial_hunk_available && !worker_running),
+        (ID_STAGE_LINE, partial_line_available && !worker_running),
         (
             ID_REVERT_HUNK,
-            partial_revert_available && !unmerged_selection && !worker_running,
+            partial_revert_available && partial_hunk_available && !worker_running,
         ),
         (
             ID_REVERT_LINE,
-            partial_revert_available && !unmerged_selection && !worker_running,
+            partial_revert_available && partial_line_available && !worker_running,
         ),
         (ID_UNDO_REVERT, app.last_revert.is_some() && !worker_running),
         (ID_TAG_LIST, !worker_running),
@@ -9654,28 +16409,57 @@ unsafe fn update_actions(app: &App) {
         (ID_USE_THEIRS, unmerged_selection && !worker_running),
         (ID_MARK_RESOLVED, unmerged_selection && !worker_running),
         (ID_SHOW_BASE, unmerged_selection && !worker_running),
-        (ID_MERGE_TOOL, unmerged_selection && !worker_running),
+        (
+            ID_MERGE_TOOL,
+            unmerged_selection && !submodule_selection && !worker_running,
+        ),
         (ID_REMOVE_REMOTE, remote_selected && !worker_running),
         (ID_ADD_REMOTE, !worker_running),
         (ID_DELETE_REMOTE_BRANCH, remote_selected && !worker_running),
+        (
+            ID_RESCAN_ALL,
+            !worker_running && app.refresh_receiver.is_none(),
+        ),
+        (
+            ID_EXPAND_ALL_STORIES,
+            active_tab_groups_can_expand(app) && !worker_running,
+        ),
+        (
+            ID_COLLAPSE_ALL_STORIES,
+            active_tab_groups_can_collapse(app) && !worker_running,
+        ),
+        (ID_TAB_CONTROLS, !worker_running),
     ] {
         unsafe { EnableWindow(control_by_id(app, id), i32::from(enabled)) };
     }
+    let (hunk_label, line_label, revert_line_label) =
+        partial_action_labels(staged_selection, selected_change_count);
+    set_text(unsafe { control_by_id(app, ID_STAGE_HUNK) }, hunk_label);
+    if app.diff_is_binary {
+        set_text(
+            app.status_text,
+            "Binary diff preview supports whole-file operations only.",
+        );
+    } else if let Some(encoding) = app.diff_legacy_encoding {
+        set_text(
+            app.status_text,
+            &format!("{encoding} diff preview supports whole-file operations only."),
+        );
+    } else if app.diff_uses_textconv {
+        set_text(
+            app.status_text,
+            "Text-converted diff supports whole-file operations only.",
+        );
+    } else if has_encoding_override {
+        set_text(
+            app.status_text,
+            "Encoding override preview supports whole-file operations only.",
+        );
+    }
+    set_text(unsafe { control_by_id(app, ID_STAGE_LINE) }, line_label);
     set_text(
-        unsafe { control_by_id(app, ID_STAGE_HUNK) },
-        if staged_selection {
-            "Unstage Hunk"
-        } else {
-            "Stage Hunk"
-        },
-    );
-    set_text(
-        unsafe { control_by_id(app, ID_STAGE_LINE) },
-        if staged_selection {
-            "Unstage Lines"
-        } else {
-            "Stage Lines"
-        },
+        unsafe { control_by_id(app, ID_REVERT_LINE) },
+        revert_line_label,
     );
     unsafe { update_conflict_controls(app) };
 }
@@ -9690,14 +16474,31 @@ impl App {
     }
 }
 
+fn refresh_progress(total: usize, pending: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let completed = total.saturating_sub(pending.min(total));
+    Some((completed, completed.saturating_mul(100) / total))
+}
+
 unsafe fn select_file(app: &mut App, staged: bool) {
-    let (list, indices) = if staged {
-        (app.staged_list, &app.staged_indices)
+    let (list, indices, nested_rows) = if staged {
+        (
+            app.staged_list,
+            &app.staged_indices,
+            &app.staged_nested_rows,
+        )
     } else {
-        (app.unstaged_list, &app.unstaged_indices)
+        (
+            app.unstaged_list,
+            &app.unstaged_indices,
+            &app.unstaged_nested_rows,
+        )
     };
     let selected = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) };
-    let selection = if selected < 0 {
+    let nested = selected >= 0 && nested_rows.contains(&(selected as usize));
+    let selection = if selected < 0 || nested {
         None
     } else {
         indices
@@ -9709,9 +16510,131 @@ unsafe fn select_file(app: &mut App, staged: bool) {
                 staged,
             })
     };
+    app.diff_restore_position = None;
     app.selected_file = selection;
     unsafe { update_actions(app) };
+    if nested {
+        set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
+        set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
+        set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
+        set_text(
+            app.diff_view,
+            "Nested submodule rows are read-only; select the parent submodule to inspect it.",
+        );
+        return;
+    }
     unsafe { show_selected_diff(app) };
+}
+
+unsafe fn selected_file_paths(app: &App, staged: bool) -> Vec<PathBuf> {
+    let (list, indices, nested_rows) = if staged {
+        (
+            app.staged_list,
+            &app.staged_indices,
+            &app.staged_nested_rows,
+        )
+    } else {
+        (
+            app.unstaged_list,
+            &app.unstaged_indices,
+            &app.unstaged_nested_rows,
+        )
+    };
+    let count = unsafe { SendMessageW(list, LB_GETSELCOUNT, 0, 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut rows = vec![0isize; count as usize];
+    let actual =
+        unsafe { SendMessageW(list, LB_GETSELITEMS, rows.len(), rows.as_mut_ptr() as isize) };
+    rows.truncate(actual.max(0) as usize);
+    rows.into_iter()
+        .filter_map(|row| {
+            let row = usize::try_from(row).ok()?;
+            if nested_rows.contains(&row) {
+                return None;
+            }
+            indices
+                .get(row)
+                .and_then(|index| app.statuses.get(*index))
+                .map(|status| status.path.clone())
+        })
+        .collect()
+}
+
+unsafe fn rebuild_file_lists(app: &mut App) {
+    app.staged_indices.clear();
+    app.unstaged_indices.clear();
+    app.staged_labels.clear();
+    app.unstaged_labels.clear();
+    app.staged_nested_rows.clear();
+    app.unstaged_nested_rows.clear();
+    unsafe {
+        SendMessageW(app.staged_list, 0x000b, 0, 0);
+        SendMessageW(app.unstaged_list, 0x000b, 0, 0);
+    }
+    let expanded = app.expanded_submodules.clone();
+    let statuses = app.statuses.clone();
+    let mut staged_nested_rows = std::collections::HashSet::new();
+    let mut unstaged_nested_rows = std::collections::HashSet::new();
+    let mut staged_indices = Vec::new();
+    let mut unstaged_indices = Vec::new();
+    let mut staged_labels = Vec::new();
+    let mut unstaged_labels = Vec::new();
+    for (index, status) in statuses.iter().enumerate() {
+        for staged in [true, false] {
+            if (staged && !status.is_staged()) || (!staged && !status.is_unstaged()) {
+                continue;
+            }
+            let (indices, labels) = if staged {
+                (&mut staged_indices, &mut staged_labels)
+            } else {
+                (&mut unstaged_indices, &mut unstaged_labels)
+            };
+            indices.push(index);
+            let marker = if status.is_submodule && expanded.contains_key(&status.path) {
+                "−"
+            } else if status.is_submodule {
+                "+"
+            } else {
+                " "
+            };
+            let glyph = file_status_glyph(status, staged);
+            labels.push(format!("{} {}  {}", marker, glyph, status.path.display()));
+            if let Some(children) = expanded.get(&status.path) {
+                for child in children {
+                    let row = indices.len();
+                    indices.push(index);
+                    if staged {
+                        staged_nested_rows.insert(row);
+                    } else {
+                        unstaged_nested_rows.insert(row);
+                    }
+                    let child_code = match (child.index_status, child.worktree_status) {
+                        ('?', '?') => '?',
+                        (_, 'D') => 'D',
+                        (_, 'M') => 'M',
+                        ('M', _) => 'S',
+                        _ => ' ',
+                    };
+                    labels.push(format!("    {}  {}", child_code, child.path.display()));
+                }
+            }
+        }
+    }
+    app.staged_indices = staged_indices;
+    app.unstaged_indices = unstaged_indices;
+    app.staged_labels = staged_labels;
+    app.unstaged_labels = unstaged_labels;
+    app.staged_nested_rows = staged_nested_rows;
+    app.unstaged_nested_rows = unstaged_nested_rows;
+    unsafe {
+        SendMessageW(app.staged_list, LB_SETCOUNT, app.staged_labels.len(), 0);
+        SendMessageW(app.unstaged_list, LB_SETCOUNT, app.unstaged_labels.len(), 0);
+        SendMessageW(app.staged_list, 0x000b, 1, 0);
+        SendMessageW(app.unstaged_list, 0x000b, 1, 0);
+        update_actions(app);
+    }
 }
 
 unsafe fn select_commit(app: &mut App) {
@@ -9734,21 +16657,34 @@ unsafe fn select_commit(app: &mut App) {
     };
 
     app.selected_file = None;
+    app.diff_restore_position = None;
+    let generation = app.diff_generation.wrapping_add(1);
+    app.diff_generation = generation;
+    let repository = app.repository.clone();
+    let (sender, receiver) = mpsc::channel();
+    let window = unsafe { GetParent(app.diff_view) as usize };
+    let commit_id = commit.0;
+    let commit_details = (commit.1, commit.2, commit.3, commit.4);
+    thread::spawn(move || {
+        let result = repository.commit_diff(&commit_id);
+        let _ = sender.send(DiffWorkerResult {
+            generation,
+            selection: None,
+            commit: Some(commit_details),
+            result,
+            uses_textconv: false,
+            encoding: "UTF-8",
+        });
+        unsafe { PostMessageW(window as Handle, WM_APP_DIFF, generation as usize, 0) };
+    });
+    app.diff_receiver = Some(receiver);
+    app.diff_is_binary = false;
+    set_text(app.diff_view, "Loading commit...");
     unsafe { update_actions(app) };
-    match app.repository.commit_diff(&commit.0) {
-        Ok(diff) => {
-            unsafe { set_diff_text(app.diff_view, &diff) };
-            set_text(
-                app.status_text,
-                &format!("{}  {}  ({}, {})", commit.1, commit.2, commit.3, commit.4),
-            );
-        }
-        Err(error) => set_text(app.status_text, &error.to_string()),
-    }
 }
 
 unsafe fn change_index(app: &mut App, stage: bool) {
-    let Some(selection) = app.selected_file.as_ref() else {
+    let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select a file first.");
         return;
     };
@@ -9760,10 +16696,17 @@ unsafe fn change_index(app: &mut App, stage: bool) {
         set_text(app.status_text, "Select a staged file to unstage it.");
         return;
     }
-    let mutation = if stage {
-        LocalMutation::Stage(selection.path.clone())
+    let selected_paths = unsafe { selected_file_paths(app, !stage) };
+    let mutation = if selected_paths.len() > 1 {
+        if stage {
+            LocalMutation::StageSelected(selected_paths)
+        } else {
+            LocalMutation::UnstageSelected(selected_paths)
+        }
+    } else if stage {
+        LocalMutation::Stage(selection.path)
     } else {
-        LocalMutation::Unstage(selection.path.clone())
+        LocalMutation::Unstage(selection.path)
     };
     unsafe { start_local_mutation(app, mutation) };
 }
@@ -9884,6 +16827,14 @@ unsafe fn run_selected_merge_tool(app: &mut App) {
         set_text(app.status_text, "Select an unresolved file first.");
         return;
     };
+    let selected_status = app.statuses.iter().find(|status| status.path == path);
+    if selected_status.is_some_and(|status| status.is_submodule) {
+        set_text(
+            app.status_text,
+            "Submodule conflicts require Ours, Theirs, or Mark Resolved; external merge tools are not supported.",
+        );
+        return;
+    }
     let prompt = wide(&format!(
         "Open the configured GUI merge tool for '{}'? Git may stage its result.",
         path.display()
@@ -9945,6 +16896,13 @@ fn begin_conflict_worker(
 }
 
 unsafe fn change_index_hunk(app: &mut App) {
+    if app.diff_is_binary {
+        set_text(
+            app.status_text,
+            "Binary files can only be staged or unstaged as a whole.",
+        );
+        return;
+    }
     let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select a file first.");
         return;
@@ -9960,12 +16918,20 @@ unsafe fn change_index_hunk(app: &mut App) {
             return;
         }
     };
+    let expected_patch = match diff_hunk_patch(&get_text(app.diff_view), hunk_index) {
+        Ok(patch) => patch,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
     unsafe {
         start_local_mutation(
             app,
             LocalMutation::StageHunk {
                 path: selection.path,
                 hunk_index,
+                expected_patch,
                 unstage: selection.staged,
                 options: app.diff_options,
             },
@@ -9974,6 +16940,13 @@ unsafe fn change_index_hunk(app: &mut App) {
 }
 
 unsafe fn change_index_line(app: &mut App) {
+    if app.diff_is_binary {
+        set_text(
+            app.status_text,
+            "Binary files can only be staged or unstaged as a whole.",
+        );
+        return;
+    }
     let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select a file first.");
         return;
@@ -9996,6 +16969,13 @@ unsafe fn change_index_line(app: &mut App) {
 }
 
 unsafe fn revert_hunk(app: &mut App) {
+    if app.diff_is_binary {
+        set_text(
+            app.status_text,
+            "Binary files cannot be partially reverted; use Revert File.",
+        );
+        return;
+    }
     let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select an unstaged file first.");
         return;
@@ -10010,13 +16990,20 @@ unsafe fn revert_hunk(app: &mut App) {
         set_text(app.status_text, "Place the caret inside a diff hunk.");
         return;
     };
+    let expected_patch = match diff_hunk_patch(&get_text(app.diff_view), hunk_index) {
+        Ok(patch) => patch,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
     unsafe {
         start_local_mutation(
             app,
             LocalMutation::RevertHunk {
                 path: selection.path,
                 hunk_index,
-                untracked: selection.index_status == '?',
+                expected_patch,
                 options: app.diff_options,
             },
         )
@@ -10024,6 +17011,13 @@ unsafe fn revert_hunk(app: &mut App) {
 }
 
 unsafe fn revert_line(app: &mut App) {
+    if app.diff_is_binary {
+        set_text(
+            app.status_text,
+            "Binary files cannot be partially reverted; use Revert File.",
+        );
+        return;
+    }
     let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select an unstaged file first.");
         return;
@@ -10105,32 +17099,64 @@ unsafe fn navigate_diff_change(app: &App, next: bool) {
     let mut caret = 0i32;
     unsafe { SendMessageW(app.diff_view, EM_GETSEL, &mut caret as *mut i32 as usize, 0) };
     let current_line = unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, caret as usize, 0) };
-    let Some(target_line) = target_diff_hunk_line(&text, current_line, next) else {
+    let Some(target_line) = target_diff_change_line(&text, current_line, next) else {
         return;
     };
     let caret = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, target_line as usize, 0) };
-    unsafe { SendMessageW(app.diff_view, EM_SETSEL, caret as usize, caret) };
+    unsafe {
+        SendMessageW(app.diff_view, EM_SETSEL, caret as usize, caret);
+        const EM_SCROLLCARET: u32 = 0x00b7;
+        SendMessageW(app.diff_view, EM_SCROLLCARET, 0, 0);
+        let first_visible = SendMessageW(app.diff_view, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if first_visible < target_line.saturating_sub(2) {
+            SendMessageW(
+                app.diff_view,
+                EM_LINESCROLL,
+                0,
+                target_line - first_visible - 2,
+            );
+        }
+        PostMessageW(GetParent(app.diff_view), WM_APP_GUTTER, 0, 0);
+    }
 }
 
-fn target_diff_hunk_line(text: &str, current_line: isize, next: bool) -> Option<isize> {
-    let hunks = text
-        .split('\n')
-        .enumerate()
-        .filter_map(|(line, text)| text.starts_with("@@ ").then_some(line as isize))
-        .collect::<Vec<_>>();
+fn diff_change_block_positions(text: &str) -> Vec<isize> {
+    let mut in_hunk = false;
+    let mut in_change = false;
+    let mut blocks = Vec::new();
+    for (line_number, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            in_change = false;
+            continue;
+        }
+        let changed = in_hunk
+            && ((line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- ")));
+        if changed && !in_change {
+            blocks.push(line_number as isize);
+        }
+        in_change = changed;
+    }
+    blocks
+}
+
+fn target_diff_change_line(text: &str, current_line: isize, next: bool) -> Option<isize> {
+    let changes = diff_change_block_positions(text);
     if next {
-        hunks
+        changes
             .iter()
             .copied()
             .find(|line| *line > current_line)
-            .or_else(|| hunks.first().copied())
+            .or_else(|| changes.first().copied())
     } else {
-        hunks
+        changes
             .iter()
             .copied()
             .rev()
             .find(|line| *line < current_line)
-            .or_else(|| hunks.last().copied())
+            .or_else(|| changes.last().copied())
     }
 }
 
@@ -10242,7 +17268,7 @@ fn diff_changes_in_utf16_range(
 }
 
 unsafe fn discard_changes(app: &mut App) {
-    let Some(selection) = app.selected_file.as_ref() else {
+    let Some(selection) = app.selected_file.clone() else {
         set_text(app.status_text, "Select an unstaged file first.");
         return;
     };
@@ -10250,11 +17276,19 @@ unsafe fn discard_changes(app: &mut App) {
         set_text(app.status_text, "Select an unstaged file to discard it.");
         return;
     }
-    let path = selection.path.clone();
-    let prompt = wide(&format!(
-        "Discard unstaged changes to '{}'? This cannot be undone.",
-        path.display()
-    ));
+    let paths = unsafe { selected_file_paths(app, false) };
+    let prompt_text = if paths.len() > 1 {
+        format!(
+            "Discard unstaged changes to {} selected files? This cannot be undone.",
+            paths.len()
+        )
+    } else {
+        format!(
+            "Discard unstaged changes to '{}'? This cannot be undone.",
+            selection.path.display()
+        )
+    };
+    let prompt = wide(&prompt_text);
     let caption = wide("Confirm Discard");
     let parent = unsafe { GetParent(app.staged_list) };
     let answer = unsafe {
@@ -10269,7 +17303,12 @@ unsafe fn discard_changes(app: &mut App) {
         return;
     }
 
-    unsafe { start_local_mutation(app, LocalMutation::Discard(path)) };
+    let mutation = if paths.len() > 1 {
+        LocalMutation::DiscardSelected(paths)
+    } else {
+        LocalMutation::Discard(selection.path)
+    };
+    unsafe { start_local_mutation(app, mutation) };
 }
 
 unsafe fn commit_changes(app: &mut App) {
@@ -10325,6 +17364,7 @@ unsafe fn sign_off(app: &mut App) {
                 set_text(app.status_text, "Sign-off already present.");
             } else {
                 set_multiline_text(app.commit_message, &updated);
+                unsafe { style_commit_message(app) };
                 set_text(app.status_text, "Added sign-off.");
                 unsafe { update_actions(app) };
             }
@@ -10336,28 +17376,58 @@ unsafe fn sign_off(app: &mut App) {
 unsafe fn update_commit_label(app: &App) {
     let amend = unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
     set_text(
+        unsafe { control_by_id(app, ID_COMMIT_LABEL) },
+        &active_commit_message_label(
+            amend,
+            app.merge_in_progress,
+            app.commits.is_empty(),
+            app.amend_metadata.as_ref(),
+        ),
+    );
+    set_text(
         unsafe { control_by_id(app, ID_COMMIT) },
         if amend { "Amend" } else { "Commit" },
     );
 }
 
-unsafe fn toggle_amend(app: &App) {
+unsafe fn toggle_amend(app: &mut App) {
     unsafe { update_commit_label(app) };
     let amend = unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
     unsafe { update_actions(app) };
-    if !amend || unsafe { GetWindowTextLengthW(app.commit_message) } > 0 {
+    if app.worker.is_some() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        unsafe { SendMessageW(app.amend_check, BM_SETCHECK, usize::from(!amend), 0) };
+        unsafe { update_commit_label(app) };
         return;
     }
-
-    match app.repository.last_commit_message() {
-        Ok(message) if !message.is_empty() => set_multiline_text(app.commit_message, &message),
-        Ok(_) => {}
-        Err(error) => set_text(app.status_text, &error.to_string()),
+    if amend {
+        if app.merge_in_progress || app.commits.is_empty() {
+            set_text(
+                app.status_text,
+                if app.merge_in_progress {
+                    "Cannot amend while a merge is in progress."
+                } else {
+                    "Amend requires a previous commit."
+                },
+            );
+            unsafe { SendMessageW(app.amend_check, BM_SETCHECK, 0, 0) };
+            unsafe { update_commit_label(app) };
+            return;
+        }
+        let saved = get_text(app.commit_message);
+        app.repo_mut().new_commit_draft = Some(saved.clone());
+        unsafe { start_local_mutation(app, LocalMutation::PrepareAmend(saved)) };
+    } else if let Some(saved) = app.repo().new_commit_draft.clone() {
+        set_multiline_text(app.commit_message, &saved);
+        unsafe { style_commit_message(app) };
+        unsafe { start_local_mutation(app, LocalMutation::LeaveAmend(saved)) };
     }
 }
 
 unsafe fn show_selected_diff(app: &mut App) {
-    let Some(selection) = app.selected_file.as_ref() else {
+    let Some(selection) = app.selected_file.clone() else {
+        set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
+        set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
         set_text(
             app.diff_view,
@@ -10365,28 +17435,147 @@ unsafe fn show_selected_diff(app: &mut App) {
         );
         return;
     };
+    let status = app
+        .statuses
+        .iter()
+        .find(|status| status.path == selection.path)
+        .map(|status| file_status_description(status, selection.staged))
+        .unwrap_or_else(|| "Changed".to_owned());
+    set_text(
+        unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) },
+        &status,
+    );
+    set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "File:");
     set_text(
         unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) },
         &selected_file_path_text(app.repository.root(), &selection.path, false),
     );
-    if selection.index_status == '?' && !selection.staged {
-        match app
-            .repository
-            .untracked_diff_with_options(&selection.path, app.diff_options)
-        {
-            Ok(diff) => unsafe { set_diff_text(app.diff_view, &diff) },
-            Err(error) => set_text(app.diff_view, &error.to_string()),
+    let generation = app.diff_generation.wrapping_add(1);
+    app.diff_generation = generation;
+    let repository = app.repository.clone();
+    let options = app.diff_options;
+    let encoding_override = app
+        .repo()
+        .file_encoding_overrides
+        .get(&selection.path)
+        .cloned();
+    let worker_selection = selection;
+    let amend = unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    let (sender, receiver) = mpsc::channel();
+    let window = unsafe { GetParent(app.diff_view) as usize };
+    thread::spawn(move || {
+        let details =
+            repository.diff_text_details(&worker_selection.path, encoding_override.as_deref());
+        let (result, uses_textconv, encoding) = match details {
+            Ok((uses_textconv, encoding)) => {
+                let result = if amend && worker_selection.staged {
+                    repository.amend_diff_with_encoding(
+                        &worker_selection.path,
+                        options,
+                        encoding_override.as_deref(),
+                    )
+                } else if worker_selection.index_status == '?' && !worker_selection.staged {
+                    repository.untracked_diff_with_encoding(
+                        &worker_selection.path,
+                        options,
+                        encoding_override.as_deref(),
+                    )
+                } else {
+                    repository.diff_with_encoding(
+                        &worker_selection.path,
+                        worker_selection.staged,
+                        options,
+                        encoding_override.as_deref(),
+                    )
+                };
+                (result, uses_textconv, encoding)
+            }
+            Err(error) => (Err(error), false, "UTF-8"),
+        };
+        let _ = sender.send(DiffWorkerResult {
+            generation,
+            selection: Some(worker_selection),
+            commit: None,
+            result,
+            uses_textconv,
+            encoding,
+        });
+        unsafe { PostMessageW(window as Handle, WM_APP_DIFF, generation as usize, 0) };
+    });
+    app.diff_receiver = Some(receiver);
+    app.diff_is_binary = false;
+    app.diff_uses_textconv = false;
+    app.diff_legacy_encoding = None;
+    set_text(app.diff_view, "Loading diff...");
+    unsafe { update_actions(app) };
+}
+
+unsafe fn handle_diff_result(app: &mut App) {
+    let Some(receiver) = app.diff_receiver.as_ref() else {
+        return;
+    };
+    match receiver.try_recv() {
+        Ok(result) => {
+            if result.generation != app.diff_generation {
+                app.diff_receiver = None;
+                return;
+            }
+            app.diff_receiver = None;
+            if let Some(expected) = result.selection.as_ref() {
+                let current = app.selected_file.as_ref();
+                if current.is_none_or(|selection| {
+                    selection.path != expected.path || selection.staged != expected.staged
+                }) {
+                    set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
+                    set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
+                    set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
+                    unsafe { update_actions(app) };
+                    return;
+                }
+            }
+            let uses_textconv = result.uses_textconv;
+            let encoding = result.encoding;
+            let commit = result.commit;
+            match result.result {
+                Ok(diff) if diff.is_empty() => {
+                    app.diff_is_binary = false;
+                    app.diff_uses_textconv = uses_textconv;
+                    app.diff_legacy_encoding = (encoding != "UTF-8").then_some(encoding);
+                    set_text(app.diff_view, "No diff for this selection.")
+                }
+                Ok(diff) => {
+                    app.diff_is_binary = diff_is_binary(&diff);
+                    app.diff_uses_textconv = uses_textconv;
+                    app.diff_legacy_encoding = (encoding != "UTF-8").then_some(encoding);
+                    unsafe { set_diff_text(app.diff_view, &diff) };
+                }
+                Err(error) => set_text(app.diff_view, &error.to_string()),
+            }
+            if let Some((short_hash, subject, author, date)) = commit {
+                set_text(
+                    app.status_text,
+                    &format!("{short_hash}  {subject}  ({author}, {date})"),
+                );
+            }
+            if let Some(position) = app.diff_restore_position.take() {
+                unsafe { restore_diff_view_position(app.diff_view, position) };
+            }
+            unsafe { update_actions(app) };
         }
-    } else {
-        match app
-            .repository
-            .diff_with_options(&selection.path, selection.staged, app.diff_options)
-        {
-            Ok(diff) if diff.is_empty() => set_text(app.diff_view, "No diff for this selection."),
-            Ok(diff) => unsafe { set_diff_text(app.diff_view, &diff) },
-            Err(error) => set_text(app.diff_view, &error.to_string()),
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            app.diff_receiver = None;
+            set_text(app.diff_view, "Diff worker disconnected.");
+            unsafe { update_actions(app) };
         }
     }
+}
+
+fn diff_is_binary(diff: &str) -> bool {
+    diff.lines().any(|line| {
+        (line.starts_with("Binary files ") && line.ends_with(" differ"))
+            || line.starts_with("GIT binary patch")
+    })
 }
 
 unsafe fn diff_view_position(control: Handle) -> Option<DiffViewPosition> {
@@ -10519,29 +17708,36 @@ fn normalize_multiline_text(text: &str) -> String {
     normalized
 }
 
+const TCL_FILE_ICON_WIDTH: i32 = 14;
+const TCL_FILE_ICON_HEIGHT: i32 = 15;
+
 unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
     const ODS_SELECTED: u32 = 0x0001;
     const TRANSPARENT: i32 = 1;
     let item = draw.item_id as usize;
-    let length = unsafe { SendMessageW(draw.item_window, LB_GETTEXTLEN, item, 0) };
-    if length < 0 {
+    let label = if draw.control_id as u16 == ID_STAGED_LIST {
+        app.staged_labels.get(item)
+    } else {
+        app.unstaged_labels.get(item)
+    };
+    let Some(label) = label else {
         return;
-    }
-    let mut buffer = vec![0u16; length as usize + 1];
-    unsafe {
-        SendMessageW(
-            draw.item_window,
-            LB_GETTEXT,
-            item,
-            buffer.as_mut_ptr() as isize,
-        );
-    }
-    while buffer.last() == Some(&0) {
-        buffer.pop();
-    }
-    let label = String::from_utf16_lossy(&buffer);
+    };
     let selected = draw.item_state & ODS_SELECTED != 0;
-    let background = if selected { 0x00c5_6a00 } else { 0x00ff_ffff };
+    let focused = unsafe { GetFocus() } == draw.item_window;
+    let nested = (draw.control_id as u16 == ID_STAGED_LIST
+        && app.staged_nested_rows.contains(&item))
+        || (draw.control_id as u16 == ID_UNSTAGED_LIST && app.unstaged_nested_rows.contains(&item));
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let background = if high_contrast {
+        unsafe { GetSysColor(if selected { 13 } else { 5 }) }
+    } else if selected {
+        file_list_selection_colors(focused).0
+    } else if nested {
+        0x00f2_f2_f2
+    } else {
+        0x00ff_ffff
+    };
     let brush = unsafe { CreateSolidBrush(background) };
     unsafe { FillRect(draw.dc, &draw.item_rect, brush) };
     if !brush.is_null() {
@@ -10551,41 +17747,149 @@ unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
     let (status_text, path) = label
         .split_once("  ")
         .map_or((label.as_str(), ""), |(prefix, path)| (prefix, path));
-    let status = status_text.split_whitespace().nth(1).unwrap_or("•");
-    let icon_color = match status.chars().next().unwrap_or(' ') {
-        '?' => 0x001fb3d6,
-        'A' => 0x00239b4e,
-        'D' => 0x00484ad1,
-        'R' | 'C' => 0x00ae57bb,
-        'U' | '!' => 0x001f45d8,
-        _ => 0x000aa3df,
+    let tree_marker = status_text.chars().next().unwrap_or(' ');
+    let status = status_text.split_whitespace().last().unwrap_or(" ");
+    let icon_color = if high_contrast {
+        unsafe { GetSysColor(if selected { 14 } else { 8 }) }
+    } else {
+        match status.chars().next().unwrap_or(' ') {
+            '?' => 0x001fb3d6,
+            'A' => 0x00239b4e,
+            'D' => 0x00484ad1,
+            'R' | 'C' => 0x00ae57bb,
+            'U' | '!' => 0x001f45d8,
+            _ => 0x000aa3df,
+        }
     };
-    let icon_size = (draw.item_rect.bottom - draw.item_rect.top - 4).clamp(16, 22);
+    let dpi = unsafe { GetDpiForWindow(draw.item_window) };
+    let icon_width = dpi_scale(TCL_FILE_ICON_WIDTH, dpi);
+    let icon_height = dpi_scale(TCL_FILE_ICON_HEIGHT, dpi);
+    let icon_left = file_list_icon_left(draw.item_rect.left, nested, dpi)
+        + if matches!(tree_marker, '+' | '−') {
+            icon_width
+        } else {
+            0
+        };
     let icon = Rect {
-        left: draw.item_rect.left + 4,
+        left: icon_left,
         top: draw.item_rect.top
-            + ((draw.item_rect.bottom - draw.item_rect.top - icon_size) / 2).max(0),
-        right: draw.item_rect.left + 4 + icon_size,
+            + ((draw.item_rect.bottom - draw.item_rect.top - icon_height) / 2).max(0),
+        right: icon_left + icon_width,
         bottom: draw.item_rect.top
-            + ((draw.item_rect.bottom - draw.item_rect.top - icon_size) / 2).max(0)
-            + icon_size,
+            + ((draw.item_rect.bottom - draw.item_rect.top - icon_height) / 2).max(0)
+            + icon_height,
     };
-    let icon_brush = unsafe { CreateSolidBrush(icon_color) };
-    let previous_brush = unsafe { SelectObject(draw.dc, icon_brush) };
+    let outline = if selected {
+        0x0020_2020
+    } else if high_contrast {
+        unsafe { GetSysColor(18) }
+    } else {
+        0x0020_2020
+    };
     unsafe {
-        RoundRect(draw.dc, icon.left, icon.top, icon.right, icon.bottom, 5, 5);
+        let page = icon;
+        let page_background = if selected {
+            file_list_selection_colors(focused).0
+        } else {
+            0x00ff_ffff
+        };
+        let page_brush = CreateSolidBrush(page_background);
+        FillRect(draw.dc, &page, page_brush);
+        DeleteObject(page_brush);
+        let outline_brush = CreateSolidBrush(outline);
+        for edge in [
+            Rect {
+                left: page.left,
+                top: page.top,
+                right: page.right,
+                bottom: page.top + 1,
+            },
+            Rect {
+                left: page.left,
+                top: page.top,
+                right: page.left + 1,
+                bottom: page.bottom,
+            },
+            Rect {
+                left: page.right - 1,
+                top: page.top,
+                right: page.right,
+                bottom: page.bottom,
+            },
+            Rect {
+                left: page.left,
+                top: page.bottom - 1,
+                right: page.right,
+                bottom: page.bottom,
+            },
+        ] {
+            FillRect(draw.dc, &edge, outline_brush);
+        }
+        DeleteObject(outline_brush);
         SetBkMode(draw.dc, TRANSPARENT);
-        SetTextColor(draw.dc, 0x00ff_ffff);
+        SetTextColor(
+            draw.dc,
+            if high_contrast {
+                GetSysColor(if selected { 14 } else { 8 })
+            } else if selected {
+                file_list_selection_colors(focused).1
+            } else if nested {
+                0x0060_6060
+            } else {
+                icon_color
+            },
+        );
     }
-    if let Some(font) = app.fonts.as_ref() {
-        unsafe { SelectObject(draw.dc, font.ui) };
-    }
+    let previous_font = app.fonts.as_ref().and_then(|font| {
+        let handle = if font.icon.is_null() {
+            font.ui
+        } else {
+            font.icon
+        };
+        (!handle.is_null()).then(|| unsafe { SelectObject(draw.dc, handle) })
+    });
     let status = wide(status);
     unsafe {
+        if matches!(tree_marker, '+' | '−') {
+            let marker = wide(&tree_marker.to_string());
+            SetTextColor(
+                draw.dc,
+                if selected {
+                    file_list_selection_colors(focused).1
+                } else {
+                    0x0060_6060
+                },
+            );
+            TextOutW(
+                draw.dc,
+                draw.item_rect.left + 3,
+                draw.item_rect.top + 2,
+                marker.as_ptr(),
+                1,
+            );
+        }
         let y = icon.top + 1;
-        let x = icon.left + ((icon_size - 8) / 2).max(1);
+        let x = icon.left + 3;
         TextOutW(draw.dc, x, y, status.as_ptr(), (status.len() - 1) as i32);
-        SetTextColor(draw.dc, if selected { 0x00ff_ffff } else { 0x0000_0000 });
+        if let Some(font) = app.fonts.as_ref()
+            && !font.ui.is_null()
+        {
+            SelectObject(draw.dc, font.ui);
+        } else if let Some(font) = previous_font {
+            SelectObject(draw.dc, font);
+        }
+        SetTextColor(
+            draw.dc,
+            if high_contrast {
+                GetSysColor(if selected { 14 } else { 8 })
+            } else if selected {
+                file_list_selection_colors(focused).1
+            } else if nested {
+                0x0060_6060
+            } else {
+                0x0000_0000
+            },
+        );
         let path = wide(path);
         TextOutW(
             draw.dc,
@@ -10595,16 +17899,153 @@ unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
             (path.len() - 1) as i32,
         );
     }
-    if !icon_brush.is_null() {
-        unsafe {
-            SelectObject(draw.dc, previous_brush);
-            DeleteObject(icon_brush);
+}
+
+fn file_list_selection_colors(focused: bool) -> (u32, u32) {
+    if focused {
+        (0x00c5_6a00, 0x00ff_ffff)
+    } else {
+        (0x00d3_d3_d3, 0x0000_0000)
+    }
+}
+
+fn file_list_icon_left(item_left: i32, nested: bool, dpi: u32) -> i32 {
+    item_left + dpi_scale(if nested { 23 } else { 5 }, dpi)
+}
+
+unsafe fn draw_primary_action_button(draw: &DrawItemStruct) {
+    const DFCS_BUTTONPUSH: u32 = 0x0010;
+    const DFCS_PUSHED: u32 = 0x0200;
+    const DFCS_INACTIVE: u32 = 0x0100;
+    const DFC_BUTTON: u32 = 4;
+    let state = DFCS_BUTTONPUSH
+        | if draw.item_state & 0x0001 != 0 {
+            DFCS_PUSHED
+        } else {
+            0
+        }
+        | if draw.item_state & 0x0004 != 0 {
+            DFCS_INACTIVE
+        } else {
+            0
+        };
+    unsafe { FillRect(draw.dc, &draw.item_rect, GetSysColorBrush(15)) };
+    unsafe { DrawFrameControl(draw.dc, &draw.item_rect, DFC_BUTTON, state) };
+    let font = unsafe { SendMessageW(draw.item_window, WM_GETFONT, 0, 0) } as Handle;
+    let previous_font = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    unsafe {
+        SetBkMode(draw.dc, 1);
+        SetTextColor(
+            draw.dc,
+            GetSysColor(if draw.item_state & 0x0004 != 0 {
+                17
+            } else {
+                18
+            }),
+        );
+    }
+    let text = wide(&get_text(draw.item_window));
+    let text = &text[..text.len().saturating_sub(1)];
+    let mut size = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(draw.dc, text.as_ptr(), text.len() as i32, &mut size);
+    }
+    let mut left =
+        draw.item_rect.left + ((draw.item_rect.right - draw.item_rect.left - size.x) / 2).max(2);
+    let mut top =
+        draw.item_rect.top + ((draw.item_rect.bottom - draw.item_rect.top - size.y) / 2).max(1);
+    if draw.item_state & 0x0001 != 0 {
+        left += 1;
+        top += 1;
+    }
+    unsafe {
+        TextOutW(draw.dc, left, top, text.as_ptr(), text.len() as i32);
+    }
+    if !previous_font.is_null() {
+        unsafe { SelectObject(draw.dc, previous_font) };
+    }
+}
+
+unsafe fn draw_colored_header(draw: &DrawItemStruct) {
+    let (staged_color, unstaged_color) = main_window_header_colors();
+    let (color, text_color) = match draw.control_id as u16 {
+        ID_STAGED_LABEL => (staged_color, 0x0000_0000),
+        ID_UNSTAGED_LABEL => (unstaged_color, 0x0000_0000),
+        ID_DIFF_HEADER_PATH => (main_window_diff_header_color(), 0x00ff_0000),
+        _ => (main_window_diff_header_color(), 0x0000_0000),
+    };
+    let mut rect = draw.item_rect;
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let brush = if high_contrast {
+        unsafe { GetSysColorBrush(15) }
+    } else {
+        unsafe { CreateSolidBrush(color) }
+    };
+    if !brush.is_null() {
+        unsafe { FillRect(draw.dc, &rect, brush) };
+        if !high_contrast {
+            unsafe { DeleteObject(brush) };
         }
     }
+    let font = unsafe { SendMessageW(draw.item_window, WM_GETFONT, 0, 0) } as Handle;
+    let previous_font = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    unsafe {
+        SetBkMode(draw.dc, 1);
+        SetTextColor(
+            draw.dc,
+            if high_contrast {
+                GetSysColor(18)
+            } else {
+                text_color
+            },
+        );
+    }
+    let text = wide(&get_text(draw.item_window));
+    rect = colored_header_text_rect(draw.control_id as u16, rect);
+    unsafe {
+        DrawTextW(
+            draw.dc,
+            text.as_ptr(),
+            text.len().saturating_sub(1) as i32,
+            &mut rect,
+            0x0004 | 0x0020 | 0x0800 | 0x8000,
+        );
+    }
+    if !previous_font.is_null() {
+        unsafe { SelectObject(draw.dc, previous_font) };
+    }
+}
+
+fn colored_header_text_rect(control: u16, mut rect: Rect) -> Rect {
+    if matches!(control, ID_STAGED_LABEL | ID_UNSTAGED_LABEL) {
+        rect.left += 4;
+        rect.right = rect.right.max(rect.left + 1);
+    }
+    rect
 }
 
 fn set_multiline_text(window: Handle, text: &str) {
     set_text(window, &normalize_multiline_text(text));
+}
+
+fn file_status_glyph(status: &FileStatus, staged: bool) -> char {
+    if status.is_unmerged() {
+        '!'
+    } else if staged {
+        '✓'
+    } else if status.index_status == '?' {
+        '?'
+    } else {
+        '•'
+    }
 }
 
 fn diff_display_text(text: &str) -> String {
@@ -10619,15 +18060,67 @@ fn diff_display_text(text: &str) -> String {
     text[start..].to_owned()
 }
 
-fn file_status_glyph(status: &FileStatus, staged: bool) -> char {
-    if status.is_unmerged() {
-        '!'
-    } else if staged {
-        '✓'
-    } else if status.index_status == '?' {
-        '?'
-    } else {
-        '•'
+fn commit_comment_ranges(message: &str, prefix: &str) -> Vec<(usize, usize)> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut offset = 0;
+    message
+        .split_inclusive('\n')
+        .filter_map(|raw_line| {
+            let start = offset;
+            offset += raw_line.encode_utf16().count();
+            let line = raw_line.trim_end_matches(['\n', '\r']);
+            line.starts_with(prefix)
+                .then(|| (start, start + line.encode_utf16().count()))
+        })
+        .collect()
+}
+
+unsafe fn style_commit_message(app: &App) {
+    let text_length = unsafe { GetWindowTextLengthW(app.commit_message) } as usize;
+    if text_length == 0 {
+        return;
+    }
+    let mut selection_start = 0i32;
+    let mut selection_end = 0i32;
+    unsafe {
+        SendMessageW(
+            app.commit_message,
+            EM_GETSEL,
+            &mut selection_start as *mut i32 as usize,
+            &mut selection_end as *mut i32 as isize,
+        );
+        SendMessageW(app.commit_message, EM_SETSEL, 0, text_length as isize);
+    }
+    let normal = CharFormat2W::for_color(0x0000_0000, 0, false);
+    unsafe {
+        SendMessageW(
+            app.commit_message,
+            EM_SETCHARFORMAT,
+            SCF_SELECTION,
+            &normal as *const CharFormat2W as isize,
+        );
+    }
+    let comment = CharFormat2W::for_color(0x0080_8080, 0, false);
+    for (start, end) in commit_comment_ranges(&get_text(app.commit_message), &app.comment_prefix) {
+        unsafe {
+            SendMessageW(app.commit_message, EM_SETSEL, start, end as isize);
+            SendMessageW(
+                app.commit_message,
+                EM_SETCHARFORMAT,
+                SCF_SELECTION,
+                &comment as *const CharFormat2W as isize,
+            );
+        }
+    }
+    unsafe {
+        SendMessageW(
+            app.commit_message,
+            EM_SETSEL,
+            selection_start.max(0) as usize,
+            selection_end.max(selection_start) as isize,
+        );
     }
 }
 
@@ -10680,7 +18173,6 @@ unsafe fn set_diff_text(window: Handle, text: &str) {
     unsafe { SendMessageW(window, EM_SETSEL, 0, 0) };
     let parent = unsafe { GetParent(window) };
     unsafe {
-        PostMessageW(parent, WM_APP_GUTTER, 0, 0);
         InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_MAP)), null(), 1);
     }
 }
@@ -10759,7 +18251,9 @@ unsafe fn activate_diff_map_position(app: &App, y: i32) -> bool {
     true
 }
 
-fn diff_line_numbers(text: &str) -> String {
+/// Builds one gutter label per diff line like Tcl's `ui_diff_ln`: `old new` for context,
+/// one side for removals and additions, and blank for hunk headers and other lines.
+fn diff_line_numbers(text: &str) -> Vec<String> {
     let mut old = None;
     let mut new = None;
     let mut output = Vec::new();
@@ -10777,36 +18271,158 @@ fn diff_line_numbers(text: &str) -> String {
             output.push(String::new());
         } else if let (Some(old_number), Some(new_number)) = (old, new) {
             if line.starts_with('+') {
-                output.push(format!("     {:>5}", new_number));
+                output.push(format!("      {new_number:>5}"));
                 new = Some(new_number + 1);
             } else if line.starts_with('-') {
-                output.push(format!("{:>5}      ", old_number));
+                output.push(format!("{old_number:>5}      "));
                 old = Some(old_number + 1);
-            } else {
-                output.push(format!("{old_number:>5} {:>5}", new_number));
+            } else if line.is_empty() || line.starts_with(' ') {
+                output.push(format!("{old_number:>5} {new_number:>5}"));
                 old = Some(old_number + 1);
                 new = Some(new_number + 1);
+            } else {
+                // `\ No newline at end of file` and anything else is not a file line.
+                output.push(String::new());
             }
         } else {
             output.push(String::new());
         }
     }
-    output.join("\r\n")
+    output
 }
 
-unsafe fn sync_diff_gutter(app: &App) {
-    const EM_GETFIRSTVISIBLELINE: u32 = 0x00ce;
-    let gutter = unsafe { control_by_id(app, ID_DIFF_GUTTER) };
-    if gutter.is_null() {
+/// Paints each visible diff line's label at that line's pixel position in the diff view,
+/// so the numbers stay aligned through fonts, bold hunk headers and partial-line scrolling.
+unsafe fn draw_diff_gutter(app: &App, draw: &DrawItemStruct) {
+    const EM_LINEINDEX: u32 = 0x00bb;
+    const EM_POSFROMCHAR: u32 = 0x00d6;
+    let rect = draw.item_rect;
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let brush = if high_contrast {
+        unsafe { GetSysColorBrush(15) }
+    } else {
+        unsafe { CreateSolidBrush(0x00f0_f0f0) }
+    };
+    if !brush.is_null() {
+        unsafe { FillRect(draw.dc, &rect, brush) };
+        if !high_contrast {
+            unsafe { DeleteObject(brush) };
+        }
+    }
+    if app.diff_gutter_lines.iter().all(String::is_empty) {
         return;
     }
-    let text = diff_line_numbers(&get_text(app.diff_view));
-    set_multiline_text(gutter, &text);
-    let first = unsafe { SendMessageW(app.diff_view, EM_GETFIRSTVISIBLELINE, 0, 0) };
-    unsafe {
-        SendMessageW(gutter, EM_SETSEL, 0, 0);
-        SendMessageW(gutter, EM_LINESCROLL, 0, first);
+    let mut font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
+    if font.is_null() {
+        font = unsafe { SendMessageW(app.diff_view, WM_GETFONT, 0, 0) } as Handle;
     }
+    let previous_font = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    unsafe {
+        SetBkMode(draw.dc, 1);
+        SetTextColor(
+            draw.dc,
+            if high_contrast {
+                GetSysColor(17)
+            } else {
+                0x0088_8888
+            },
+        );
+    }
+    let first = unsafe { SendMessageW(app.diff_view, EM_GETFIRSTVISIBLELINE, 0, 0) }.max(0);
+    // Stop at the diff's text area so no number sits beside its horizontal scroll bar.
+    let mut client = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut text_bottom = Point { x: 0, y: 0 };
+    unsafe {
+        GetClientRect(app.diff_view, &mut client);
+        text_bottom.y = client.bottom;
+        ClientToScreen(app.diff_view, &mut text_bottom);
+        ScreenToClient(draw.item_window, &mut text_bottom);
+    }
+    let bottom = text_bottom.y.min(rect.bottom);
+    for (line, label) in app
+        .diff_gutter_lines
+        .iter()
+        .enumerate()
+        .skip(first as usize)
+    {
+        let index = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, line, 0) };
+        if index < 0 {
+            break;
+        }
+        let mut point = Point { x: 0, y: 0 };
+        unsafe {
+            SendMessageW(
+                app.diff_view,
+                EM_POSFROMCHAR,
+                &mut point as *mut Point as usize,
+                index,
+            );
+            ClientToScreen(app.diff_view, &mut point);
+            ScreenToClient(draw.item_window, &mut point);
+        }
+        if point.y >= bottom {
+            break;
+        }
+        if label.is_empty() {
+            continue;
+        }
+        let text: Vec<u16> = label.encode_utf16().collect();
+        let mut label_rect = Rect {
+            left: rect.left + DIFF_GUTTER_PADDING,
+            top: point.y,
+            right: rect.right,
+            bottom,
+        };
+        unsafe {
+            DrawTextW(
+                draw.dc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut label_rect,
+                0x0020 | 0x0800,
+            );
+        }
+    }
+    if !previous_font.is_null() {
+        unsafe { SelectObject(draw.dc, previous_font) };
+    }
+}
+
+/// Tcl's `ui_diff_ln` is 11 diff-font characters wide with 4 pixels of padding per side.
+const DIFF_GUTTER_COLUMNS: i32 = 11;
+const DIFF_GUTTER_PADDING: i32 = 4;
+
+/// Resizes the gutter to `DIFF_GUTTER_COLUMNS` diff-font characters (at most a third of
+/// the diff pane) and gives the rest of the pane to the change map and diff view.
+fn fit_diff_gutter(rects: &mut [(u16, LayoutRect)], character_width: i32) {
+    let find =
+        |rects: &[(u16, LayoutRect)], id| rects.iter().position(|(rect_id, _)| *rect_id == id);
+    let (Some(gutter), Some(map), Some(diff)) = (
+        find(rects, ID_DIFF_GUTTER),
+        find(rects, ID_DIFF_MAP),
+        find(rects, ID_DIFF),
+    ) else {
+        return;
+    };
+    let left = rects[gutter].1.x;
+    let pane_width = rects[diff].1.x + rects[diff].1.width - left;
+    let map_width = rects[map].1.width;
+    let width = (character_width.max(1) * DIFF_GUTTER_COLUMNS + DIFF_GUTTER_PADDING * 2)
+        .min((pane_width - map_width) / 3)
+        .max(1);
+    rects[gutter].1.width = width;
+    rects[map].1.x = left + width;
+    rects[diff].1.x = left + width + map_width;
+    rects[diff].1.width = (pane_width - width - map_width).max(1);
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -10814,8 +18430,16 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 unsafe fn create_gui_font(window: Handle, font: &GuiFont) -> Handle {
-    let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-    let height = gui_font_height(font.size, dpi);
+    unsafe { create_gui_font_with_underline(window, font, false) }
+}
+
+unsafe fn create_gui_font_with_underline(
+    window: Handle,
+    font: &GuiFont,
+    underline: bool,
+) -> Handle {
+    let _ = window;
+    let height = gui_font_height(font.size);
     let face = wide(&font.family);
     let weight = if font.bold { 700 } else { 400 };
     unsafe {
@@ -10826,7 +18450,7 @@ unsafe fn create_gui_font(window: Handle, font: &GuiFont) -> Handle {
             0,
             weight,
             u32::from(font.italic),
-            0,
+            u32::from(underline),
             0,
             1,
             0,
@@ -10850,6 +18474,37 @@ fn commit_message_label() -> &'static str {
     "Commit Message:"
 }
 
+fn active_commit_message_label(
+    amend: bool,
+    merge: bool,
+    no_commits: bool,
+    metadata: Option<&LastCommitMetadata>,
+) -> String {
+    let mut label = if amend {
+        if metadata.is_some_and(|metadata| metadata.parent_count == 0) {
+            "Amended Initial Commit Message:"
+        } else if metadata.is_some_and(|metadata| metadata.parent_count > 1) {
+            "Amended Merge Commit Message:"
+        } else {
+            "Amended Commit Message:"
+        }
+    } else if merge {
+        "Merge Commit Message:"
+    } else if no_commits {
+        "Initial Commit Message:"
+    } else {
+        commit_message_label()
+    }
+    .to_owned();
+    if amend && let Some(metadata) = metadata {
+        label.push_str(&format!(
+            "   Author: {}   Date: {}",
+            metadata.author, metadata.author_date
+        ));
+    }
+    label
+}
+
 fn stage_changed_label() -> &'static str {
     "Stage Changed"
 }
@@ -10858,29 +18513,65 @@ fn amend_label() -> &'static str {
     "Amend Last Commit"
 }
 
-/// Converts a Tk font size to a LOGFONT character height (negative) for `dpi`.
-/// Tk treats positive sizes as points and negative sizes as pixels at 96 DPI.
-fn gui_font_height(size: i16, dpi: u32) -> i32 {
+/// Converts Tk's 96-DPI font size to a LOGFONT character height.
+fn gui_font_height(size: i16) -> i32 {
     let size = i32::from(size);
-    let dpi = dpi as i32;
     if size > 0 {
-        -((size * dpi + 36) / 72)
+        -((size * 96 + 36) / 72)
     } else {
-        -((-size * dpi + 48) / 96)
+        -(-size)
     }
+}
+
+unsafe fn font_line_height(window: Handle, font: Handle) -> i32 {
+    let dc = unsafe { GetDC(window) };
+    if dc.is_null() || font.is_null() {
+        return gui_font_height(-16).unsigned_abs() as i32;
+    }
+    let previous = unsafe { SelectObject(dc, font) };
+    let sample = wide("Ag");
+    let mut size = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(dc, sample.as_ptr(), 2, &mut size);
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(window, dc);
+    }
+    size.y.max(8)
 }
 
 /// Owns the HFONTs created for `gui.fontui`/`gui.fontdiff` and frees them on drop.
 struct GuiFontHandles {
     ui: Handle,
     diff: Handle,
+    link: Handle,
+    icon: Handle,
+    ui_line: i32,
+    diff_line: i32,
 }
 
 impl GuiFontHandles {
     unsafe fn new(window: Handle, ui: &GuiFont, diff: &GuiFont) -> Self {
+        let icon = GuiFont {
+            family: ui.family.clone(),
+            size: -10,
+            bold: true,
+            italic: false,
+        };
+        let ui_handle = unsafe { create_gui_font(window, ui) };
+        let diff_handle = unsafe { create_gui_font(window, diff) };
+        let link = unsafe { create_gui_font_with_underline(window, ui, true) };
+        let icon = unsafe { create_gui_font(window, &icon) };
+        let ui_line = unsafe { font_line_height(window, ui_handle) };
+        let diff_line = unsafe { font_line_height(window, diff_handle) };
         Self {
-            ui: unsafe { create_gui_font(window, ui) },
-            diff: unsafe { create_gui_font(window, diff) },
+            ui: ui_handle,
+            diff: diff_handle,
+            link,
+            icon,
+            ui_line,
+            diff_line,
         }
     }
 
@@ -10902,8 +18593,46 @@ impl GuiFontHandles {
         if !self.ui.is_null() {
             unsafe { EnumChildWindows(window, Some(set_child_font), self.ui as isize) };
         }
+        if !self.link.is_null() {
+            for id in [ID_REPOSITORY_PATH, ID_DIFF_HEADER_PATH] {
+                let path = unsafe { GetDlgItem(window, i32::from(id)) };
+                if !path.is_null() {
+                    unsafe { SendMessageW(path, WM_SETFONT, self.link as usize, 1) };
+                }
+            }
+        }
         self.apply(&[], diff_controls);
     }
+}
+
+unsafe extern "system" fn repository_path_subclass_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    _reference_data: usize,
+) -> isize {
+    if message == 0x0020 {
+        let cursor = unsafe { LoadCursorW(null_mut(), 32649 as *const u16) };
+        if !cursor.is_null() {
+            unsafe { SetCursor(cursor) };
+            return 1;
+        }
+    }
+    if message == WM_LBUTTONUP {
+        let parent = unsafe { GetParent(window) };
+        let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+        if !app.is_null()
+            && let Ok(state) = (unsafe { &*app }).try_borrow()
+        {
+            if let Err(error) = state.repository.explore_working_copy() {
+                set_text(state.status_text, &error.to_string());
+            }
+            return 0;
+        }
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 unsafe extern "system" fn set_child_font(child: Handle, font: isize) -> i32 {
@@ -10914,6 +18643,36 @@ unsafe extern "system" fn set_child_font(child: Handle, font: isize) -> i32 {
 thread_local! {
     /// The main window's `gui.fontui` HFONT, owned by `App::fonts`, reused by modal dialogs.
     static CURRENT_UI_FONT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe fn apply_modal_font(window: Handle) {
+    let font = CURRENT_UI_FONT.get();
+    if font != 0 {
+        unsafe { EnumChildWindows(window, Some(set_child_font), font as isize) };
+    }
+}
+
+unsafe fn window_ui_line_height(window: Handle) -> i32 {
+    let dc = unsafe { GetDC(window) };
+    if dc.is_null() {
+        return 24;
+    }
+    let font = CURRENT_UI_FONT.get();
+    let previous = if font == 0 {
+        null_mut()
+    } else {
+        unsafe { SelectObject(dc, font as Handle) }
+    };
+    let text: Vec<u16> = "Ag".encode_utf16().collect();
+    let mut size = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(window, dc);
+    }
+    size.y.max(24)
 }
 
 fn clamp_modal_geometry(requested: Rect, parent: Rect, work: Rect) -> Rect {
@@ -10933,13 +18692,23 @@ fn clamp_modal_geometry(requested: Rect, parent: Rect, work: Rect) -> Rect {
     }
 }
 
+fn clamp_main_window_geometry(requested: GuiWindowGeometry, work: Rect) -> GuiWindowGeometry {
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let width = requested.width.max(640.min(work_width)).min(work_width);
+    let height = requested.height.max(480.min(work_height)).min(work_height);
+    GuiWindowGeometry {
+        x: requested.x.clamp(work.left, work.right - width),
+        y: requested.y.clamp(work.top, work.bottom - height),
+        width,
+        height,
+    }
+}
+
 /// Applies the main window's UI font to a modal dialog, disables its owner, and shows it.
 unsafe fn show_modal(parent: Handle, window: Handle) {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
-    let font = CURRENT_UI_FONT.get();
-    if font != 0 {
-        unsafe { EnumChildWindows(window, Some(set_child_font), font as isize) };
-    }
+    unsafe { apply_modal_font(window) };
     let mut requested = Rect {
         left: 0,
         top: 0,
@@ -10979,7 +18748,7 @@ unsafe fn show_modal(parent: Handle, window: Handle) {
 
 impl Drop for GuiFontHandles {
     fn drop(&mut self) {
-        for font in [self.ui, self.diff] {
+        for font in [self.ui, self.diff, self.link, self.icon] {
             if !font.is_null() {
                 unsafe { DeleteObject(font) };
             }
@@ -11013,6 +18782,7 @@ unsafe extern "system" {
     fn SetMenu(window: Handle, menu: Handle) -> i32;
     fn MonitorFromWindow(window: Handle, flags: u32) -> Handle;
     fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
+    fn IsIconic(window: Handle) -> i32;
     fn EnableMenuItem(menu: Handle, id: u32, flags: u32) -> i32;
     fn CheckMenuItem(menu: Handle, id: u32, flags: u32) -> u32;
     fn GetMenuItemCount(menu: Handle) -> i32;
@@ -11038,22 +18808,138 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tk_font_sizes_scale_points_and_pixels_with_dpi() {
-        assert_eq!(gui_font_height(9, 96), -12);
-        assert_eq!(gui_font_height(10, 144), -20);
-        assert_eq!(gui_font_height(-14, 96), -14);
-        assert_eq!(gui_font_height(-14, 192), -28);
+    fn tk_font_sizes_use_tcl_96_dpi_semantics() {
+        assert_eq!(gui_font_height(9), -12);
+        assert_eq!(gui_font_height(10), -13);
+        assert_eq!(gui_font_height(-14), -14);
+    }
+
+    #[test]
+    fn story_details_message_includes_identity_state_and_description() {
+        let details = StoryDetails {
+            id: "191750".to_owned(),
+            title: "Correct reserve duplication".to_owned(),
+            state: "Active".to_owned(),
+            description: "Acceptance criteria\n- No duplicates".to_owned(),
+            url: "https://dev.azure.com/example/_workitems/edit/191750".to_owned(),
+        };
+        assert_eq!(
+            story_details_message(&details),
+            "Correct reserve duplication | Active\nWork item 191750\n\nAcceptance criteria\n- No duplicates"
+        );
+    }
+
+    #[test]
+    fn story_assignment_ids_are_positive_digits_without_leading_zeroes() {
+        assert!(is_valid_story_id("191750"));
+        assert!(!is_valid_story_id(""));
+        assert!(!is_valid_story_id("0191750"));
+        assert!(!is_valid_story_id("191750-fix"));
+        assert!(!is_valid_story_id("+191750"));
+        assert_eq!(
+            repository_story_tab_label("reports", "t/191750-fix", Some("191750")),
+            "Story 191750 | reports"
+        );
+        assert_eq!(repository_story_tab_label("other", "main", None), "other");
+    }
+
+    #[test]
+    fn collapsed_story_tabs_keep_active_representative_and_hidden_count_mapping() {
+        let repository = Repository::open(".").unwrap();
+        let mut repos = (0..3)
+            .map(|_| Win32RepoState::new(repository.clone()))
+            .collect::<Vec<_>>();
+        repos[0].current_head = "t/191750-a".to_owned();
+        repos[1].current_head = "t/191750-b".to_owned();
+        repos[2].current_head = "main".to_owned();
+        let collapsed = ["191750".to_owned()].into_iter().collect();
+        let collapsed_repositories = std::collections::HashSet::new();
+        assert_eq!(
+            repository_display_indices_from(
+                &repos,
+                1,
+                true,
+                &collapsed,
+                false,
+                &collapsed_repositories,
+            ),
+            [1, 2]
+        );
+        assert_eq!(
+            repository_display_indices_from(
+                &repos,
+                2,
+                true,
+                &collapsed,
+                false,
+                &collapsed_repositories,
+            ),
+            [0, 2]
+        );
+        assert_eq!(
+            repository_display_indices_from(
+                &repos,
+                1,
+                false,
+                &collapsed,
+                false,
+                &collapsed_repositories,
+            ),
+            [0, 1, 2]
+        );
+        let collapsed_repositories = [repository.common_dir().to_path_buf()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            repository_display_indices_from(
+                &repos,
+                1,
+                false,
+                &collapsed,
+                true,
+                &collapsed_repositories,
+            ),
+            [1]
+        );
+        assert_eq!(
+            story_ids(&repos),
+            ["191750".to_owned()].into_iter().collect()
+        );
     }
 
     #[test]
     fn ctrl_shortcuts_map_to_win32_commands() {
-        assert_eq!(win32_shortcut_command(VK_R, true), Some(ID_REFRESH));
-        assert_eq!(win32_shortcut_command(VK_S, true), Some(ID_SIGN_OFF));
-        assert_eq!(win32_shortcut_command(VK_RETURN, true), Some(ID_COMMIT));
-        assert_eq!(win32_shortcut_command(VK_R, false), None);
+        assert_eq!(TCN_SELCHANGE, 0xffff_fdd9);
+        assert_eq!(win32_shortcut_command(VK_R, true, false), Some(ID_REFRESH));
+        assert_eq!(win32_shortcut_command(VK_S, true, false), Some(ID_SIGN_OFF));
         assert_eq!(
-            win32_shortcut_command(VK_F, true),
+            win32_shortcut_command(VK_RETURN, true, false),
+            Some(ID_COMMIT)
+        );
+        assert_eq!(win32_shortcut_command(VK_R, false, false), None);
+        assert_eq!(
+            win32_shortcut_command(VK_F, true, false),
             Some(ID_DIFF_SEARCH_COMMAND)
+        );
+        assert_eq!(
+            win32_shortcut_command(VK_F3, false, true),
+            Some(ID_DIFF_PREVIOUS)
+        );
+        assert_eq!(
+            win32_shortcut_command(VK_F5, false, true),
+            Some(ID_RESCAN_ALL)
+        );
+        assert_eq!(
+            win32_shortcut_command(VK_TAB, true, false),
+            Some(ID_NEXT_REPOSITORY)
+        );
+        assert_eq!(
+            win32_shortcut_command(VK_TAB, true, true),
+            Some(ID_PREVIOUS_REPOSITORY)
+        );
+        assert_eq!(
+            win32_shortcut_command(0x59, true, false),
+            Some(ID_EDIT_REDO)
         );
         assert_eq!(
             file_list_shortcut_action(VK_SPACE, false, false),
@@ -11064,9 +18950,51 @@ mod tests {
             Some(false)
         );
         assert_eq!(file_list_shortcut_action(VK_SPACE, true, false), None);
+        assert_eq!(navigated_list_index(-1, 4, false), 1);
+        assert_eq!(navigated_list_index(-1, 4, true), 3);
+        assert_eq!(navigated_list_index(0, 4, true), 0);
+        assert_eq!(navigated_list_index(3, 4, false), 3);
+        assert_eq!(
+            partial_action_labels(false, 1),
+            (
+                "Stage Hunk For Commit",
+                "Stage Line For Commit",
+                "Revert Line"
+            )
+        );
+        assert_eq!(
+            partial_action_labels(true, 2),
+            (
+                "Unstage Hunk From Commit",
+                "Unstage Lines From Commit",
+                "Revert Lines"
+            )
+        );
+        assert_eq!(win32_focus_target(0x31), Some(MainFocusTarget::Unstaged));
+        assert_eq!(win32_focus_target(0x32), Some(MainFocusTarget::Staged));
+        assert_eq!(win32_focus_target(0x33), Some(MainFocusTarget::Diff));
+        assert_eq!(win32_focus_target(0x34), Some(MainFocusTarget::Commit));
+        assert_eq!(win32_focus_target(0x35), None);
+        assert!(modal_message_is_escape(&Message {
+            window: null_mut(),
+            message: WM_KEYDOWN,
+            wparam: VK_ESCAPE,
+            lparam: 0,
+            time: 0,
+            point: Point { x: 0, y: 0 },
+        }));
         assert_eq!(utf16_to_byte_offset("a😀b", 2), 5);
         assert_eq!(utf16_to_byte_offset("a😀b", 3), 5);
-        assert_eq!(win32_shortcut_command(0x54, true), None);
+        assert_eq!(win32_shortcut_command(0x54, true, false), Some(ID_STAGE));
+    }
+
+    #[test]
+    fn refresh_progress_reports_scan_completion_without_overflow() {
+        assert_eq!(refresh_progress(0, 0), None);
+        assert_eq!(refresh_progress(4, 4), Some((0, 0)));
+        assert_eq!(refresh_progress(4, 2), Some((2, 50)));
+        assert_eq!(refresh_progress(4, 0), Some((4, 100)));
+        assert_eq!(refresh_progress(4, 9), Some((0, 0)));
     }
 
     #[test]
@@ -11087,6 +19015,7 @@ mod tests {
             header_top: 116,
             list_top: 138,
             content_bottom: 720,
+            file_content_bottom: 720,
             gap: 8,
             min_column: 240,
             max_column: 380,
@@ -11097,6 +19026,15 @@ mod tests {
             pane_drag_at(322, 240, panes, bounds),
             Some(PaneDrag::FileColumn)
         );
+        for x in [316, 324] {
+            assert_eq!(
+                pane_drag_at(x, 240, panes, bounds),
+                Some(PaneDrag::FileColumn),
+                "sash edge {x} should remain draggable"
+            );
+        }
+        assert_eq!(pane_drag_at(315, 240, panes, bounds), None);
+        assert_eq!(pane_drag_at(325, 240, panes, bounds), None);
         assert_eq!(
             pane_drag_at(120, 322, panes, bounds),
             Some(PaneDrag::StagedHeight)
@@ -11134,6 +19072,281 @@ mod tests {
             Some(("refs/remotes/origin/main".to_owned(), false))
         );
         assert_eq!(selected_branch_choice(&local, &remote, 4), None);
+    }
+
+    #[test]
+    fn tracking_branch_names_strip_only_the_remote_name() {
+        assert_eq!(
+            tracking_branch_name("refs/remotes/origin/feature/nested"),
+            Some("feature/nested")
+        );
+        assert_eq!(tracking_branch_name("main"), None);
+    }
+
+    #[test]
+    fn win32_session_reads_supported_versions_and_restores_tab_state() {
+        assert!(is_supported_win32_session_version(1));
+        assert!(is_supported_win32_session_version(2));
+        assert!(is_supported_win32_session_version(3));
+        assert!(!is_supported_win32_session_version(4));
+        let legacy: Win32SavedSession = serde_json::from_str(
+            r#"{"version":1,"repositories":["C:\\repo"],"active_repository":"C:\\repo"}"#,
+        )
+        .unwrap();
+        assert!(legacy.tabs.is_empty());
+        let version_two: Win32SavedSession = serde_json::from_str(
+            r#"{"version":2,"repositories":["C:\\repo"],"active_repository":"C:\\repo"}"#,
+        )
+        .unwrap();
+        assert!(version_two.tabs.is_empty());
+
+        let with_tabs: Win32SavedSession = serde_json::from_str(
+            r#"{"version":1,"repositories":["C:\\repo"],"active_repository":"C:\\repo","tabs":[{"repository":"C:\\repo","commit_draft":"draft","amend_draft":true,"new_commit_draft":"original"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_tabs.tabs[0].commit_draft, "draft");
+        assert!(with_tabs.tabs[0].amend_draft);
+        assert_eq!(
+            with_tabs.tabs[0].new_commit_draft.as_deref(),
+            Some("original")
+        );
+        let with_story_grouping: Win32SavedSession = serde_json::from_str(
+            r#"{"version":2,"repositories":["C:\\repo"],"active_repository":"C:\\repo","group_by_story":true,"tabs":[{"repository":"C:\\repo","story_override":"191750"}]}"#,
+        )
+        .unwrap();
+        assert!(with_story_grouping.group_by_story);
+        assert_eq!(
+            with_story_grouping.tabs[0].story_override.as_deref(),
+            Some("191750")
+        );
+        assert_eq!(with_story_grouping.tabs[0].current_branch, "");
+        for grouping in ["repository", "story", "none"] {
+            let version_three: Win32SavedSession = serde_json::from_str(&format!(
+                r#"{{"version":3,"repositories":["C:\\repo"],"active_repository":"C:\\repo","tab_grouping":"{grouping}"}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                version_three.tab_grouping.as_deref(),
+                Some(grouping),
+                "v3 grouping should round-trip"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_tab_reorder_updates_active_index_without_losing_state() {
+        let first = Win32RepoState::new(Repository::open(".").unwrap());
+        let mut second = Win32RepoState::new(Repository::open(".").unwrap());
+        second.commit_draft = "second".to_owned();
+        let mut third = Win32RepoState::new(Repository::open(".").unwrap());
+        third.commit_draft = "third".to_owned();
+        let mut repos = vec![first, second, third];
+        assert_eq!(reorder_repository(&mut repos, 0, 1), Some(1));
+        assert_eq!(repos[0].commit_draft, "second");
+        assert_eq!(repos[1].commit_draft, "");
+        assert_eq!(repos[2].commit_draft, "third");
+        assert_eq!(reorder_repository(&mut repos, 1, 2), Some(2));
+        assert_eq!(repos[1].commit_draft, "third");
+        assert_eq!(repos[2].commit_draft, "");
+        assert_eq!(reorder_repository(&mut repos, 2, 0), Some(0));
+        assert_eq!(repos[0].commit_draft, "");
+        assert_eq!(repos[1].commit_draft, "second");
+        assert_eq!(reorder_repository(&mut repos, 1, 1), None);
+    }
+
+    #[test]
+    fn closing_tabs_selects_the_remaining_repository_deterministically() {
+        assert_eq!(active_repository_after_close(1, 1, 2), 1);
+        assert_eq!(active_repository_after_close(2, 1, 2), 1);
+        assert_eq!(active_repository_after_close(0, 2, 2), 0);
+        assert_eq!(active_repository_after_close(1, 0, 2), 0);
+        assert_eq!(active_repository_after_close(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn repository_tab_labels_keep_tcl_short_names() {
+        assert_eq!(repository_tab_label("git-gui", ""), "git-gui");
+        assert_eq!(repository_tab_label("git-gui", "feature/tabs"), "git-gui");
+        assert_eq!(
+            repository_story_tab_label("git-gui", "feature/tabs", Some("191750")),
+            "Story 191750 | git-gui"
+        );
+        assert_eq!(repository_tab_item_size(30, 28), (96, 38));
+        assert_eq!(repository_tab_item_size(400, 28), (452, 38));
+        assert_eq!(repository_tab_item_size(400, 100), (586, 44));
+    }
+
+    #[test]
+    fn repository_tabs_use_tcl_selected_and_unselected_colors() {
+        assert_eq!(repository_tab_colors(true), (0x00ff_ffff, 0x00a6_a6a6));
+        assert_eq!(repository_tab_colors(false), (0x00d9_d9d9, 0x00bf_bfbf));
+        let item = Rect {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 36,
+        };
+        assert_eq!(
+            repository_tab_face(item, true),
+            Rect {
+                left: 2,
+                top: 2,
+                right: 118,
+                bottom: 36,
+            }
+        );
+        assert_eq!(
+            repository_tab_face(item, false),
+            Rect {
+                left: 2,
+                top: 2,
+                right: 118,
+                bottom: 34,
+            }
+        );
+    }
+
+    #[test]
+    fn file_status_badges_are_semantic_not_raw_porcelain_codes() {
+        let modified = FileStatus {
+            path: PathBuf::from("modified.txt"),
+            index_status: ' ',
+            worktree_status: 'M',
+            is_submodule: false,
+        };
+        let untracked = FileStatus {
+            path: PathBuf::from("new.txt"),
+            index_status: '?',
+            worktree_status: '?',
+            is_submodule: false,
+        };
+        let staged = FileStatus {
+            index_status: 'A',
+            ..modified.clone()
+        };
+        assert_eq!(file_status_glyph(&modified, false), '•');
+        assert_eq!(file_status_glyph(&untracked, false), '?');
+        assert_eq!(file_status_glyph(&staged, true), '✓');
+    }
+
+    #[test]
+    fn diff_header_uses_shared_file_status_descriptions() {
+        let status = FileStatus {
+            path: PathBuf::from("sample.txt"),
+            index_status: ' ',
+            worktree_status: 'M',
+            is_submodule: false,
+        };
+        assert_eq!(
+            file_status_description(&status, false),
+            "Modified, not staged"
+        );
+        assert_eq!(
+            file_status_description(
+                &FileStatus {
+                    index_status: 'A',
+                    worktree_status: ' ',
+                    ..status
+                },
+                true
+            ),
+            "Staged for commit"
+        );
+    }
+
+    #[test]
+    fn recent_repositories_merge_case_insensitively_and_prefer_latest_paths() {
+        assert_eq!(
+            recent_repository_command_index(RECENT_REPOSITORY_COMMAND_BASE),
+            Some(0)
+        );
+        assert_eq!(
+            recent_repository_command_index(RECENT_REPOSITORY_COMMAND_BASE + 7),
+            Some(7)
+        );
+        assert_eq!(
+            recent_repository_command_index(
+                RECENT_REPOSITORY_COMMAND_BASE + RECENT_REPOSITORY_COMMAND_COUNT as u16
+            ),
+            None
+        );
+        let open = [r"C:\Repos\git-gui-rust".to_owned()];
+        let configured = [
+            r"c:\repos\git-gui-rust".to_owned(),
+            r"C:\Repos\git-gui".to_owned(),
+        ];
+        assert_eq!(
+            merge_recent_repository_paths(&open, &configured, 10),
+            [r"C:\Repos\git-gui", r"c:\repos\git-gui-rust"]
+        );
+        assert!(merge_recent_repository_paths(&open, &configured, 0).is_empty());
+    }
+
+    #[test]
+    fn spelling_choices_keep_issues_without_suggestions_and_cap_each_issue() {
+        let issues = vec![
+            SpellCheckIssue {
+                line: 1,
+                word: "teh".to_owned(),
+                character_offset: 0,
+                suggestions: (0..7).map(|index| format!("suggestion-{index}")).collect(),
+            },
+            SpellCheckIssue {
+                line: 3,
+                word: "unknown".to_owned(),
+                character_offset: 2,
+                suggestions: Vec::new(),
+            },
+        ];
+        let choices = spelling_choices(&issues);
+        assert_eq!(choices.len(), 6);
+        assert_eq!(choices[0].suggestion.as_deref(), Some("suggestion-0"));
+        assert_eq!(choices[4].suggestion.as_deref(), Some("suggestion-4"));
+        assert!(choices[5].suggestion.is_none());
+    }
+
+    #[test]
+    fn commit_comment_ranges_respect_prefix_and_utf16_offsets() {
+        assert_eq!(
+            commit_comment_ranges("Subject\n# comment\n;; skip\n", "#"),
+            vec![(8, 17)]
+        );
+        assert_eq!(
+            commit_comment_ranges("Fix café\n;; comment\n", ";;"),
+            vec![(9, 19)]
+        );
+    }
+
+    #[test]
+    fn repository_operations_create_and_clone_local_repositories() {
+        let root = std::env::temp_dir().join(format!(
+            "git-gui-win32-repository-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let created_path = root.join("created");
+        let created =
+            run_repository_operation(RepositoryPromptOperation::Create(created_path.clone()));
+        assert_eq!(created.results.len(), 1);
+        assert_eq!(created.results[0].0, created_path);
+        assert!(created.results[0].1.is_ok());
+
+        let cloned_path = root.join("cloned");
+        let cloned = run_repository_operation(RepositoryPromptOperation::Clone {
+            source: created_path.to_string_lossy().into_owned(),
+            path: cloned_path.clone(),
+            mode: CloneMode::FullCopy,
+            recursive: false,
+        });
+        assert_eq!(cloned.results.len(), 1);
+        assert_eq!(cloned.results[0].0, cloned_path);
+        assert!(cloned.results[0].1.is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -11276,6 +19489,50 @@ mod tests {
     }
 
     #[test]
+    fn restored_window_geometry_stays_on_visible_work_area() {
+        let work = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            clamp_main_window_geometry(
+                GuiWindowGeometry {
+                    x: -32_000,
+                    y: -32_000,
+                    width: 1600,
+                    height: 800,
+                },
+                work,
+            ),
+            GuiWindowGeometry {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 800,
+            }
+        );
+        assert_eq!(
+            clamp_main_window_geometry(
+                GuiWindowGeometry {
+                    x: 1700,
+                    y: 900,
+                    width: 500,
+                    height: 300,
+                },
+                work,
+            ),
+            GuiWindowGeometry {
+                x: 1280,
+                y: 600,
+                width: 640,
+                height: 480,
+            }
+        );
+    }
+
+    #[test]
     fn main_window_uses_tcl_section_labels() {
         assert_eq!(
             main_window_labels(),
@@ -11289,6 +19546,47 @@ mod tests {
         assert_eq!(commit_message_label(), "Commit Message:");
         assert_eq!(stage_changed_label(), "Stage Changed");
         assert_eq!(amend_label(), "Amend Last Commit");
+        let metadata = LastCommitMetadata {
+            author: "Rust Git GUI Test <rust-git-gui@example.invalid>".to_owned(),
+            author_date: "2026-11-19 16:10:02 -0500".to_owned(),
+            parent_count: 1,
+        };
+        assert_eq!(
+            active_commit_message_label(true, false, false, Some(&metadata)),
+            "Amended Commit Message:   Author: Rust Git GUI Test <rust-git-gui@example.invalid>   Date: 2026-11-19 16:10:02 -0500"
+        );
+        assert_eq!(
+            active_commit_message_label(
+                true,
+                false,
+                false,
+                Some(&LastCommitMetadata {
+                    parent_count: 0,
+                    ..metadata.clone()
+                })
+            ),
+            "Amended Initial Commit Message:   Author: Rust Git GUI Test <rust-git-gui@example.invalid>   Date: 2026-11-19 16:10:02 -0500"
+        );
+        assert_eq!(
+            active_commit_message_label(
+                true,
+                false,
+                false,
+                Some(&LastCommitMetadata {
+                    parent_count: 2,
+                    ..metadata
+                })
+            ),
+            "Amended Merge Commit Message:   Author: Rust Git GUI Test <rust-git-gui@example.invalid>   Date: 2026-11-19 16:10:02 -0500"
+        );
+        assert_eq!(
+            active_commit_message_label(false, true, false, None),
+            "Merge Commit Message:"
+        );
+        assert_eq!(
+            active_commit_message_label(false, false, true, None),
+            "Initial Commit Message:"
+        );
         assert_eq!(main_window_diff_header_color(), 0x0000_d7_ff);
         let about = about_text();
         assert!(about.contains("Win32"));
@@ -11297,7 +19595,10 @@ mod tests {
         let root = std::path::Path::new(r"C:\Repos\git-gui-rust");
         assert_eq!(
             main_window_title(root),
-            r"git-gui-rust - Git GUI Rust (C:\Repos\git-gui-rust)"
+            format!(
+                "git-gui-rust - Git GUI Rust v{} (C:\\Repos\\git-gui-rust)",
+                env!("CARGO_PKG_VERSION")
+            )
         );
         assert_eq!(
             selected_file_path_text(root, std::path::Path::new(r"rust\src\win32.rs"), true),
@@ -11305,6 +19606,24 @@ mod tests {
         );
         assert!(matches!(WM_MBUTTONUP, 0x0208));
         assert!(matches!(WM_MBUTTONDBLCLK, 0x0209));
+    }
+
+    #[test]
+    fn colored_file_headers_have_tcl_text_inset() {
+        let source = Rect {
+            left: 8,
+            top: 100,
+            right: 300,
+            bottom: 128,
+        };
+        assert_eq!(
+            colored_header_text_rect(ID_UNSTAGED_LABEL, source),
+            Rect { left: 12, ..source }
+        );
+        assert_eq!(
+            colored_header_text_rect(ID_DIFF_HEADER_FILE, source),
+            source
+        );
     }
 
     #[test]
@@ -11316,17 +19635,14 @@ mod tests {
     }
 
     #[test]
-    fn diff_display_keeps_hunks_and_file_lists_use_status_glyphs() {
+    fn diff_display_keeps_hunks_and_highlights_changes() {
         let diff = "diff --git a/demo.txt b/demo.txt\nindex 111..222 100644\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n";
         assert_eq!(diff_display_text(diff), "@@ -1 +1 @@\n-old\n+new\n");
-        let status = FileStatus {
-            path: PathBuf::from("demo.txt"),
-            index_status: 'M',
-            worktree_status: ' ',
-            is_submodule: false,
-        };
-        assert_eq!(file_status_glyph(&status, true), '✓');
-        assert_eq!(file_status_glyph(&status, false), '•');
+        assert!(diff_is_binary(
+            "Binary files a/data.bin and b/data.bin differ\n"
+        ));
+        assert!(diff_is_binary("GIT binary patch\nliteral 4\n"));
+        assert!(!diff_is_binary("@@ -1 +1 @@\n-old\n+new\n"));
         assert_eq!(
             diff_line_style("@@ -1 +1 @@", true),
             Some(DiffLineStyle::Hunk)
@@ -11341,20 +19657,352 @@ mod tests {
         );
         assert_eq!(diff_line_style(" context", true), None);
         assert_eq!(
-            diff_line_numbers("@@ -10,3 +20,4 @@\n context\n-old\n+new\n+extra\n"),
-            "\r\n   10    20\r\n   11      \r\n        21\r\n        22"
+            diff_line_numbers(
+                "@@ -10,3 +20,4 @@\n context\n-old\n+new\n\\ No newline at end of file\n+extra\n"
+            ),
+            [
+                "",
+                "   10    20",
+                "   11      ",
+                "         21",
+                "",
+                "         22"
+            ]
         );
         assert_eq!(diff_change_positions("one\n@@ a\nx\n@@ b\ny\n"), vec![1, 3]);
     }
 
     #[test]
-    fn diff_navigation_wraps_between_hunks() {
-        let text = "header\n@@ -1 +1 @@\na\n@@ -4 +4 @@\nb\n";
-        assert_eq!(target_diff_hunk_line(text, 0, true), Some(1));
-        assert_eq!(target_diff_hunk_line(text, 1, true), Some(3));
-        assert_eq!(target_diff_hunk_line(text, 3, true), Some(1));
-        assert_eq!(target_diff_hunk_line(text, 3, false), Some(1));
-        assert_eq!(target_diff_hunk_line(text, 1, false), Some(3));
+    fn diff_gutter_fits_eleven_columns_and_caps_on_narrow_panes() {
+        let rect = |x, width| LayoutRect {
+            x,
+            y: 0,
+            width,
+            height: 100,
+        };
+        let mut rects = vec![
+            (ID_DIFF_GUTTER, rect(100, 72)),
+            (ID_DIFF_MAP, rect(172, 12)),
+            (ID_DIFF, rect(184, 816)),
+        ];
+        fit_diff_gutter(&mut rects, 10);
+        assert_eq!(rects[0].1, rect(100, 118));
+        assert_eq!(rects[1].1, rect(218, 12));
+        assert_eq!(rects[2].1, rect(230, 770));
+
+        let mut narrow = vec![
+            (ID_DIFF_GUTTER, rect(0, 72)),
+            (ID_DIFF_MAP, rect(72, 12)),
+            (ID_DIFF, rect(84, 228)),
+        ];
+        fit_diff_gutter(&mut narrow, 10);
+        assert_eq!(narrow[0].1.width, 100);
+        assert_eq!(narrow[2].1.x + narrow[2].1.width, 312);
+    }
+
+    #[test]
+    fn diff_navigation_visits_each_change_block_and_wraps() {
+        let text = "header\n@@ -1,4 +1,5 @@\n-old\n+new\n+extra\n context\n-tail\n+end\n@@ -10 +12 @@\n-a\n+b\n";
+        assert_eq!(diff_change_block_positions(text), vec![2, 6, 9]);
+        assert_eq!(target_diff_change_line(text, 0, true), Some(2));
+        assert_eq!(target_diff_change_line(text, 2, true), Some(6));
+        assert_eq!(target_diff_change_line(text, 6, true), Some(9));
+        assert_eq!(target_diff_change_line(text, 9, true), Some(2));
+        assert_eq!(target_diff_change_line(text, 0, false), Some(9));
+        assert_eq!(target_diff_change_line(text, 6, false), Some(2));
+    }
+
+    #[test]
+    fn diff_navigation_ignores_header_markers_and_empty_previews() {
+        let text = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n context\n";
+        assert!(diff_change_block_positions(text).is_empty());
+        assert_eq!(target_diff_change_line(text, 0, true), None);
+        assert_eq!(
+            target_diff_change_line("No diff for this selection.", 0, false),
+            None
+        );
+    }
+
+    #[test]
+    fn main_layout_preserves_three_rows_in_both_file_lists() {
+        let hidden: Vec<u16> = MENU_ONLY_CONTROLS
+            .into_iter()
+            .chain(CONFLICT_CONTROLS)
+            .chain(COMPACT_MENU_CONTROLS)
+            .chain(INTERNAL_TOOLBAR_CONTROLS)
+            .chain([
+                ID_HISTORY_LABEL,
+                ID_HISTORY_LIST,
+                ID_STORY_TITLE,
+                ID_STORY_DETAILS,
+                ID_STORY_REFRESH,
+            ])
+            .filter(|id| !matches!(*id, ID_BRANCH_LABEL | ID_BRANCH_LIST))
+            .collect();
+        let metrics = LayoutMetrics::from_line_height(22);
+        let layout = main_layout(
+            1600,
+            900,
+            metrics,
+            Some(GuiPaneGeometry {
+                file_column: 320,
+                staged_height: 1,
+            }),
+            &|_| 100,
+            &|id| !hidden.contains(&id),
+        );
+        let unstaged = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_UNSTAGED_LIST)
+            .unwrap()
+            .1;
+        let staged = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_STAGED_LIST)
+            .unwrap()
+            .1;
+        assert!(unstaged.height >= file_list_row_height(metrics.line) * 3);
+        assert!(staged.height >= file_list_row_height(metrics.line) * 3);
+    }
+
+    #[test]
+    fn main_layout_keeps_twenty_percent_file_column_floor() {
+        let shown = |id: u16| !INTERNAL_TOOLBAR_CONTROLS.contains(&id);
+        for (width, restored, minimum) in [(1600, 300, 320), (1920, 300, 384), (800, 100, 300)] {
+            let layout = main_layout(
+                width,
+                900,
+                LayoutMetrics::from_line_height(22),
+                Some(GuiPaneGeometry {
+                    file_column: restored,
+                    staged_height: 120,
+                }),
+                &|_| 80,
+                &shown,
+            );
+            assert_eq!(layout.bounds.min_column, minimum);
+            assert!(layout.panes.file_column >= minimum);
+            let unstaged = layout
+                .rects
+                .iter()
+                .find(|(id, _)| *id == ID_UNSTAGED_LIST)
+                .unwrap()
+                .1;
+            let diff = layout
+                .rects
+                .iter()
+                .find(|(id, _)| *id == ID_DIFF)
+                .unwrap()
+                .1;
+            assert_eq!(unstaged.x + unstaged.width, layout.panes.file_column - 2);
+            assert!(diff.x >= layout.panes.file_column + 3);
+        }
+    }
+
+    #[test]
+    fn main_layout_keeps_story_row_and_file_column_cap_at_narrow_width() {
+        let shown = |id: u16| {
+            !INTERNAL_TOOLBAR_CONTROLS.contains(&id)
+                && !MENU_ONLY_CONTROLS.contains(&id)
+                && !CONFLICT_CONTROLS.contains(&id)
+        };
+        let layout = main_layout(
+            800,
+            760,
+            LayoutMetrics::from_line_height(22),
+            Some(GuiPaneGeometry {
+                file_column: 700,
+                staged_height: 120,
+            }),
+            &|id| match id {
+                ID_STORY_DETAILS | ID_STORY_REFRESH => 72,
+                _ => 100,
+            },
+            &shown,
+        );
+        assert_eq!(layout.bounds.max_column, 300);
+        assert_eq!(layout.panes.file_column, 300);
+        let staged = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_STAGED_LIST)
+            .unwrap()
+            .1;
+        assert_eq!(staged.y + staged.height, layout.bounds.file_content_bottom);
+        let story: Vec<_> = [ID_STORY_TITLE, ID_STORY_DETAILS, ID_STORY_REFRESH]
+            .into_iter()
+            .map(|id| {
+                *layout
+                    .rects
+                    .iter()
+                    .find(|(control_id, _)| *control_id == id)
+                    .unwrap_or_else(|| panic!("missing story control {id}"))
+            })
+            .map(|(_, rect)| rect)
+            .collect();
+        assert!(
+            story
+                .iter()
+                .all(|rect| rect.x >= 8 && rect.x + rect.width <= 792)
+        );
+        assert!(story[0].x + story[0].width <= story[1].x);
+        assert!(story[1].x + story[1].width <= story[2].x);
+        let path = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_REPOSITORY_PATH)
+            .unwrap()
+            .1;
+        assert!(story[0].y > path.y, "narrow layout must keep a separate story row");
+    }
+
+    #[test]
+    fn main_layout_shares_tcl_repository_branch_header_row() {
+        let shown = |id: u16| {
+            !INTERNAL_TOOLBAR_CONTROLS.contains(&id)
+                || matches!(id, ID_BRANCH_LABEL | ID_BRANCH_VALUE)
+        };
+        let layout = main_layout(
+            1200,
+            800,
+            LayoutMetrics::from_line_height(22),
+            None,
+            &|id| match id {
+                ID_BRANCH_LABEL => 130,
+                _ => 100,
+            },
+            &shown,
+        );
+        let rect = |id| {
+            layout
+                .rects
+                .iter()
+                .find(|(control_id, _)| *control_id == id)
+                .unwrap()
+                .1
+        };
+        let path = rect(ID_REPOSITORY_PATH);
+        let branch_label = rect(ID_BRANCH_LABEL);
+        let branch_value = rect(ID_BRANCH_VALUE);
+        let tabs = rect(ID_REPOSITORY_TABS);
+        assert!(
+            tabs.y + tabs.height < path.y,
+            "separator must not overlap metadata"
+        );
+        let rescan = rect(ID_RESCAN_ALL);
+        assert!(rescan.y + rescan.height <= tabs.y + tabs.height);
+        assert_eq!(path.y, branch_label.y);
+        assert_eq!(path.y, branch_value.y);
+        let story = rect(ID_STORY_TITLE);
+        assert_eq!(path.y, story.y);
+        assert!(branch_value.x + branch_value.width <= story.x);
+        assert!(path.x + path.width < branch_label.x);
+        assert!(branch_label.x + branch_label.width <= branch_value.x);
+    }
+
+    #[test]
+    fn main_layout_packs_tcl_action_buttons_without_gaps() {
+        let shown = |id: u16| {
+            matches!(
+                id,
+                ID_REPOSITORY_TABS
+                    | ID_REPOSITORY_PATH
+                    | ID_BRANCH_LABEL
+                    | ID_BRANCH_VALUE
+                    | ID_STAGED_LABEL
+                    | ID_STAGED_LIST
+                    | ID_UNSTAGED_LABEL
+                    | ID_UNSTAGED_LIST
+                    | ID_DIFF
+                    | ID_DIFF_HEADER_STATUS
+                    | ID_COMMIT_MESSAGE
+                    | ID_COMMIT_LABEL
+                    | ID_AMEND_CHECK
+                    | ID_STATUS
+                    | ID_BUSY_PROGRESS
+                    | ID_REFRESH
+                    | ID_STAGE_ALL
+                    | ID_SIGN_OFF
+                    | ID_COMMIT
+                    | ID_PUSH_DIALOG
+            )
+        };
+        let layout = main_layout(
+            1200,
+            800,
+            LayoutMetrics::from_line_height(24),
+            None,
+            &|_| 100,
+            &shown,
+        );
+        let rect = |id| {
+            layout
+                .rects
+                .iter()
+                .find(|(control_id, _)| *control_id == id)
+                .unwrap()
+                .1
+        };
+        let refresh = rect(ID_REFRESH);
+        let stage = rect(ID_STAGE_ALL);
+        let sign_off = rect(ID_SIGN_OFF);
+        let push = rect(ID_PUSH_DIALOG);
+        let commit_message = rect(ID_COMMIT_MESSAGE);
+        assert_eq!(refresh.y + refresh.height, stage.y);
+        assert_eq!(stage.y + stage.height, sign_off.y);
+        assert_eq!(push.x + push.width, commit_message.x);
+        assert_eq!(rect(ID_UNSTAGED_LABEL).y, rect(ID_DIFF_HEADER_STATUS).y);
+    }
+
+    #[test]
+    fn file_list_split_favors_populated_list_and_keeps_three_rows() {
+        let split = file_list_split_height(500, 6, 0, 20);
+        assert!(split > 250);
+        assert!(500 - split >= 60);
+        assert_eq!(file_list_split_height(500, 0, 0, 20), 250);
+        let nested_children = file_list_split_height(500, 1, 8, 20);
+        assert!(
+            500 - nested_children > nested_children / 3,
+            "displayed nested rows should give the staged pane more height"
+        );
+    }
+
+    #[test]
+    fn file_list_rows_match_ui_text_without_excess_padding() {
+        assert_eq!(file_list_row_height(16), 20);
+        assert_eq!(file_list_row_height(30), 34);
+        assert_eq!(file_list_row_height(1), 12);
+    }
+
+    #[test]
+    fn file_list_icons_match_tcl_bitmap_dimensions() {
+        assert_eq!((TCL_FILE_ICON_WIDTH, TCL_FILE_ICON_HEIGHT), (14, 15));
+        assert_eq!(file_list_horizontal_extent(100, 96), 129);
+        assert_eq!(file_list_horizontal_extent(100, 144), 144);
+        assert_eq!(file_list_selection_colors(true), (0x00c5_6a00, 0x00ff_ffff));
+        assert_eq!(
+            file_list_selection_colors(false),
+            (0x00d3_d3_d3, 0x0000_0000)
+        );
+        assert_eq!(file_list_icon_left(8, false, 96), 13);
+        assert_eq!(file_list_icon_left(8, true, 96), 31);
+        assert_eq!(file_list_icon_left(8, false, 192), 18);
+        assert_eq!(dpi_scale(14, 144), 21);
+        assert!(!tcl_framed_control(ID_DIFF));
+        assert!(tcl_framed_control(ID_COMMIT_MESSAGE));
+        assert!(!tcl_framed_control(ID_UNSTAGED_LIST));
+        assert!(!tcl_framed_control(ID_STAGED_LIST));
+        assert!(!tcl_framed_control(ID_DIFF_HEADER_PATH));
+    }
+
+    #[test]
+    fn commit_editor_width_uses_configured_columns_and_available_space() {
+        assert_eq!(commit_editor_width(75, 12, 1600), 916);
+        assert_eq!(commit_editor_width(99, 20, 900), 900);
+        assert_eq!(commit_editor_width(0, 12, 900), 900);
+        assert_eq!(commit_editor_width(1, 2, 200), 24);
     }
 
     #[test]
@@ -11364,7 +20012,14 @@ mod tests {
             .chain(CONFLICT_CONTROLS)
             .chain(COMPACT_MENU_CONTROLS)
             .chain(INTERNAL_TOOLBAR_CONTROLS)
-            .chain([ID_HISTORY_LABEL, ID_HISTORY_LIST])
+            .chain([
+                ID_HISTORY_LABEL,
+                ID_HISTORY_LIST,
+                ID_STORY_TITLE,
+                ID_STORY_DETAILS,
+                ID_STORY_REFRESH,
+            ])
+            .filter(|id| !matches!(*id, ID_BRANCH_LABEL | ID_BRANCH_LIST))
             .collect();
         let combos = [ID_BRANCH_LIST, ID_REMOTE_LIST, ID_TAG_LIST, ID_TOOL_LIST];
         for (line, width, height) in [(16, 1600, 800), (28, 1600, 800), (30, 1280, 1000)] {
@@ -11406,7 +20061,7 @@ mod tests {
                 }
             }
             let button = rects.iter().find(|(id, _)| *id == ID_REFRESH).unwrap().1;
-            assert_eq!(button.height, line);
+            assert_eq!(button.height, line + 12);
         }
         // With Tcl-style menus, the user's 16pt (28px line) font still leaves a usable diff.
         let layout = main_layout(
@@ -11418,7 +20073,80 @@ mod tests {
             &|id| !hidden.contains(&id),
         );
         assert!(layout.rects.iter().all(|(id, _)| !hidden.contains(id)));
-        assert_eq!(layout.bounds.header_top, 8);
+        assert_eq!(
+            layout.bounds.header_top,
+            11 + LayoutMetrics::from_line_height(28).label * 2
+                + LayoutMetrics::from_line_height(28).gap
+        );
+        let tabs = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_REPOSITORY_TABS)
+            .unwrap()
+            .1;
+        assert_eq!(tabs.height, LayoutMetrics::from_line_height(28).line + 10);
+        for id in [ID_DIFF_HEADER_PATH, ID_DIFF_PREVIOUS, ID_DIFF_NEXT] {
+            assert_eq!(
+                layout
+                    .rects
+                    .iter()
+                    .find(|(control, _)| *control == id)
+                    .unwrap()
+                    .1
+                    .height,
+                LayoutMetrics::from_line_height(28).label,
+                "diff control {id} should align with its header row"
+            );
+        }
+        assert!(layout.rects.iter().any(|(id, _)| *id == ID_BRANCH_VALUE));
+        assert!(!layout.rects.iter().any(|(id, _)| *id == ID_BRANCH_LIST));
+        assert!(layout.panes.file_column >= 300);
+        let stage_changed = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_STAGE_ALL)
+            .unwrap()
+            .1;
+        assert!(stage_changed.width >= 28 * 9 / 2 + 28);
+        let commit_message = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_COMMIT_MESSAGE)
+            .unwrap()
+            .1;
+        assert!(
+            commit_message.height >= 28 * 9,
+            "commit editor should show Tcl's nine text lines: {commit_message:?}"
+        );
+        let mut split_font_metrics = LayoutMetrics::from_line_height(28);
+        split_font_metrics.commit_line = 16;
+        let split_font_layout = main_layout(
+            1600,
+            800,
+            split_font_metrics,
+            None,
+            &|_| 28 * 9 / 2,
+            &|id| !hidden.contains(&id),
+        );
+        let split_font_commit = split_font_layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_COMMIT_MESSAGE)
+            .unwrap()
+            .1;
+        assert!(split_font_commit.height >= 16 * 9);
+        assert!(split_font_commit.height < commit_message.height);
+        assert!(
+            commit_message.x >= layout.panes.file_column + 4,
+            "Tcl keeps the commit area in the right pane: {commit_message:?}"
+        );
+        let push = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_PUSH_DIALOG)
+            .unwrap()
+            .1;
+        assert!(push.y + push.height <= commit_message.y + commit_message.height);
         let diff = layout
             .rects
             .iter()
@@ -11449,6 +20177,11 @@ mod tests {
 
     #[test]
     fn menu_bar_reaches_every_hidden_toolbar_action_once() {
+        let repository_items = main_menu_items()[0].1;
+        assert_eq!(
+            repository_items[0],
+            ("Open Repository in New Tab...", ID_OPEN_REPOSITORY)
+        );
         let mut ids: Vec<u16> = main_menu_items()
             .iter()
             .flat_map(|(_, items)| items.iter().map(|&(_, id)| id))
@@ -11457,10 +20190,46 @@ mod tests {
         for id in MENU_ONLY_CONTROLS.into_iter().chain(CONFLICT_CONTROLS) {
             assert!(ids.contains(&id), "control {id} is unreachable");
         }
+        assert!(!PRIMARY_ACTIONS.contains(&ID_CHECK_SPELLING));
+        assert_eq!(
+            PRIMARY_ACTIONS,
+            [
+                ID_REFRESH,
+                ID_STAGE_ALL,
+                ID_SIGN_OFF,
+                ID_COMMIT,
+                ID_PUSH_DIALOG,
+            ]
+        );
         let count = ids.len();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), count, "a command appears in two menus");
+    }
+
+    #[test]
+    fn main_menu_commands_have_one_command_route() {
+        for (_, items) in main_menu_items() {
+            for &(_, id) in items {
+                if id == 0 {
+                    continue;
+                }
+                assert!(
+                    main_menu_command_has_direct_handler(id)
+                        || main_control_command_is_routed(id, BN_CLICKED),
+                    "menu command {id} has no handler"
+                );
+            }
+        }
+        assert!(!main_control_command_is_routed(
+            RECENT_REPOSITORY_COMMAND_BASE,
+            BN_CLICKED
+        ));
+        assert!(!main_control_command_is_routed(
+            TOOL_MENU_COMMAND_BASE,
+            BN_CLICKED
+        ));
+        assert!(main_menu_command_has_direct_handler(ID_SHOW_LAST_ERROR));
     }
 
     #[test]
@@ -11469,7 +20238,7 @@ mod tests {
         assert_eq!(
             parse(&["citool"]),
             RunOptions {
-                repository_path: None,
+                repository_paths: Vec::new(),
                 citool: true,
                 amend: false,
             }
@@ -11477,7 +20246,7 @@ mod tests {
         assert_eq!(
             parse(&["citool", "--amend", "C:\\repo"]),
             RunOptions {
-                repository_path: Some(PathBuf::from("C:\\repo")),
+                repository_paths: vec![PathBuf::from("C:\\repo")],
                 citool: true,
                 amend: true,
             }
@@ -11485,14 +20254,17 @@ mod tests {
         assert_eq!(
             parse(&["C:\\repo"]),
             RunOptions {
-                repository_path: Some(PathBuf::from("C:\\repo")),
+                repository_paths: vec![PathBuf::from("C:\\repo")],
                 citool: false,
                 amend: false,
             }
         );
         assert!(parse_run_options(["citool", "--bad"].map(OsString::from)).is_err());
         assert!(parse_run_options(["citool", "one", "two"].map(OsString::from)).is_err());
-        assert!(parse_run_options(["one", "two"].map(OsString::from)).is_err());
+        assert_eq!(
+            parse(&["one", "two"]).repository_paths,
+            vec![PathBuf::from("one"), PathBuf::from("two")]
+        );
     }
 
     #[test]
