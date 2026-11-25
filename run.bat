@@ -5,7 +5,9 @@ set "PATH=%ProgramFiles%\Git\cmd;%ProgramFiles%\Git\usr\bin;%ProgramFiles%\Git\u
 set "APP=%~dp0rust\target\debug\git-gui-rust.exe"
 if not exist "%APP%" goto missing
 if not "%~1"=="" goto launch_args
-start "" "%APP%" "%~dp0."
+pushd "%~dp0."
+start "" "%APP%"
+popd
 exit /b
 
 :launch_args

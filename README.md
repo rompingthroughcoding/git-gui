@@ -206,6 +206,13 @@ assignment as egui-only workflows.
 
 ### Tab grouping tests
 
+The experimental `rust\tools\win32-tab-integration.ps1` harness records isolated
+Win32 session checks. Recorded failures force `passed=false` and a failing
+invocation. Tab cycling and close checks use application commands, not physical
+clicks; only reorder uses mouse gestures. Reorder checks preserve the active
+repository and every tab's commit draft. Physical middle-click and transient
+repaint behavior still need separate live verification.
+
 Run `tclsh t/tab-grouping.tcl` with Tk available and Git's runtime commands
 on `PATH` (on Windows, the same Git `usr/bin` and `ucrt64/bin` directories
 used by `run.bat`). The tests use temporary repositories and an isolated
@@ -277,7 +284,9 @@ The Repository menu provides Tcl's **Database Statistics**, **Compress
 Database**, and **Verify Database** commands. Each runs on the Git worker and
 presents Git's completed output in a read-only result dialog. Win32 accepts
 multiple repository paths and shows them as native tabs; **Open Repository**
-adds another tab, **Choose Repositories...** opens multiple recent paths in one
+adds another tab through a chooser that lists recent repositories, accepts a
+pasted or typed path, and retains a **Browse...** button. **Choose
+Repositories...** opens multiple recent paths in one
 background batch while retaining any successful selections. **Open Recent In
 New Tab** is an attached cascading submenu populated from the open roots and
 global `gui.recentrepo` entries, matching the original fork. Selecting a path
@@ -287,7 +296,9 @@ cannot block the native UI. `Ctrl+Shift+O` opens a compact direct picker for
 the same list. The multi-select Choose Repositories dialog remains available
 separately with `Ctrl+Shift+P`; its 820-by-600 default layout derives every
 control size from the current UI font and live client area, so labels, paths,
-buttons, and scrollbars stay readable without clipping while resizing.
+buttons, path entry, **Browse...**, and scrollbars stay readable without
+clipping while resizing. The single-repository chooser uses the same direct
+path and browse controls.
 Recent/chooser menu commands remain available while a focus-triggered refresh
 is in progress; selecting a path cancels the stale preview/refresh work before
 starting the repository worker. **Create New Repository** initializes
@@ -774,7 +785,11 @@ Commit metadata is requested from Git as UTF-8 independently of file content.
 
 The diff pane supports **Stage Hunk**, **Stage Line**, **Unstage Hunk**,
 **Unstage Line**, and confirmed **Revert Line**, **Revert Lines**, and **Revert
-Hunk** actions. These also work for untracked text files: stage selected lines
+Hunk** actions. The Win32 **Commit > Side-by-Side Diff** toggle (also available
+from the diff context menu) pairs old and new lines on one row while retaining
+the original unified patch for navigation and partial operations. The choice is
+saved in the Win32 session; binary previews remain unified.
+These partial actions also work for untracked text files: stage selected lines
 while leaving the rest unstaged, or unstage lines again without removing the
 working file. An untracked file is a single addition hunk, so staging that hunk
 stages the whole file. Reverting that hunk empties the untracked file without

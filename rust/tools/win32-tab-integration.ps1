@@ -174,20 +174,6 @@ public static class GitGuiNative
         };
     }
 
-    public static Rect TabRect(IntPtr tab, int index)
-    {
-        IntPtr memory = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Rect)));
-        try
-        {
-            SendMessage(tab, 0x130a, (UIntPtr)index, memory);
-            return (Rect)Marshal.PtrToStructure(memory, typeof(Rect));
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(memory);
-        }
-    }
-
     public static IntPtr MakeLParam(int x, int y)
     {
         return new IntPtr((y << 16) | (x & 0xffff));
@@ -349,7 +335,7 @@ function Get-StableTabScreenPoint {
     throw "Could not obtain stable screen coordinates for tab $Index."
 }
 
-function Click-Tab {
+function Select-TabUsingCommand {
     param(
         [Parameter(Mandatory)] [System.Diagnostics.Process] $Process,
         [Parameter(Mandatory)] [IntPtr] $Tab,
@@ -357,7 +343,11 @@ function Click-Tab {
     )
     $main = Get-MainWindow $Process
     $selected = [GitGuiNative]::TabSelection($Tab)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ($selected -ne $Index) {
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Tab cycling did not select tab $Index."
+        }
         $forward = if (
             ($Index -gt $selected) -and
             ($Index - $selected -le [GitGuiNative]::TabCount($Tab) / 2)
@@ -374,18 +364,6 @@ function Click-Tab {
             [IntPtr]::Zero)
         Start-Sleep -Milliseconds 200
         $selected = [GitGuiNative]::TabSelection((Get-TabControl $Process))
-    }
-}
-
-function Get-TabPoint {
-    param(
-        [Parameter(Mandatory)] [IntPtr] $Tab,
-        [Parameter(Mandatory)] [int] $Index
-    )
-    $rect = [GitGuiNative]::TabRect($Tab, $Index)
-    [pscustomobject]@{
-        X = [int] (($rect.Left + $rect.Right) / 2)
-        Y = [int] (($rect.Top + $rect.Bottom) / 2)
     }
 }
 
@@ -432,12 +410,23 @@ function Drag-Tab {
     Assert-True (
         $originalActiveIndex -ge 0
     ) 'The original active repository disappeared during reorder.'
-    if ($afterMove.active_repository -ne $originalActiveRepository) {
-        Click-Tab $Process (Get-TabControl $Process) $originalActiveIndex
+    Assert-True (
+        $afterMove.active_repository -eq $originalActiveRepository
+    ) 'Tab reorder changed the active repository.'
+    foreach ($beforeTab in $beforeMove.tabs) {
+        $afterTab = @($afterMove.tabs | Where-Object {
+            $_.repository -eq $beforeTab.repository
+        })
+        Assert-True ($afterTab.Count -eq 1) 'Tab reorder lost or duplicated repository state.'
+        Assert-True (
+            $afterTab[0].commit_draft -ceq $beforeTab.commit_draft -and
+            $afterTab[0].amend_draft -eq $beforeTab.amend_draft -and
+            $afterTab[0].new_commit_draft -ceq $beforeTab.new_commit_draft
+        ) 'Tab reorder changed a repository commit draft.'
     }
 }
 
-function MiddleClose-Tab {
+function Invoke-DeferredTabClose {
     param(
         [Parameter(Mandatory)] [System.Diagnostics.Process] $Process,
         [Parameter(Mandatory)] [IntPtr] $Tab,
@@ -450,14 +439,14 @@ function MiddleClose-Tab {
         [IntPtr]::Zero)
 }
 
-function Invoke-ContextMenuClose {
+function Invoke-TabCloseCommand {
     param(
         [Parameter(Mandatory)] [System.Diagnostics.Process] $Process,
         [Parameter(Mandatory)] [IntPtr] $Tab,
         [Parameter(Mandatory)] [int] $Index
     )
     $main = Get-MainWindow $Process
-    Click-Tab $Process $Tab $Index
+    Select-TabUsingCommand $Process $Tab $Index
     [void] [GitGuiNative]::SendMessage(
         $main,
         $script:WM_Command,
@@ -639,6 +628,7 @@ $results = [ordered]@{
     started_utc = [DateTime]::UtcNow.ToString('o')
     checks = @()
     failed_checks = @()
+    passed = $false
 }
 
 function Add-Check {
@@ -693,10 +683,10 @@ try {
         $value = Read-Session $sessionPath
         if ($value.active_repository -eq $CanonicalRepository[1]) { return $value }
         $currentTab = Get-TabControl $process
-        Click-Tab $process $currentTab 1
+        Select-TabUsingCommand $process $currentTab 1
         Start-Sleep -Milliseconds 250
         $false
-    } 'Clicking the first tab did not switch the active repository.'
+    } 'Tab cycling did not switch the active repository.'
     $tab = Get-TabControl $process
     $results.tab_geometry.selected_after = [GitGuiNative]::TabSelection($tab)
     Add-Check 'switches tabs through cycle command' {
@@ -815,17 +805,17 @@ try {
 
     Wait-ForTabIdle $process
     $tab = Get-TabControl $process
-    Invoke-ContextMenuClose $process $tab 1
+    Invoke-TabCloseCommand $process $tab 1
     $session = Wait-Until {
         $value = Read-Session $sessionPath
         if ($value.repositories.Count -eq 2 -and $value.repositories -notcontains $CanonicalRepository[2]) { $value }
-    } 'Closing a tab through its context menu failed.'
+    } 'Closing a tab through its command failed.'
     $tab = Get-TabControl $process
     Wait-Until {
         $tab = Get-TabControl $process
         [GitGuiNative]::TabCount($tab) -eq 2
     } 'The UI did not remove the context-closed tab.' | Out-Null
-    Add-Check 'closes a tab through context menu' {
+    Add-Check 'closes a tab through its command' {
         Assert-True ([GitGuiNative]::TabCount($tab) -eq 2) 'Context close left an extra tab visible.'
     }
 
@@ -898,17 +888,17 @@ try {
     Add-Check 'delivers refresh completion' { Assert-True $true 'Refresh completion failed.' }
 
     $tab = Get-TabControl $process
-    MiddleClose-Tab $process $tab 0
+    Invoke-DeferredTabClose $process $tab 0
     Wait-Until {
         $tab = Get-TabControl $process
         [GitGuiNative]::TabCount($tab) -eq 1
-    } 'Middle-click did not close the selected tab.' | Out-Null
+    } 'Deferred close did not close the selected tab.' | Out-Null
     $session = Wait-Until {
         $value = Read-Session $sessionPath
         if ($value.repositories.Count -eq 1) { $value }
-    } 'Middle-click close did not persist the remaining tab.'
-    Add-Check 'closes through deferred middle-click handler' {
-        Assert-True ($session.repositories.Count -eq 1) 'Deferred middle-click left multiple persisted tabs.'
+    } 'Deferred close did not persist the remaining tab.'
+    Add-Check 'closes through deferred tab-close handler' {
+        Assert-True ($session.repositories.Count -eq 1) 'Deferred close left multiple persisted tabs.'
     }
     [void] [GitGuiNative]::SendMessage(
         (Get-MainWindow $process),
@@ -925,6 +915,9 @@ try {
     }
 
     $results.finished_utc = [DateTime]::UtcNow.ToString('o')
+    if ($results.failed_checks.Count -gt 0) {
+        throw "$($results.failed_checks.Count) integration check(s) failed; inspect failed_checks."
+    }
     $results.passed = $true
 }
 catch {
