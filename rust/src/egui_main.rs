@@ -3,26 +3,27 @@
 mod egui_automation;
 
 use eframe::egui;
-use encoding_rs::WINDOWS_1252;
+#[cfg(not(test))]
+use git_gui_rust_core::read_default_ado_organization as read_default_ado_organization_core;
 use git_gui_rust_core::{
     BlameLine, CancellationToken, CloneMode, CommitSummary, ConflictSide, DiffOptions, FileStatus,
     GuiTool, GuiToolConfigScope, MergeResult, ParentBlame, Repository, RepositorySnapshot,
-    RevertUndo, SpellCheckIssue, TreeFile, UpstreamStatus, WorktreeInfo, append_signoff,
-    background_command, diff_hunk_patch, git_config_output, replace_spelling_issue,
+    RevertUndo, SpellCheckIssue, StoryDetails, TreeFile, UpstreamStatus, WorktreeInfo,
+    append_signoff, background_command, diff_hunk_patch, fetch_story_details,
+    file_status_description, git_config_output, replace_spelling_issue, story_id_from_branch,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SESSION_VERSION: u32 = 4;
 
@@ -265,15 +266,6 @@ struct DiffMapMarker {
     kind: DiffLineKind,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct StoryDetails {
-    id: String,
-    title: String,
-    state: String,
-    description: String,
-    url: String,
-}
-
 #[derive(Default)]
 enum StoryDetailsState {
     #[default]
@@ -292,179 +284,6 @@ enum WorktreesState {
     Error(String),
 }
 
-fn parse_story_details_json(
-    output: &str,
-    requested_id: &str,
-    organization: &str,
-) -> Result<StoryDetails, String> {
-    let item: serde_json::Value =
-        serde_json::from_str(output).map_err(|error| format!("Invalid Azure CLI JSON: {error}"))?;
-    let id = item["id"]
-        .as_u64()
-        .map(|value| value.to_string())
-        .or_else(|| item["id"].as_str().map(str::to_owned))
-        .ok_or_else(|| "Azure CLI response omitted the work item ID.".to_owned())?;
-    if id != requested_id {
-        return Err("Azure CLI returned a different work item ID.".to_owned());
-    }
-    let fields = item["fields"]
-        .as_object()
-        .ok_or_else(|| "Azure CLI response omitted work item fields.".to_owned())?;
-    let title = fields
-        .get("System.Title")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "Azure CLI response omitted the work item title.".to_owned())?
-        .to_owned();
-    let state = fields
-        .get("System.State")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let description_html = fields
-        .get("System.Description")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let criteria_html = fields
-        .get("Microsoft.VSTS.Common.AcceptanceCriteria")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let reproduction_html = fields
-        .get("Microsoft.VSTS.TCM.ReproSteps")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let mut description = html_to_text(description_html)?;
-    let criteria = html_to_text(criteria_html)?;
-    let reproduction = html_to_text(reproduction_html)?;
-    if !criteria.is_empty() {
-        if !description.is_empty() {
-            description.push_str("\n\n");
-        }
-        description.push_str("Acceptance criteria\n");
-        description.push_str(&criteria);
-    }
-    if !reproduction.is_empty() {
-        if !description.is_empty() {
-            description.push_str("\n\n");
-        }
-        description.push_str("Reproduction steps\n");
-        description.push_str(&reproduction);
-    }
-    if description.is_empty() {
-        description = "No description or acceptance criteria.".to_owned();
-    }
-    Ok(StoryDetails {
-        id: id.clone(),
-        title,
-        state,
-        description,
-        url: format!("{organization}/_workitems/edit/{id}"),
-    })
-}
-
-fn html_to_text(html: &str) -> Result<String, String> {
-    if html.trim().is_empty() {
-        return Ok(String::new());
-    }
-    html2text::from_read(html.as_bytes(), 88).map_err(|error| error.to_string())
-}
-
-fn fetch_story_details(story_id: &str, organization: &str) -> Result<StoryDetails, String> {
-    let mut command = if cfg!(windows) {
-        let mut command = background_command("cmd.exe");
-        command.args([
-            "/d",
-            "/s",
-            "/c",
-            &format!(
-                "az boards work-item show --id {story_id} --organization {organization} --detect false --output json --only-show-errors"
-            ),
-        ]);
-        command
-    } else {
-        let mut command = background_command("az");
-        command.args([
-            "boards",
-            "work-item",
-            "show",
-            "--id",
-            story_id,
-            "--organization",
-            organization,
-            "--detect",
-            "false",
-            "--output",
-            "json",
-            "--only-show-errors",
-        ]);
-        command
-    };
-    command
-        .env("AZURE_CORE_NO_COLOR", "true")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not start Azure CLI: {error}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Azure CLI stdout was unavailable.".to_owned())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Azure CLI stderr was unavailable.".to_owned())?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < Duration::from_secs(45) => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Ok(None) => {
-                stop_story_process(&mut child);
-                return Err("Azure CLI timed out. Use Refresh to retry.".to_owned());
-            }
-            Err(error) => {
-                stop_story_process(&mut child);
-                return Err(format!("Could not wait for Azure CLI: {error}"));
-            }
-        }
-    };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "Azure CLI output reader stopped unexpectedly.".to_owned())?
-        .map_err(|error| error.to_string())?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "Azure CLI error reader stopped unexpectedly.".to_owned())?
-        .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(format!(
-            "Azure CLI lookup failed. Check sign-in and organization, then retry.\n{}",
-            String::from_utf8_lossy(&stderr).trim()
-        ));
-    }
-    let output = decode_azure_cli_output(&stdout);
-    parse_story_details_json(&output, story_id, organization)
-}
-
-fn decode_azure_cli_output(output: &[u8]) -> String {
-    match String::from_utf8(output.to_vec()) {
-        Ok(output) => output,
-        Err(_) => WINDOWS_1252.decode(output).0.into_owned(),
-    }
-}
-
 fn read_default_ado_organization() -> io::Result<Option<String>> {
     #[cfg(test)]
     {
@@ -472,65 +291,8 @@ fn read_default_ado_organization() -> io::Result<Option<String>> {
     }
     #[cfg(not(test))]
     {
-        let output = if cfg!(windows) {
-            let mut command = background_command("cmd.exe");
-            command.args(["/d", "/s", "/c", "az devops configure --list"]);
-            command.output()?
-        } else {
-            background_command("az")
-                .args(["devops", "configure", "--list"])
-                .output()?
-        };
-        if !output.status.success() {
-            if output.status.code() == Some(1) {
-                return Ok(None);
-            }
-            return Err(io::Error::other(format!(
-                "Could not read Azure DevOps CLI defaults: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(parse_default_ado_organization(&String::from_utf8_lossy(
-            &output.stdout,
-        )))
+        read_default_ado_organization_core()
     }
-}
-
-fn parse_default_ado_organization(output: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "organization" {
-            return None;
-        }
-        let organization = value.trim().trim_end_matches('/');
-        valid_ado_organization_url(organization).then(|| organization.to_owned())
-    })
-}
-
-fn valid_ado_organization_url(value: &str) -> bool {
-    let valid_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    };
-    value
-        .strip_prefix("https://dev.azure.com/")
-        .is_some_and(|name| valid_name(name))
-        || value
-            .strip_prefix("https://")
-            .and_then(|host| host.strip_suffix(".visualstudio.com"))
-            .is_some_and(valid_name)
-}
-
-fn stop_story_process(child: &mut std::process::Child) {
-    if cfg!(windows) {
-        let _ = background_command("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .output();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[derive(Default)]
@@ -642,6 +404,7 @@ enum Action {
     ApplyHunk {
         path: PathBuf,
         hunk_index: usize,
+        expected_patch: String,
         unstage: bool,
     },
     ApplyLine {
@@ -786,6 +549,7 @@ enum GitOperation {
     ApplyHunk {
         path: PathBuf,
         hunk_index: usize,
+        expected_patch: String,
         unstage: bool,
         options: DiffOptions,
     },
@@ -1224,10 +988,17 @@ fn perform_git_operation(
         GitOperation::ApplyHunk {
             path,
             hunk_index,
+            expected_patch,
             unstage,
             options,
         } => {
-            repository.apply_diff_hunk_with_options(&path, hunk_index, unstage, options)?;
+            repository.apply_diff_hunk_patch_with_options(
+                &path,
+                hunk_index,
+                unstage,
+                options,
+                &expected_patch,
+            )?;
             effects.message = Some(
                 if unstage {
                     "Hunk unstaged."
@@ -5448,12 +5219,14 @@ impl RepoTab {
             Action::ApplyHunk {
                 path,
                 hunk_index,
+                expected_patch,
                 unstage,
             } => {
                 let options = self.current_diff_options();
                 self.start_operation(GitOperation::ApplyHunk {
                     path,
                     hunk_index,
+                    expected_patch,
                     unstage,
                     options,
                 });
@@ -7289,6 +7062,11 @@ impl RepoTab {
                             actions.push(Action::ApplyHunk {
                                 path: path.clone(),
                                 hunk_index: self.selected_hunk,
+                                expected_patch: diff_hunk_patch(
+                                    &self.diff,
+                                    self.selected_hunk,
+                                )
+                                .unwrap_or_default(),
                                 unstage: *staged,
                             });
                         }
@@ -7740,6 +7518,11 @@ impl RepoTab {
                                                     actions.push(Action::ApplyHunk {
                                                         path: path.clone(),
                                                         hunk_index: row_hunk,
+                                                        expected_patch: diff_hunk_patch(
+                                                            &self.diff,
+                                                            row_hunk,
+                                                        )
+                                                        .unwrap_or_default(),
                                                         unstage: *staged,
                                                     });
                                                     ui.close();
@@ -12510,44 +12293,6 @@ fn first_diff_selection(statuses: &[FileStatus]) -> Option<Selection> {
     })
 }
 
-fn file_status_description(status: &FileStatus, staged: bool) -> String {
-    let index_status = if status.index_status == ' ' {
-        '_'
-    } else {
-        status.index_status
-    };
-    let worktree_status = if status.worktree_status == ' ' {
-        '_'
-    } else {
-        status.worktree_status
-    };
-    let (index, worktree) = if staged {
-        (index_status, '_')
-    } else if status.index_status == '?' {
-        ('_', 'O')
-    } else {
-        (index_status, worktree_status)
-    };
-    match (index, worktree) {
-        ('_', 'M') => "Modified, not staged",
-        ('M', '_') | ('A', '_') => "Staged for commit",
-        ('M', 'M') | ('A', 'M') => "Portions staged for commit",
-        ('M', 'D') | ('A', 'D') => "Staged for commit, missing",
-        ('_', 'O') => "Untracked, not staged",
-        ('_', 'D') => "Missing",
-        ('D', '_') => "Staged for removal",
-        ('D', 'O') => "Staged for removal, still present",
-        ('_', 'T') => "File type changed, not staged",
-        ('T', '_') => "File type changed, staged",
-        ('M', 'T') | ('A', 'T') => "File type changed, old type staged for commit",
-        ('T', 'M') => "File type change staged, modification not staged",
-        ('T', 'D') => "File type change staged, file missing",
-        (_, 'U') | ('U', _) | ('A', 'A') | ('D', 'D') => "Requires merge resolution",
-        _ => "Changed",
-    }
-    .to_owned()
-}
-
 #[derive(Debug, PartialEq)]
 struct FileListSplit {
     default_height: f32,
@@ -12603,29 +12348,6 @@ fn file_column_size(available_width: f32, content_width: f32) -> FileColumnSize 
         min_width,
         max_width,
     }
-}
-
-fn story_id_from_branch(branch: &str) -> Option<String> {
-    let (kind, remainder) = branch.split_once('/')?;
-    if !matches!(kind, "t" | "story" | "bug" | "task") {
-        return None;
-    }
-    let digit_count = remainder
-        .bytes()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if digit_count == 0 || remainder.starts_with('0') {
-        return None;
-    }
-    let suffix = &remainder[digit_count..];
-    if suffix
-        .chars()
-        .next()
-        .is_some_and(|character| !matches!(character, '-' | '_' | '/'))
-    {
-        return None;
-    }
-    Some(remainder[..digit_count].to_owned())
 }
 
 fn find_diff_matches(rows: &[DiffDisplayLine<'_>], query: &str) -> Vec<usize> {
@@ -13591,7 +13313,7 @@ mod diff_display_tests {
 
 #[cfg(test)]
 mod story_details_tests {
-    use super::{
+    use git_gui_rust_core::{
         decode_azure_cli_output, parse_default_ado_organization, parse_story_details_json,
     };
 
@@ -17425,6 +17147,11 @@ fi
         tab.execute(Action::ApplyHunk {
             path: path.clone(),
             hunk_index: 0,
+            expected_patch: git_gui_rust_core::diff_hunk_patch(
+                &tab.repository.diff("tracked.txt", true).unwrap(),
+                0,
+            )
+            .unwrap(),
             unstage: true,
         });
         finish_operation(&mut tab);
