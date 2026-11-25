@@ -25,13 +25,66 @@ according to their contents. The column fits the longest displayed path,
 with a minimum width of 300 pixels or 20% of the available window width,
 whichever is larger, and a maximum of 40%. In narrow windows, the 40%
 maximum takes precedence so the diff area retains its space.
+Up/down navigation explicitly synchronizes the diff preview with the selected
+file, matching upstream git-gui rather than relying on listbox notification
+timing.
 
 Dragging a divider pins its position for that repository tab for the
-session; double-clicking it resumes autosizing. Disable **Autosize file
+session; native double-click handling resumes autosizing for that divider.
+Disable **Autosize file
 lists** in Options (`gui.autosizefilelists`) to use fixed dividers.
+Restored Win32 pane splits are clamped so both file lists retain enough height
+for at least three rows.
+Window resizing clips parent-window erasure away from child controls and repaints
+the colored headers through their own owner-draw path, so headers, tabs, and
+owner-drawn file rows do not disappear at intermediate sizes.
+Win32 now measures the longest status path with the configured UI font and
+applies the same 40%-capped result as egui. A manual drag pins that width;
+double-clicking the divider resumes content autosizing.
+The same automatic behavior now splits Unstaged and Staged vertically according
+to their visible row counts, while retaining at least three rows in each pane.
+Dragging either divider pins that split independently; double-click resumes its
+automatic sizing.
 
 The status bar shows a native progress indicator only while operations are
 active; no empty indicator is displayed when idle.
+Unstaged and staged rows show one Git status badge (`M`, `A`, `D`, `?`, etc.)
+followed by the path; the badge color and letter are the status, so decorative
+glyphs are not duplicated.
+The Win32 file lists are virtual: `LBS_NODATA` stores only the item count in
+each native listbox, retains row labels in the repository state, and draws only
+visible owner-drawn rows. This avoids thousands of `LB_ADDSTRING` messages and
+duplicate native string storage when opening large changed sets.
+Independent refresh reads (snapshot, refs, remotes, history, tags, options,
+comment prefix, and amend metadata) run concurrently in the refresh worker, so
+process startup costs overlap instead of serializing on the UI thread.
+Repository rescans use determinate progress with completed/total repository
+counts, matching the fork's scan-by-scan visibility; ordinary Git operations
+retain an indeterminate marquee. The Win32 diff gutter is owner-drawn: like
+Tcl's `ui_diff_ln` it uses `gui.fontdiff` on `#f0f0f0` with `#888888` numbers,
+is 11 diff-font columns plus 4-pixel padding wide (at most a third of the diff
+pane), and paints each number at its diff line's exact pixel position, so it
+stays aligned through partial-line wheel scrolling and bold hunk headers.
+Labels are rebuilt once whenever the diff text changes (not on every scroll),
+stop at the diff's text area above its horizontal scroll bar, and are blank for
+hunk headers, `\ No newline at end of file`, and non-diff messages.
+The gold diff header matches Tcl with a live status description, `File:`, and a
+blue full-path link before the Previous/Next Change controls. Status
+descriptions are shared with the egui frontend. Left-click opens the selected
+file with the platform's associated application; right-click exposes Copy Path,
+Copy Unix Path, and Open. Middle-click retains native/Unix path copying. These
+headers remain owner-drawn so their salmon, green, and gold backgrounds repaint
+reliably at startup and after maximize/restore. Win32 UI Automation currently
+classifies these five controls as images, although their accessible names still
+contain the header text.
+Deleted or otherwise missing working-tree files report a concise status error;
+absolute and parent-traversal paths are rejected before opening.
+The blue path uses an underlined UI font and hand cursor, matching Tcl's link
+affordance.
+Long Git errors remain available after the concise status-line message through
+**Help > Last Git Error Details...**. The scrollable, read-only native dialog
+preserves multiline stderr, invalid-byte diagnostics, and full database/tool
+output without clipping it to the status control.
 
 ## Repository tabs
 
@@ -43,14 +96,45 @@ Use **Tabs** at the right of the tab strip to choose one grouping mode:
   number and either `-`, `_`, `/`, or the end of the name, are recognized.
   For example, `t/191750-fix` belongs to story 191750; arbitrary numbers in
   release or feature branch names are not treated as stories.
+  Branch-to-story detection is part of the shared core so Win32 and any future
+  frontend use identical rules. Work-item JSON and Azure CLI default-organization
+  parsing and Azure CLI output decoding are shared there too, including title,
+  state, description, acceptance criteria, reproduction steps, validated ADO
+  organization URLs, UTF-8-first/Windows-1252 fallback, the read-only Azure CLI
+  defaults lookup, and the timed work-item fetch itself. Production uses a
+  45-second timeout and prefers the installed Azure CLI wrapper path directly;
+  `AZURE_CLI_PATH` can select an exact existing executable for automation.
+  Work-item IDs and organization URLs are validated before
+  shell command construction. Injectable fake-CLI tests cover success, failure
+  diagnostics, process-tree termination, and shell-metacharacter rejection.
 - **None**: show individual tabs without group colors or collapse controls.
 
 The separate **+** (expand all) and **-** (collapse all) buttons beside
-**Tabs** apply only to the current grouping mode. Both are disabled in
-**None** mode. Click a group's colored +/- icon to expand or collapse
+**Tabs** apply to the current grouping mode, including linked repositories.
+Both are disabled in **None** mode. Click a group's colored +/- icon to expand or collapse
 just that group. A collapsed story shows its number and the number of hidden
 tabs; expanded story tabs also identify their repository. Tabs without a
 story remain individually visible at the end of the story view.
+
+The native Win32 frontend provides the same per-tab story assignment through
+**Repository > Story Assignment...** and a checked **Group Tabs by Story**
+command. Story IDs are validated as positive digits without leading zeroes;
+blank returns the tab to automatic branch detection. In story mode, Win32
+labels and orders tabs by story with unassigned repositories last, preserves
+the previous normal ordering, and reorders again when branch/story identity
+changes during rescan. Manual drag/reorder is disabled while story order is
+active. assignments, collapsed stories, and the selected mode survive Win32 session
+restore. In story mode the active member represents its collapsed group as a
+single `Story N (+count)` tab, with a stable colored stripe shared by members;
+the tab context menu expands or collapses the group. Win32 groups through
+compact tab representatives rather than separate header rows.
+**Expand All Stories** and **Collapse All Stories** apply the same persisted
+group state across every active story.
+The mutually exclusive **Group Tabs by Repository** mode uses the shared Git
+common directory to keep linked worktrees together independently of same-named
+unrelated repositories. Its representative tabs can be collapsed and reopened
+from the tab context menu; the normal manual order and story mode state remain
+separate.
 
 Right-click a tab for **Worktrees...** or **Story assignment...**. A story
 assignment applies to that worktree, overriding branch detection; save a
@@ -59,6 +143,24 @@ automatic story. Assignments are saved globally by worktree path
 (`gui.tabstory`); the selected grouping mode is saved as `gui.tabgrouping`.
 Branch changes are reflected on rescan, and switching modes rereads all tabs'
 branches without changing the active repository context.
+
+The notebook tab strip remains visible even for a single repository, matching
+the Tcl fork's persistent repository frame. The current branch is displayed as
+plain header text below the repository path; branch checkout remains available
+from the Branch menu rather than duplicating the Tcl layout with a bordered
+selector. Tab width is measured from the longest visible label with a compact
+minimum, matching Tcl's natural content width; very long labels are ellipsized
+when the available strip is constrained. Visible tab labels use the short
+repository/worktree name, exactly like the Tcl fork; branch and full-path
+details remain in the header and tooltip. The tab strip keeps the Tcl-style
+**Tabs**, expand, collapse, and **Rescan All** controls anchored at its right
+edge.
+When a story is detected, `Story: <id> - <title>` with **Details** and **Refresh**
+shares the Repository/Branch metadata row, matching the Tcl fork. Narrow windows
+move Story to a separate row rather than squeezing the controls.
+Tabs now use content-sized labels instead of forcing every tab to the width of
+the longest repository name. Grouped tabs use the Tcl fork's solid colored
+repository/story badge; ungrouped tabs omit the badge.
 
 Switching modes preserves the active tab. Each mode remembers its tab order
 and collapsed groups for the current application session; switching back
@@ -95,6 +197,13 @@ authentication, and organization errors do not prevent normal Git use.
 On Windows, a bundled Windows Script Host launcher supplies PowerShell's
 console handles when Git GUI runs under Wish without a console.
 
+The Win32 frontend resolves story IDs from each tab's branch and fetches
+available ADO details on its background worker. Tab tooltips show loading,
+success, or failure state, and **Repository > ADO Story Details...** retries
+and displays the title, state, work-item ID, and description without blocking
+the normal Git controls. Win32 still treats grouping and explicit story
+assignment as egui-only workflows.
+
 ### Tab grouping tests
 
 Run `tclsh t/tab-grouping.tcl` with Tk available and Git's runtime commands
@@ -119,6 +228,10 @@ setting. Reads are answered from the snapshot, with Git's output, until one of
 its configuration files changes; writes made through the app discard it.
 egui's background workers reuse the tab's opened repository, and a diff reads its
 `diff` and `encoding` attributes with a single `git check-attr`.
+Win32 refresh also batches local and remote-tracking ref enumeration into one
+`for-each-ref` process. It reads the Azure CLI organization default only for a
+tab with an effective story ID and no Azure DevOps remote, avoiding an
+unrelated CLI launch on ordinary repository rescans.
 
 The native Win32 frontend declares per-monitor v2 DPI awareness before it
 creates windows and uses `IsDialogMessageW` for the main window and every
@@ -127,7 +240,10 @@ child-control mnemonics therefore follow native Windows dialog behavior. The
 binary embeds a Common Controls v6 manifest, so buttons and dialogs use the
 themed Windows control appearance. Every main-window and modal-dialog control
 uses the global `gui.fontui` font and the diff view and commit editor use
-`gui.fontdiff`, as Tcl's `font_ui`/`font_diff` do. Tk font descriptors are
+`gui.fontdiff`, as Tcl's `font_ui`/`font_diff` do. Layout derives control line
+height from the Tk font descriptor itself rather than GDI's larger font-cell
+extent. The title bar includes the
+Rust package version. Tk font descriptors are
 parsed with braces, quotes, bold and italic; positive sizes are points and
 negative sizes are pixels, both scaled to the window's DPI. Without those
 settings Win32 uses Segoe UI 9 and Consolas 10. The main-window layout is
@@ -147,15 +263,79 @@ selection rules are unchanged. The Edit menu's Undo, Cut, Copy, Paste, Delete
 and Select All act on the focused text control. Abort Merge and the
 Use Ours/Use Theirs/Mark Resolved/Show Base/Merge Tool buttons appear only
 while a merge or conflict is in progress; they remain in the Merge menu
-otherwise.
+otherwise. Menu-only and dynamic submenu commands are admitted before
+control-specific `WM_COMMAND` filtering and are dispatched exactly once; this
+keeps recent-repository, configured-tool, and hidden menu actions in sync with
+their toolbar handlers.
 The Branch menu now also includes Tcl's **Rename...** and **Reset...**.
 Rename selects an old local branch and a new name in a native dialog. Reset
 confirms that all uncommitted changes will be lost (or that a merge will be
 aborted), refuses while Amend is active, and runs the shared hard-reset API on
-the worker.
+the worker. Rename/Delete revalidate the exact local refs before mutation, and
+Reset refuses repositories without an initial commit.
 The Repository menu provides Tcl's **Database Statistics**, **Compress
 Database**, and **Verify Database** commands. Each runs on the Git worker and
-presents Git's completed output in a read-only result dialog.
+presents Git's completed output in a read-only result dialog. Win32 accepts
+multiple repository paths and shows them as native tabs; **Open Repository**
+adds another tab, **Choose Repositories...** opens multiple recent paths in one
+background batch while retaining any successful selections. **Open Recent In
+New Tab** is an attached cascading submenu populated from the open roots and
+global `gui.recentrepo` entries, matching the original fork. Selecting a path
+reuses an existing tab case-insensitively or opens a new repository through the
+same asynchronous worker as Choose Repositories, so validation and opening
+cannot block the native UI. `Ctrl+Shift+O` opens a compact direct picker for
+the same list. The multi-select Choose Repositories dialog remains available
+separately with `Ctrl+Shift+P`; its 820-by-600 default layout derives every
+control size from the current UI font and live client area, so labels, paths,
+buttons, and scrollbars stay readable without clipping while resizing.
+Recent/chooser menu commands remain available while a focus-triggered refresh
+is in progress; selecting a path cancels the stale preview/refresh work before
+starting the repository worker. **Create New Repository** initializes
+an absolute directory on the background Git worker. **Clone Existing
+Repository** accepts a URL or local source, an absolute destination, Standard,
+Full Copy, or Shared clone mode, and optional recursive submodule cloning.
+Browse buttons select local clone sources and create/clone destination folders.
+Completed repositories open as tabs while errors stay in the status line.
+**Close Tab** removes the selected active tab or the tab hit by middle-click but
+preserves the last remaining repository. Closing is allowed during background
+refresh/diff work: stale preview results are invalidated before the tab is
+removed, while mutating Git operations still protect the repository. Tabs can
+be reordered by dragging or with their right-click menu. Closing preserves the
+active tab's draft and session state before removal. Tabs are fixed at 320
+pixels, use end ellipsis for long repository/branch labels, and retain the full
+path and branch in their tooltip. The saved order is restored with the
+session. Selected and inactive tabs use distinct fills and borders so adjacent
+repositories remain visually separable. With no
+explicit paths, the normal Win32 frontend
+restores its saved repository session from
+`%APPDATA%\GitGuiRust\win32-session.json`; citool remains isolated from that
+session. The session also preserves each tab's current commit draft, Amend
+state, and saved pre-Amend draft; older root-only session files remain valid.
+Both v1 and v2 session files are accepted. v2 also restores each tab's last
+known branch immediately so restored repository tabs remain distinguishable
+without eagerly scanning every inactive repository. Only the active tab is
+scanned at startup; other repositories refresh lazily when selected.
+If the session file is malformed or saved repositories can no longer be
+opened, Win32 reports the condition after refresh and falls back to the current
+directory repository instead of aborting startup.
+The Repository menu can move the active tab left or right; the revised order
+is saved with the session. The same close/move actions are available by
+right-clicking a repository tab. Tab labels include the current branch so
+same-named repositories and linked worktrees remain distinguishable; hovering
+a tab shows its full path and branch.
+**Worktrees...** lists linked worktrees with branch, detached, locked, and
+prunable status and opens a selected working tree as a repository tab. Missing
+or prunable paths are rejected at open time.
+
+Checking out a remote-tracking branch in Win32 creates a local branch with the
+remote branch's name and configures it to track the selected ref. If that local
+branch already exists, Win32 switches to it instead. Tags and revision
+expressions continue to check out in detached `HEAD`, matching Git's explicit
+revision workflow.
+Win32 honors `gui.matchtrackingbranch`: selecting a remote-tracking branch
+fills the Create branch name with its path after the remote name, and creating
+that branch uses the selected remote ref as its upstream. The option is editable
+at repository or global scope in Options.
 
 The native Win32 frontend restores and saves per-repository window geometry
 from `gui.geometry` and maximized state from `gui.wmstate`. Tcl geometry strings
@@ -166,7 +346,10 @@ current usable window bounds. Dragging the vertical file-column divider or the
 horizontal staged-list divider updates the layout live and the new pane values
 are saved with the next close. Citool does not overwrite those normal window
 settings. On close, Win32 maximized windows are temporarily restored
-before reading geometry, then the stored `zoomed` state is retained.
+before reading geometry, then the stored `zoomed` state is retained. Minimized
+windows do not overwrite saved geometry, and restored windows are clamped to
+the nearest monitor's work area so stale or disconnected-monitor coordinates
+cannot reopen the app off-screen.
 Every modal dialog is centered on its parent but constrained to the nearest
 monitor's work area. A dialog taller or wider than that work area is reduced to
 fit, so modal controls are not placed partially off-screen after moving between
@@ -176,6 +359,70 @@ The native main window uses Tcl's exact section labels—`Current Branch:`,
 the status line. The labels participate in the same font-measured layout as the
 controls. The staged header uses Tcl's X11 `lightgreen` and the unstaged header
 uses `lightsalmon`, both with black text.
+Above the panes, the main window follows the fork's hierarchy with a blue underlined
+`Repository: <full path>` summary and `Current Branch:` value sharing the same
+compact metadata row. File-list rows use the measured UI line height plus a
+small icon inset, rather than fixed oversized padding, matching Tcl's text
+widget density. Statuses use compact page-document icons like Tcl rather than
+large rounded colored tiles; their glyphs use a dedicated 10-pixel font so the
+larger `gui.fontui` setting cannot clip or displace them. The five primary action buttons are compact, packed without inter-item
+spacing, and directly beside the commit editor, matching Tcl's `pack` layout. The editor height is nine `gui.fontdiff` line heights rather than the larger UI-font line height. The branch label remains a normal text static so it is
+both visibly painted and exposed as text to accessibility clients.
+Remote/tag/tool controls remain in menus rather than extra toolbar rows.
+Multi-repository tabs use a compact blue repository badge and natural content
+width, with end ellipsis while retaining the full path and branch in the tooltip.
+Native owner-drawn tabs reproduce Tcl's distinct `#ffffff` selected and
+`#d9d9d9` unselected fills with subtle single-pixel gray borders. Polygon fills
+do not receive an additional black GDI outline, keeping the strip visually quiet. Tab faces
+are inset from each item rectangle to create Tcl-style gaps; selected faces
+extend into the content edge while unselected tabs retain their bottom border.
+The main window's unused space and pane sash use the system control background,
+matching label backgrounds; file lists and editors retain their white content surfaces.
+The faces use Tcl-like clipped upper corners and the tab control height matches
+the item height exactly; item height uses the same Tk-derived font metric as the
+strip rather than GDI's larger cell extent.
+Tab and section-label metrics use compact Tk control padding (`line + 6` for the
+tab strip and `line + 2` for labels), matching Tcl's Vista theme requests.
+The tab strip starts 2px from the top and 4px from the left of the client area,
+matching Tcl's notebook margins rather than floating below the menu bar.
+The button-style tab strip is sized to the control's full item rectangle,
+avoiding native overflow while retaining custom Tcl-shaped painting.
+Tab faces carry their own borders. A single subtle separator spans the tab row,
+including its right-side buttons, with space reserved above the metadata row.
+Pane autosizing is suspended for the divider being dragged, so it follows the
+pointer before the final position is pinned on release.
+The combined diff frame uses a single subtle gray perimeter rather than a
+contrasting dark/light bevel.
+The file lists use the same single gray outline instead of recessed system
+edges, keeping the narrow divider from looking like a double border.
+The pane outlines and tab-row separator use gray (`#bfbfbf`);
+Windows high-contrast mode retains system text-colored boundaries.
+Without a history pane, the gold diff header and salmon Unstaged header start
+at the same vertical position. Both file-list headers use owner-drawn colors,
+including the green Staged header when its list is empty.
+The strip reserves Tcl's 2px top margin and each tab uses 14px horizontal and
+5px vertical label padding.
+The colored Staged and Unstaged section labels use Tcl's small left text inset.
+Repository, branch, and colored-header text now uses end ellipsis when the
+available width is constrained instead of clipping mid-character.
+History and commit text controls retain the native `WS_EX_CLIENTEDGE` themed
+border; file lists and the combined diff pane use flat outlines with the same
+surrounding padding.
+The file pane extends independently to the status row, and its draggable right
+divider is painted as a visible sash.
+Both lists also expose native horizontal scrollbars with measured extents for
+long paths, matching Tcl's text-widget overflow behavior. Icon and padding
+contributions to the extent scale with the list window's DPI.
+Selected file rows use Tcl's light-gray background and black text, including
+the rendered status page. A focused list uses the active system-selection
+blue/white pair, while inactive selections use Tcl's grayscale pair. Expanded
+submodule child rows indent by one document-icon column.
+Collapsed and expanded submodule markers occupy a dedicated left gutter instead
+of being drawn inside the status document icon. The 14x15 reference icon and
+its insets scale with window DPI.
+The Recent Commits list has a measured horizontal extent for long subjects and
+author names, matching Tcl's horizontally scrollable text views. Its row height
+is measured from the same `gui.fontui` line metrics as the file lists.
 The commit area follows Tcl's visible wording: **Stage Changed**, **Amend Last
 Commit**, and a **Commit Message:** label above the editor.
 The diff area has Tcl's gold **File:** path header. Selecting a file populates
@@ -237,10 +484,11 @@ Branch and remote selectors use nested menus. Selecting a branch or remote,
 editing a new branch name, or toggling Prune keeps the parent menu open;
 choosing an action or clicking outside dismisses it.
 
-Without explicit paths, the egui frontend restores the last session by default;
+Without explicit paths, both frontends restore the last session by default;
 **Options...** can disable this by saving `gui.restoretabs=false` globally.
-The option applies on the next launch. Saved recent-repository history is kept
-even when tab restoration is disabled.
+The option applies on the next launch. The global `gui.maxrecentrepo` option
+controls recent entries in Win32 and egui (0-100, default 10). Saved
+recent-repository history is kept even when tab restoration is disabled.
 
 The compact top strip uses bordered repository tabs (white for the active tab,
 gray for inactive tabs). **Rescan All** and the **+**/**-** group controls sit
@@ -268,6 +516,8 @@ and **Verify Database**. The Branch menu supports Rename and confirmed Reset;
 the Remote menu can confirm deletion of selected tracked remote branches. It
 defaults to **Delete only if merged into** the current local branch (or another
 branch selected from the menu); any unmerged selection blocks the push. Unchecking
+the guard allows deletion after confirmation. Cancellation and stale cached refs
+are checked before Git starts the remote delete push.
 the option selects **Always** and skips merge checks.
 `Ctrl+Click` toggles individual files, `Shift+Click` selects a file range, and
 the Stage, Unstage, and Discard buttons apply to the full selection. In the
@@ -279,9 +529,11 @@ Right-clicking any repository tab offers **Worktrees...**, **Story
 assignment...**, and **Close Tab**; middle-clicking a tab closes it, and
 **Ctrl+Tab** / **Ctrl+Shift+Tab** cycle tabs. Tab tooltips include the branch
 and any loaded ADO story summary/description preview.
-**Repository** contains the repository chooser, **Open Recent In New Tab**,
-direct path entry, **Rescan All Tabs**, and **Options...**; opening its menu
-and editing a path keeps the menu open until an action is chosen. It also
+**Repository** contains **Choose Repositories...** (`Ctrl+Shift+P`),
+**Open Recent In New Tab** (`Ctrl+Shift+O`), direct path entry, **Rescan All
+Tabs**, and **Options...**;
+opening its menu and editing a path keeps the menu open until an action is
+chosen. It also
 provides **Explore Working Copy**, **Git Bash** on Windows, **Visualize
 &lt;branch&gt;'s History**, and **Visualize All Branch History**. These launch
 native tools in the active worktree without blocking the UI or changing Git
@@ -370,7 +622,10 @@ generation. Options can set global and repository values; blank repository text
 inherits the global value. Shell syntax is not executed, and the `--` path
 separator is rejected.
 `gui.commitmsgwidth` sets the commit editor's requested character width
-(default 75, range 0–99); long lines continue to use the horizontal scrollbar.
+(default 75, range 0–99); the Win32 layout measures this against the configured
+diff font, matching Tcl instead of stretching the editor across the window.
+Zero uses all available width. Long lines continue to use the horizontal
+scrollbar.
 `gui.newbranchtemplate` prefills the Branch menu's new-name field for repository
 tabs. Options supports global and repository overrides; a blank repository
 override inherits the global template.
@@ -426,6 +681,17 @@ branch listed in `gui.basebranches`. The default priority is
 `trunk production master main`. Tools containing `@BASE@` are hidden when none
 of those base branches exists.
 
+ASCII encoding labels (`ASCII`, `US-ASCII`, and `ANSI_X3.4-1968`) resolve to
+UTF-8 for diff processing. This treats ASCII as its strict UTF-8 subset instead
+of applying the WHATWG `windows-1252` Web-label alias, so repository
+`.gitattributes` such as `encoding=US-ASCII` do not disable partial staging.
+Invalid non-UTF-8 bytes still produce an explicit decode error.
+
+**Previous Change** and **Next Change** navigate contiguous changed-line
+blocks (`+`/`-` runs) across all hunks, skipping context lines and wrapping at
+the ends like Tcl. Hunk headers remain part of the overview strip rather than
+counting as change destinations.
+
 The diff header shows the selected file's full native path, including for
 deleted files. **Previous Change** and **Next Change** stay at the right;
 long paths truncate to the remaining space and show their full text on hover.
@@ -439,6 +705,30 @@ line-number gutter; long lines remain accessible with horizontal scrolling.
 Line numbers stay fixed when scrolling horizontally and move with their
 corresponding lines when scrolling vertically. The mouse wheel also works
 over the gutter.
+Switching repository tabs immediately restores that tab's cached repository
+path, branch, Story row, and commit-message label before the asynchronous
+rescan starts, so controls from the previous tab never remain visible.
+Assigning a Story ID manually starts the repository refresh first when the
+remote is not itself Azure DevOps. This resolves the Azure CLI default
+organization before launching the read-only ADO story lookup, so a GitHub repo
+can still show the live Story title and Details/Refresh controls.
+The Win32 message loop dispatches every queued non-dialog message, including
+posted worker completions for refresh, diff, and ADO Story lookups; keyboard
+translation remains limited to key-down messages. This prevents asynchronous
+results from being removed from the queue while the UI remains at `Loading...`.
+On Windows the Azure CLI path is resolved in this order: `AZURE_CLI_PATH`,
+`%APPDATA%\\Azure\\az.cmd`, an `az.cmd` found on `PATH`, then bare `az`. For the
+standard Microsoft installer layout, Win32 invokes the adjacent CLI2
+`python.exe -IBm azure.cli` directly, avoiding `.cmd` path quoting and inherited
+pipe issues. Other custom `.cmd` overrides retain the `cmd.exe /c call` fallback.
+Closing a tab through middle-click, the tab context menu, or the Repository menu
+uses the same cached restore for the newly active repository, including its
+commit draft and Amend state.
+Native tab commands now route through the same handlers for Story Details,
+Repository grouping, and group Expand/Collapse. Grouping transitions
+immediately recalculate which `+` and `-` controls are enabled, including
+linked worktree groups. Middle-click close is deferred to the parent window so
+the tab control is never rebuilt inside its own subclass callback.
 **Ctrl+F** opens a compact Find bar below the diff without shifting its top
 line; **Escape** hides it. **Previous Match**/**Next Match** and
 **Shift+F7**/**F7** navigate the case-insensitive matches.
@@ -466,9 +756,14 @@ preview encoding, or override it with an `encoding` attribute in `.gitattributes
 by `encoding_rs` are supported, including Windows-1252 and Windows-1255. Labels
 use WHATWG aliases (for example ISO-8859-1 maps to Windows-1252). Git's UTF-8 path
 headers remain intact while file payloads and hunk function context are decoded.
+Failed Git diagnostics preserve non-UTF-8 source bytes as a hexadecimal suffix,
+so errors are readable without silently losing the original diagnostic data.
 Legacy-encoding previews are labeled read-only for partial edits in both the UI
 and core API. Whole-file staging and unstaging use Git directly without
-application-side transcoding.
+application-side transcoding. Win32's diff context menu exposes the same
+per-file temporary encoding overrides as egui (Default, UTF-8, Windows-1252,
+Windows-1255, Shift_JIS, and ISO-8859-1); overrides affect previews only and
+continue to disable partial edits.
 Invalid sequences, unknown encodings, and non-ASCII-compatible encodings such as
 UTF-16 or ISO-2022-JP report errors rather than guessing or substituting
 replacement characters. Partial patches still require lossless UTF-8.
@@ -486,22 +781,49 @@ stages the whole file. Reverting that hunk empties the untracked file without
 deleting or staging it. A multi-line revert validates every selected line before
 changing the worktree and rolls the whole operation back if applying one line
 fails. A hunk revert refuses stale previews and leaves the index and other hunks
-unchanged. Binary files do not support partial operations. Partial actions use
+unchanged. Hunk stage and unstage also reject a preview changed since it was
+selected before touching the index. Binary files do not support partial
+operations. Partial actions use
 the selected diff context and whitespace options; when whitespace is ignored,
 whitespace-only changes are excluded from the available line and hunk actions.
+Win32 follows the original dynamic wording (`For Commit` / `From Commit`) and
+only enables hunk or line actions when the caret or selection actually targets
+that kind of change. Multi-line staging and unstaging are prepared and validated
+against one displayed diff, then applied to a temporary index and committed as
+one all-or-nothing index update through `git update-index --index-info`, so Git's
+own index lock protects the final commit and concurrent index changes are
+rejected. Temporary index files use process/time/sequence uniqueness and are
+removed automatically on every return path.
 Unstaging a staged rename resets both paths in the index while keeping the
 worktree rename.
 Submodule diffs show Git's commit summaries instead of treating Git links as text
 files. Stage or unstage a submodule as a whole; partial staging and revert
 operations are disabled and also rejected by the core API. **Open Submodule**
 opens an initialized submodule in its own repository tab, reusing an existing
-tab and preserving the parent draft and nested changes. An uninitialized
+tab and preserving the parent draft and nested changes. Win32 exposes this
+from the Repository menu and a selected submodule's file context menu. An uninitialized
 submodule reports an error instead of accidentally reopening its parent;
 opening never initializes or fetches a submodule.
+Binary file diffs likewise keep whole-file stage, unstage, discard, and revert
+available while disabling hunk and line operations with an explicit status
+explanation: “Binary diff preview supports whole-file operations only.”
+Textconv and non-UTF-8 legacy-encoding previews follow the same
+whole-file-only rule in Win32.
 The file lists also show a **+ / −** control next to gitlinks. Expanding loads
 the nested repository's local file statuses under the parent row without
 changing selection, staging, or opening a tab. Collapse removes the nested
-rows immediately; failures are reported in the parent status area.
+rows immediately; failures are reported in the parent status area. Win32 uses
+the selected submodule's context menu to expand or collapse the same read-only
+nested rows; selecting or double-clicking a nested row never stages, unstages,
+or opens it as a parent-repository file. Nested rows use a lighter read-only
+background and remain separately announced by native accessibility text.
+When Windows High Contrast is enabled, the file lists and section headers use
+the current system window, highlight, and text colors; theme changes repaint the
+window immediately.
+Win32 supports extended file selection with `Ctrl+Click` and `Shift+Click`.
+Stage, Unstage, and Discard apply to every selected top-level file while nested
+submodule rows remain read-only. The diff preview continues to follow the
+focused item in the selection.
 For submodule conflicts, **Use Ours**/**Use Theirs** records that side's exact
 commit in the parent index without moving the nested checkout or changing local
 edits. Choosing a deleted side removes only the index entry, not the nested
@@ -522,7 +844,12 @@ spaces and tabs are removed per line, and repeated blank lines are compressed
 before committing. **Sign Off** appends the configured Git committer identity as
 a `Signed-off-by` trailer, avoids duplicating an existing final trailer, and
 preserves Git message headers such as `Change-Id` directly above it.
+The native commit editor reserves nine font-derived text lines, matching the
+Tcl fork, while the five primary action buttons remain packed at the top of the
+bottom-left action column.
 **Check Spelling** runs Aspell asynchronously against the current commit draft.
+It remains available from the Commit menu; the bottom action column matches
+Tcl with Rescan, Stage Changed, Sign Off, Commit, and Push.
 It reads the repository's `gui.spellingdictionary` setting, checks UTF-8 text,
 and omits sign-off trailers. Misspellings and up to five suggestions are shown
 in a separate window; applying a suggestion replaces only the reported word and
@@ -533,31 +860,73 @@ disable spelling checks. The Options dialog edits both the global dictionary
 and the active repository's override. A blank global setting uses Aspell's
 default; a blank repository setting removes the local override and inherits
 global configuration. Without Aspell, the launch error is reported in the
-repository status.
+repository status. The native Win32 frontend exposes the same action beside
+**Sign Off** and in the Commit menu, with a native list of issue/suggestion
+rows. Win32 also renders lines beginning with the effective
+`core.commentstring`/`core.commentchar` prefix in gray in the commit editor
+without changing the message text.
 **Amend Last Commit** loads the previous commit's message on the Git worker.
+Its Staged Changes pane is rescanned against the previous commit's parent, so
+the files included in that commit remain visible and their cached diffs use the
+same amend base. An amended initial commit uses Git's current object-format
+empty tree, so its original files also appear as staged. The commit-message
+label identifies initial, normal, and merge commits, and shows the previous
+commit's original author plus timezone-aware author date, matching the fork.
+This is presentation-only; entering Amend does not rewrite the index or
+repository.
 Unchecking it restores the new-commit draft you had before entering amend mode.
 Before restoring, the app reruns `prepare-commit-msg` against that saved draft;
 a hook replacement becomes the restored message, while an absent or unchanged
 hook leaves the saved draft intact.
-Preparing amend is rejected before the first commit or during a merge, without
-replacing the draft. A successful commit clears the saved draft; entering a
-merge exits amend mode and restores the new-commit draft.
+Preparing amend is rejected when the repository has no commits or during a
+merge, without replacing the draft. A successful commit clears the saved draft;
+entering a merge exits amend mode and restores the new-commit draft.
+The native Win32 frontend now uses this same per-tab saved-draft and worker
+behavior rather than replacing only an empty editor synchronously. Failed Amend
+entry rolls back the checkbox and saved-state marker; entering a merge restores
+the normal draft and exits Amend for that repository tab. Temporary hook message
+files are removed after hook success or failure.
 
 Keyboard shortcuts follow the Git GUI bindings: **Ctrl+Enter** commits,
 **Ctrl+S** adds a sign-off,
 **Ctrl+T** stages or unstages the selected file, **Ctrl+R** or **F5** rescans
 the active repository, and **Shift+F5** rescans all open tabs.
-The default Win32 frontend also accepts **Ctrl+R** and **Ctrl+Enter** from its
-child controls, and **Ctrl+S** or **Sign Off** appends the configured committer
-identity without duplicating the final trailer. Native rescans retain the
-selected file and restore the diff text selection and scroll position when that
-file remains visible.
+The native Win32 frontend also accepts the Tcl bindings from child controls:
+**Ctrl+E** toggles amend, **Ctrl+I** stages changed files, **Ctrl+U**
+unstages, **Ctrl+O** opens Checkout, **Ctrl+M** starts a local merge,
+**Ctrl+P** opens Push, **Ctrl+J** reverts the selection, **Ctrl+Z/Ctrl+Y**
+undo/redo the focused edit, **Ctrl+-/Ctrl+=** decrease/increase diff context,
+and **F3/Shift+F3** navigate diff changes. **Ctrl+F** searches the diff.
+Upstream git-gui's **Alt+1..4** bindings focus Unstaged, Staged, Diff, and Commit
+Message respectively.
+All native modal prompts consistently close on **Escape**, matching the normal
+cancel path.
+The Win32 diff context menu also includes the original common commands:
+**Refresh**, **Copy**, **Select All**, and **Copy All**; Copy All restores the
+prior caret/selection.
+**Ctrl+S** or **Sign Off** appends the configured committer identity without
+duplicating the final trailer. The Commit menu and diff context menu expose
+the same rescan, context, whole-file, search, and change-navigation actions;
+Always Show Entire File is a checked transient display option. In Win32's
+single-window model, **Rescan All Tabs** scans the active repository first and
+then queues the remaining tabs on the background worker; stale-result handling
+is applied to both active and inactive repositories without blocking the UI.
+**Help > Online Documentation** opens Git's installed web documentation for
+`git-gui`.
+Native rescans retain the selected file and restore the diff text selection and
+scroll position when that file remains visible.
 
 The native Win32 frontend now also provides selectable remote **Fetch**,
 **Pull** and **Push** operations, an explicit **Prune** choice initialized from
 `gui.pruneduringfetch`, push upstream/force-with-lease choices, ahead/behind or
 gone-upstream status, operation cancellation, and Add/Remove Remote dialogs.
-Pull requires a usable configured upstream. Local tags can be lightweight,
+Pull and Push are blocked during merges, Push is blocked during Amend, and
+cancelled network operations trigger a refresh before retrying. Force-with-lease
+pushes fetch their configured remote immediately before pushing so the lease is
+fresh; arbitrary push destinations retain Git's lease behavior without a fetch.
+Pull requires a usable configured upstream; Win32 disables it when the upstream
+ref is gone, and the core rejects missing/gone upstreams before starting Git.
+Local tags can be lightweight,
 annotated, or signed: **Create Tag** asks for a target and annotation message,
 and signed tags require a nonempty message and use Git's configured key without
 falling back to an unsigned tag. Remote tag push/deletion remains explicit and
@@ -594,7 +963,10 @@ Configured Git GUI tools can run from the tool selector, honoring file
 requirements and confirmation. Tools with `argprompt` or `revprompt` receive
 native argument/revision input instead of being disabled. Revision input is an
 editable combo box populated with local branches, remote-tracking branches, and
-tags; direct revision expressions such as `HEAD~2` remain valid. Tools with
+tags; direct revision expressions such as `HEAD~2` remain valid. The checkout
+picker enriches every branch and tag row with its subject, author, date, and
+abbreviated object ID while retaining the exact underlying ref for checkout.
+Tools with
 `revunmerged` list only revisions not merged into the current `HEAD`. The diff toolbar
 supports hunk/line staging and unstaging, selected multi-line staging and
 unstaging, hunk or selected-line revert, and one transactional Undo Revert.
@@ -624,7 +996,7 @@ During a merge, Win32 loads Git's prepared merge message when the draft is
 empty. Selecting an unresolved file exposes **Use Ours**, **Use Theirs**,
 **Mark Resolved**, **Show Base**, and **Open Merge Tool** controls. Ours/Theirs
 requires confirmation and uses the shared side-resolution logic, including
-deletion and index-only submodule handling. Mark Resolved refuses a working
+deletion, symlink checkout, and index-only submodule handling. Mark Resolved refuses a working
 file that still contains conflict markers. Base preview is read-only and
 reports missing, binary, or unsupported base forms. Partial hunk/line and
 discard actions are disabled for unresolved paths. Merge-tool launch is
@@ -656,12 +1028,15 @@ replaced. The **Global fonts** fields edit the main and diff/console font family
 and size; like Tcl, fonts are always saved globally. Saving re-applies them to
 the open window immediately; empty families and sizes outside 6–72 are rejected.
 
-**Repository > Browse Branch Files...** opens a native committed/working-tree browser. The committed
-view accepts a branch, tag, or commit and previews the pinned blob without
-touching the worktree. Committed gitlinks are listed with their snapshot commit
-and target commit instead of being treated as blobs. The working-tree view
-includes tracked and non-ignored untracked regular files plus changed or present
-submodules. Both support path filtering, explicit **Show Contents**, and
+**Repository > Browse Branch Files...** opens a native committed/working-tree
+browser. The committed view accepts a branch, tag, or commit and previews the
+pinned blob without touching the worktree. Initialized submodules are expanded
+inline to the exact commit pinned by that snapshot; the gitlink row remains
+visible and nested blobs, blame, and commit actions use the submodule's own
+repository object database. The working-tree view includes tracked and
+non-ignored untracked regular files plus initialized submodule contents,
+recursing safely through nested submodules while omitting unavailable
+worktrees. Both support path filtering, explicit **Show Contents**, and
 binary/non-UTF-8 size notices. Selecting a submodule shows its nested status;
 **Open Submodule** switches the browser into that initialized repository.
 Committed files can be blamed;
@@ -725,8 +1100,9 @@ characters before it is passed to `cmd.exe`.
 For an unresolved regular-file conflict with both sides present, **Open Merge
 Tool...** launches the configured Git `merge.guitool` after confirmation. The
 tool may edit the working file and Git may stage its result; inspect the file
-and index afterwards. Deletion, symlink, and submodule conflicts are not sent to
-external merge tools. If no GUI merge tool is configured, the action reports
+and index afterwards. Deletion, symlink, submodule, and mixed-type conflicts are
+resolved through their dedicated Ours/Theirs/index flows rather than sent to an
+external text merge tool. If no GUI merge tool is configured, the action reports
 that instead of launching a terminal tool.
 **Show Base Version** displays the read-only index stage 1 for the selected
 conflict. Add/add conflicts have no base and report that explicitly; binary
@@ -747,6 +1123,9 @@ dialog has been live-inspected, but signer invocation and GitHub status remain
 separately unverified. **Delete Selected Tag...** asks
 for confirmation; it only deletes the
 local tag, not any remote copy.
+Commits inherit Git's signing configuration without forcing `--no-gpg-sign`.
+When `commit.gpgsign=true` and the configured signer fails, the commit aborts;
+the implementation never falls back to creating an unsigned commit.
 Same-named branches and tags remain separate; branch merges use the branch ref.
 In the remote section, choose a configured remote and **Load Remote Tags**.
 **Push Selected Local Tag...** and **Delete Selected Remote Tag...** both

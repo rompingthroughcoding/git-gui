@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "git-gui-rust-core"
-version = "0.1.0"
+version = "0.1.103"
 dependencies = [
  "eframe",
  "encoding_rs",
