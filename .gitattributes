@@ -6,3 +6,4 @@ git-gui.sh  encoding=UTF-8
 Makefile    whitespace=!indent,trail,space
 meson.build whitespace=space
 rust/**/*.rs whitespace=!indent
+rust/tools/*.ps1 whitespace=!indent
