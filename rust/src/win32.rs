@@ -280,6 +280,8 @@ const ID_RESCAN_ALL: u16 = 344;
 const ID_DIFF_CONTEXT_LESS: u16 = 345;
 const ID_DIFF_CONTEXT_MORE: u16 = 346;
 const ID_DIFF_WHOLE_FILE: u16 = 347;
+const ID_DIFF_SIDE_BY_SIDE: u16 = 414;
+const CHOOSER_BROWSE: u16 = 415;
 const ID_ONLINE_DOCUMENTATION: u16 = 348;
 const ID_STORY_DETAILS: u16 = 392;
 const ID_STORY_ASSIGNMENT: u16 = 393;
@@ -490,6 +492,7 @@ thread_local! {
 struct RepositoryTabPaint {
     text: String,
     group_color: Option<u32>,
+    group_marker: Option<bool>,
 }
 
 /// Controls can paint synchronously (e.g. a static on `WM_SETTEXT`) while a handler holds
@@ -537,6 +540,28 @@ fn commit_editor_width(columns: u8, character_width: i32, available: i32) -> i32
             .max(character_width * 12)
             .min(available)
     }
+}
+
+fn commit_header_rects(
+    editor: LayoutRect,
+    label_height: i32,
+    amend_width: i32,
+    gap: i32,
+) -> (LayoutRect, LayoutRect) {
+    let amend_width = amend_width.min(editor.width).max(1);
+    let amend = LayoutRect {
+        x: editor.x + editor.width - amend_width,
+        y: editor.y - label_height,
+        width: amend_width,
+        height: label_height,
+    };
+    let label = LayoutRect {
+        x: editor.x,
+        y: amend.y,
+        width: (amend.x - editor.x - gap).max(1),
+        height: label_height,
+    };
+    (label, amend)
 }
 
 fn file_list_split_height(
@@ -677,7 +702,7 @@ fn read_win32_session(path: &PathBuf) -> io::Result<Option<Win32SavedSession>> {
 }
 
 fn is_supported_win32_session_version(version: u32) -> bool {
-    matches!(version, 1 | 2 | 3)
+    matches!(version, 1 | 2 | 3 | 4)
 }
 
 fn recent_repository_command_index(command: u16) -> Option<usize> {
@@ -716,7 +741,7 @@ fn persist_win32_session(app: &App) {
     let current_draft = get_text(app.commit_message);
     let current_amend = unsafe { SendMessageW(app.amend_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
     let session = Win32SavedSession {
-        version: 3,
+        version: 4,
         repositories: app
             .repository_order
             .iter()
@@ -762,6 +787,7 @@ fn persist_win32_session(app: &App) {
             }
             .to_owned(),
         ),
+        diff_side_by_side: app.diff_side_by_side,
     };
     if let Err(error) = write_win32_session(path, &session) {
         set_text(app.status_text, &format!("Could not save session: {error}"));
@@ -775,6 +801,10 @@ fn selected_file_path_text(root: &std::path::Path, path: &std::path::Path, unix:
     } else {
         text.replace('/', "\\")
     }
+}
+
+fn repository_path_text(path: &std::path::Path) -> String {
+    format!("Repository: {}", path.to_string_lossy().replace('/', "\\"))
 }
 
 unsafe fn copy_selected_file_path(app: &App, unix: bool) {
@@ -1145,6 +1175,9 @@ struct App {
     diff_uses_textconv: bool,
     diff_legacy_encoding: Option<&'static str>,
     diff_restore_position: Option<DiffViewPosition>,
+    diff_source: String,
+    diff_display_lines: Vec<DiffDisplayLine>,
+    diff_side_by_side: bool,
     /// Gutter label for each line of the diff view, rebuilt whenever its text changes.
     diff_gutter_lines: Vec<String>,
     story_receiver: Option<Receiver<StoryWorkerResult>>,
@@ -1183,6 +1216,8 @@ struct Win32SavedSession {
     group_by_repository: bool,
     #[serde(default)]
     tab_grouping: Option<String>,
+    #[serde(default)]
+    diff_side_by_side: bool,
 }
 
 struct DiagnosticPrompt {
@@ -1303,7 +1338,7 @@ unsafe fn clear_repository_controls(app: &mut App) {
         SendMessageW(app.history_list, LB_RESETCONTENT, 0, 0);
         set_text(
             control_by_id(app, ID_REPOSITORY_PATH),
-            &format!("Repository: {}", app.repository.root().display()),
+            &repository_path_text(app.repository.root()),
         );
         set_text(control_by_id(app, ID_BRANCH_VALUE), &app.current_head);
         update_story_controls(app);
@@ -1311,16 +1346,12 @@ unsafe fn clear_repository_controls(app: &mut App) {
         set_text(control_by_id(app, ID_DIFF_HEADER_STATUS), "");
         set_text(control_by_id(app, ID_DIFF_HEADER_FILE), "");
         set_text(control_by_id(app, ID_DIFF_HEADER_PATH), "");
-        set_text(
-            app.diff_view,
+        set_diff_message(
+            app,
             "Scanning this repository. Select a file after refresh completes.",
         );
         InvalidateRect(control_by_id(app, ID_DIFF_MAP), null(), 1);
     }
-}
-
-unsafe fn choose_repository_folder(owner: Handle) -> io::Result<Option<PathBuf>> {
-    unsafe { choose_repository_folder_titled(owner, "Open Git Repository") }
 }
 
 unsafe fn choose_repository_folder_titled(
@@ -1527,7 +1558,27 @@ unsafe fn open_repository(window: Handle, app: &mut App) {
         set_text(app.status_text, "Wait for the current Git operation.");
         return;
     }
-    let path = match unsafe { choose_repository_folder(window) } {
+    let open_paths = app
+        .repos
+        .iter()
+        .map(|repo| repo.repository.root().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let configured = match read_recent_repository_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let limit = match read_recent_repository_limit() {
+        Ok(limit) => limit,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let paths = merge_recent_repository_paths(&open_paths, &configured, limit);
+    let path = match unsafe { choose_recent_repository(window, paths) } {
         Ok(Some(path)) => path,
         Ok(None) => return,
         Err(error) => {
@@ -3002,7 +3053,6 @@ unsafe extern "system" {
     fn GetSysColor(index: i32) -> u32;
     fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
-    fn DrawFrameControl(dc: Handle, rect: *const Rect, control: u32, state: u32) -> i32;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
     fn RedrawWindow(window: Handle, rect: *const Rect, region: Handle, flags: u32) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -3135,14 +3185,10 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
     let mut saved_group_by_repository = false;
     let mut saved_tab_grouping = None;
     let mut saved_collapsed_repositories = Vec::new();
+    let mut saved_diff_side_by_side = false;
     let mut session_warning = None;
-    let paths = if !options.repository_paths.is_empty() || options.citool {
-        if options.repository_paths.is_empty() {
-            vec![std::env::current_dir()?]
-        } else {
-            options.repository_paths.clone()
-        }
-    } else if restore_tabs_enabled().unwrap_or(true) {
+    let mut restored_paths = Vec::new();
+    if !options.citool && restore_tabs_enabled().unwrap_or(true) {
         let session_path = default_win32_session_file();
         match session_path.as_ref().map(read_win32_session).transpose() {
             Ok(Some(Some(session))) => {
@@ -3153,34 +3199,53 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                 saved_group_by_repository = session.group_by_repository;
                 saved_tab_grouping = session.tab_grouping;
                 saved_collapsed_repositories = session.collapsed_repositories;
-                session
+                saved_diff_side_by_side = session.diff_side_by_side;
+                restored_paths = session
                     .repositories
                     .into_iter()
                     .map(PathBuf::from)
-                    .collect()
+                    .collect();
             }
-            Ok(Some(None)) | Ok(None) => vec![std::env::current_dir()?],
+            Ok(Some(None)) | Ok(None) => {}
             Err(error) => {
                 session_warning = Some(format!(
                     "Could not restore Win32 session; opened the current repository instead: {error}"
                 ));
-                vec![std::env::current_dir()?]
             }
         }
+    }
+    let requested_paths = if options.repository_paths.is_empty() {
+        if options.citool || restored_paths.is_empty() {
+            vec![std::env::current_dir()?]
+        } else {
+            Vec::new()
+        }
     } else {
-        vec![std::env::current_dir()?]
+        options.repository_paths.clone()
     };
-    let mut repositories = if options.repository_paths.is_empty() && !options.citool {
-        paths
-            .into_iter()
-            .filter_map(|path| Repository::open(path).ok())
-            .collect::<Vec<_>>()
-    } else {
-        paths
-            .into_iter()
-            .map(Repository::open)
-            .collect::<io::Result<Vec<_>>>()?
-    };
+    let mut repositories = restored_paths
+        .into_iter()
+        .filter_map(|path| Repository::open(path).ok())
+        .collect::<Vec<_>>();
+    for path in requested_paths {
+        let repository = Repository::open(path)?;
+        if let Some(index) = repositories.iter().position(|existing| {
+            same_recent_repository_path(
+                &existing.root().to_string_lossy(),
+                &repository.root().to_string_lossy(),
+            )
+        }) {
+            let existing = repositories.remove(index);
+            repositories.push(existing);
+        } else {
+            repositories.push(repository);
+        }
+    }
+    if !options.repository_paths.is_empty() {
+        saved_active = repositories
+            .last()
+            .map(|repository| repository.root().to_string_lossy().into_owned());
+    }
     if repositories.is_empty() {
         match Repository::open(std::env::current_dir()?) {
             Ok(repository) => repositories.push(repository),
@@ -3241,6 +3306,9 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         diff_uses_textconv: false,
         diff_legacy_encoding: None,
         diff_restore_position: None,
+        diff_source: String::new(),
+        diff_display_lines: Vec::new(),
+        diff_side_by_side: saved_diff_side_by_side,
         diff_gutter_lines: Vec::new(),
         story_receiver: None,
         story_generation: 0,
@@ -3741,6 +3809,7 @@ unsafe fn search_diff(app: &App, previous: bool) {
 
 unsafe fn toggle_diff_whole_file(app: &mut App) {
     app.diff_options.whole_file = !app.diff_options.whole_file;
+    unsafe { relayout(app) };
     unsafe { show_selected_diff(app) };
     set_text(
         app.status_text,
@@ -3748,6 +3817,24 @@ unsafe fn toggle_diff_whole_file(app: &mut App) {
             "Showing the entire file in the diff."
         } else {
             "Showing diff hunks with configured context."
+        },
+    );
+}
+
+unsafe fn toggle_diff_side_by_side(app: &mut App) {
+    app.diff_side_by_side = !app.diff_side_by_side;
+    if !app.diff_source.is_empty() {
+        let source = app.diff_source.clone();
+        unsafe { set_diff_text(app, &source) };
+    }
+    persist_win32_session(app);
+    unsafe { update_actions(app) };
+    set_text(
+        app.status_text,
+        if app.diff_side_by_side {
+            "Showing the diff side by side."
+        } else {
+            "Showing the unified diff."
         },
     );
 }
@@ -4012,7 +4099,7 @@ unsafe fn choose_repository_paths(
     let instance = unsafe { GetModuleHandleW(null()) };
     let class_name = wide("GitGuiRustRepositoryChooserPrompt");
     let title = wide(if single_select {
-        "Open Recent Repository in New Tab"
+        "Open Repository in New Tab"
     } else {
         "Choose Repositories"
     });
@@ -4025,7 +4112,7 @@ unsafe fn choose_repository_paths(
             280,
             120,
             if single_select { 760 } else { 820 },
-            if single_select { 360 } else { 600 },
+            if single_select { 440 } else { 600 },
             parent,
             null_mut(),
             instance,
@@ -4085,36 +4172,52 @@ unsafe fn choose_repository_paths(
             unsafe { SendMessageW(state.recent, LB_ADDSTRING, 0, label.as_ptr() as isize) };
         }
         unsafe { SendMessageW(state.recent, 0x0194, 1600, 0) };
-        if !single_select {
-            unsafe {
-                create_control(
-                    window,
-                    "STATIC",
-                    "Or enter one additional repository path",
-                    WS_CHILD | WS_VISIBLE,
-                    16,
-                    446,
-                    850,
-                    24,
-                    instance,
-                    CHOOSER_PATH_LABEL,
-                )
-            };
-            state.path = unsafe {
-                create_control(
-                    window,
-                    "EDIT",
-                    "",
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                    16,
-                    474,
-                    848,
-                    30,
-                    instance,
-                    CHOOSER_PATH,
-                )
-            };
-        }
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                if single_select {
+                    "Repository path (paste or type)"
+                } else {
+                    "Or enter one additional repository path"
+                },
+                WS_CHILD | WS_VISIBLE,
+                16,
+                446,
+                850,
+                24,
+                instance,
+                CHOOSER_PATH_LABEL,
+            )
+        };
+        state.path = unsafe {
+            create_control(
+                window,
+                "EDIT",
+                "",
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                16,
+                474,
+                848,
+                30,
+                instance,
+                CHOOSER_PATH,
+            )
+        };
+        unsafe {
+            create_control(
+                window,
+                "BUTTON",
+                "Browse...",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                650,
+                474,
+                110,
+                30,
+                instance,
+                CHOOSER_BROWSE,
+            )
+        };
         unsafe {
             create_control(
                 window,
@@ -4126,7 +4229,7 @@ unsafe fn choose_repository_paths(
                 },
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001,
                 if single_select { 414 } else { 518 },
-                if single_select { 274 } else { 526 },
+                if single_select { 354 } else { 526 },
                 150,
                 52,
                 instance,
@@ -4138,7 +4241,7 @@ unsafe fn choose_repository_paths(
                 "Cancel",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 if single_select { 576 } else { 680 },
-                if single_select { 274 } else { 526 },
+                if single_select { 354 } else { 526 },
                 150,
                 52,
                 instance,
@@ -4166,6 +4269,7 @@ unsafe fn choose_repository_paths(
         };
     }
     unsafe { show_modal(parent, window) };
+    unsafe { SetFocus(prompt.borrow().path) };
     unsafe { UpdateWindow(window) };
     let mut message = std::mem::MaybeUninit::<Message>::uninit();
     loop {
@@ -4765,7 +4869,10 @@ unsafe extern "system" fn repository_chooser_prompt_proc(
         WM_COMMAND => {
             let id = (wparam & 0xffff) as u16;
             let notification = ((wparam >> 16) & 0xffff) as u16;
-            if !matches!(id, CHOOSER_RECENT_LIST | CHOOSER_OPEN | CHOOSER_CANCEL) {
+            if !matches!(
+                id,
+                CHOOSER_RECENT_LIST | CHOOSER_BROWSE | CHOOSER_OPEN | CHOOSER_CANCEL
+            ) {
                 return 0;
             }
             let Ok(mut state) = (unsafe { &*prompt }).try_borrow_mut() else {
@@ -4779,6 +4886,18 @@ unsafe extern "system" fn repository_chooser_prompt_proc(
             if id == CHOOSER_CANCEL {
                 state.done = true;
                 unsafe { DestroyWindow(window) };
+                return 0;
+            }
+            if id == CHOOSER_BROWSE {
+                match unsafe { choose_repository_folder_titled(window, "Choose Repository Folder") }
+                {
+                    Ok(Some(path)) => set_text(state.path, &path.to_string_lossy()),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let text = wide(&error.to_string());
+                        unsafe { MessageBoxW(window, text.as_ptr(), null(), 0x0010) };
+                    }
+                }
                 return 0;
             }
             let selection_count = unsafe { SendMessageW(state.recent, LB_GETSELCOUNT, 0, 0) };
@@ -4844,46 +4963,42 @@ unsafe fn layout_repository_chooser(
         );
     }
     let list_top = gap + label_height + gap;
-    if state.single_select {
-        unsafe {
-            MoveWindow(
-                state.recent,
-                horizontal_margin,
-                list_top,
-                (width - horizontal_margin * 2).max(1),
-                (button_top - gap - list_top).max(1),
-                1,
-            );
-        }
-    } else {
-        let path_edit_top = button_top - gap - edit_height;
-        let path_label_top = path_edit_top - gap - label_height;
-        unsafe {
-            MoveWindow(
-                state.recent,
-                horizontal_margin,
-                list_top,
-                (width - horizontal_margin * 2).max(1),
-                (path_label_top - gap - list_top).max(1),
-                1,
-            );
-            MoveWindow(
-                GetDlgItem(window, i32::from(CHOOSER_PATH_LABEL)),
-                horizontal_margin,
-                path_label_top,
-                (width - horizontal_margin * 2).max(1),
-                label_height,
-                1,
-            );
-            MoveWindow(
-                state.path,
-                horizontal_margin,
-                path_edit_top,
-                (width - horizontal_margin * 2).max(1),
-                edit_height,
-                1,
-            );
-        }
+    let path_edit_top = button_top - gap - edit_height;
+    let path_label_top = path_edit_top - gap - label_height;
+    let browse_width = (line_height * 4).max(110);
+    unsafe {
+        MoveWindow(
+            state.recent,
+            horizontal_margin,
+            list_top,
+            (width - horizontal_margin * 2).max(1),
+            (path_label_top - gap - list_top).max(1),
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_PATH_LABEL)),
+            horizontal_margin,
+            path_label_top,
+            (width - horizontal_margin * 2).max(1),
+            label_height,
+            1,
+        );
+        MoveWindow(
+            state.path,
+            horizontal_margin,
+            path_edit_top,
+            (width - horizontal_margin * 2 - gap - browse_width).max(1),
+            edit_height,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_BROWSE)),
+            width - horizontal_margin - browse_width,
+            path_edit_top,
+            browse_width,
+            edit_height,
+            1,
+        );
     }
     let cancel_left = (width - horizontal_margin - button_width).max(horizontal_margin);
     let open_left = (cancel_left - button_gap - button_width).max(horizontal_margin);
@@ -5994,6 +6109,7 @@ fn main_control_command_is_routed(id: u16, notification: u16) -> bool {
         | ID_DIFF_CONTEXT_LESS
         | ID_DIFF_CONTEXT_MORE
         | ID_DIFF_WHOLE_FILE
+        | ID_DIFF_SIDE_BY_SIDE
         | ID_ONLINE_DOCUMENTATION
         | ID_EDIT_CUT
         | ID_EDIT_COPY
@@ -6040,6 +6156,7 @@ fn main_menu_command_has_direct_handler(id: u16) -> bool {
             | ID_DIFF_CONTEXT_LESS
             | ID_DIFF_CONTEXT_MORE
             | ID_DIFF_WHOLE_FILE
+            | ID_DIFF_SIDE_BY_SIDE
             | ID_ONLINE_DOCUMENTATION
             | ID_AMEND_CHECK
             | ID_CHECK_SPELLING
@@ -6599,8 +6716,11 @@ unsafe extern "system" fn window_proc(
         }
         WM_DRAWITEM => {
             let draw = unsafe { &*(lparam as *const DrawItemStruct) };
-            if PRIMARY_ACTIONS.contains(&(draw.control_id as u16)) {
-                unsafe { draw_primary_action_button(draw) };
+            if matches!(
+                draw.control_id as u16,
+                ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE
+            ) {
+                unsafe { draw_diff_header_button(draw) };
                 return 1;
             }
             if draw.control_id as u16 == ID_REPOSITORY_TABS {
@@ -6715,7 +6835,11 @@ unsafe extern "system" fn window_proc(
             if wparam == DIFF_GUTTER_TEXT_CHANGED
                 && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
             {
-                state.diff_gutter_lines = diff_line_numbers(&get_text(state.diff_view));
+                state.diff_gutter_lines = if state.diff_side_by_side {
+                    vec![String::new(); state.diff_display_lines.len()]
+                } else {
+                    diff_line_numbers(&get_text(state.diff_view))
+                };
             }
             unsafe {
                 InvalidateRect(GetDlgItem(window, i32::from(ID_DIFF_GUTTER)), null(), 0);
@@ -6864,7 +6988,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         create_control(
             window,
             "STATIC",
-            &format!("Repository: {}", app.repository.root().display()),
+            &repository_path_text(app.repository.root()),
             WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_ENDELLIPSIS,
             8,
             34,
@@ -7021,7 +7145,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
     for (id, text, x, width) in [
         (ID_FETCH, "Fetch", 258, 68),
         (ID_PULL, "Pull", 334, 68),
-        (ID_PUSH_DIALOG, "Push...", 410, 68),
+        (ID_PUSH_DIALOG, "Push", 410, 68),
         (ID_CANCEL_OPERATION, "Cancel", 814, 76),
         (ID_EXPLORE, "Explore", 898, 78),
         (ID_GIT_BASH, "Git Bash", 984, 86),
@@ -7033,14 +7157,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
                 window,
                 "BUTTON",
                 text,
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_TABSTOP
-                    | if id == ID_PUSH_DIALOG {
-                        BS_OWNERDRAW
-                    } else {
-                        0
-                    },
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 x,
                 44,
                 width,
@@ -7536,14 +7653,18 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         (ID_DIFF_HEADER_PATH, "", 400, 400),
         (ID_DIFF_NEXT, "Next Change", 810, 100),
         (ID_DIFF_PREVIOUS, "Previous Change", 704, 100),
+        (ID_DIFF_SIDE_BY_SIDE, "Side by Side", 598, 100),
     ] {
-        let class = if matches!(id, ID_DIFF_NEXT | ID_DIFF_PREVIOUS) {
+        let class = if matches!(
+            id,
+            ID_DIFF_NEXT | ID_DIFF_PREVIOUS | ID_DIFF_SIDE_BY_SIDE
+        ) {
             "BUTTON"
         } else {
             "STATIC"
         };
         let style = if class == "BUTTON" {
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW
         } else if id == ID_DIFF_HEADER_PATH {
             WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_OWNERDRAW
         } else {
@@ -7622,8 +7743,8 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         create_control(
             window,
             "BUTTON",
-            "Refresh",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            "Rescan",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             8,
             600,
             92,
@@ -7665,7 +7786,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             stage_changed_label(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             308,
             600,
             96,
@@ -7707,7 +7828,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             "Sign Off",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             612,
             600,
             84,
@@ -7785,7 +7906,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             window,
             "BUTTON",
             "Commit",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             946,
             600,
             96,
@@ -8160,6 +8281,7 @@ unsafe fn rebuild_repository_tabs(app: &App) {
                 .map(|(repository_index, label)| RepositoryTabPaint {
                     text: label.clone(),
                     group_color: repository_tab_group_color(app, *repository_index),
+                    group_marker: repository_tab_group_marker(app, *repository_index),
                 })
                 .collect();
         });
@@ -8245,7 +8367,7 @@ unsafe fn rebuild_repository_tabs(app: &App) {
             i32::from(ID_REPOSITORY_PATH),
         );
         if !repository_path.is_null() {
-            let label = wide(&format!("Repository: {}", app.repository.root().display()));
+            let label = wide(&repository_path_text(app.repository.root()));
             SendMessageW(repository_path, WM_SETTEXT, 0, label.as_ptr() as isize);
         }
     }
@@ -8353,15 +8475,38 @@ fn repository_tab_group_color(app: &App, repository_index: usize) -> Option<u32>
     Some(colors[hash % colors.len()])
 }
 
+fn repository_tab_group_marker(app: &App, repository_index: usize) -> Option<bool> {
+    let repo = app.repos.get(repository_index)?;
+    if app.group_by_story {
+        let story = effective_story_id(repo)?;
+        let count = app
+            .repos
+            .iter()
+            .filter(|candidate| effective_story_id(candidate).as_deref() == Some(&story))
+            .count();
+        return (count > 1).then(|| app.collapsed_stories.contains(&story));
+    }
+    if app.group_by_repository {
+        let common = repo.repository.common_dir();
+        let count = app
+            .repos
+            .iter()
+            .filter(|candidate| candidate.repository.common_dir() == common)
+            .count();
+        return (count > 1).then(|| app.collapsed_repositories.contains(common));
+    }
+    None
+}
+
 /// Paints one tab from the cached `TAB_PAINT` data, never from `App`, so it also works
 /// while a tab switch holds the app borrowed. The selection comes from the control itself.
 unsafe fn draw_repository_tab(draw: &DrawItemStruct) {
     const TCM_GETCURSEL: u32 = 0x130b;
-    let Some((text, group_color)) = TAB_PAINT.with(|paint| {
+    let Some((text, group_color, group_marker)) = TAB_PAINT.with(|paint| {
         paint
             .borrow()
             .get(draw.item_id as usize)
-            .map(|item| (item.text.clone(), item.group_color))
+            .map(|item| (item.text.clone(), item.group_color, item.group_marker))
     }) else {
         return;
     };
@@ -8414,6 +8559,26 @@ unsafe fn draw_repository_tab(draw: &DrawItemStruct) {
         unsafe {
             FillRect(draw.dc, &icon, brush);
             DeleteObject(brush);
+        }
+        if let Some(collapsed) = group_marker {
+            let white = unsafe { CreateSolidBrush(0x00ff_ffff) };
+            let horizontal = Rect {
+                left: icon.left + 5,
+                top: icon.top + 9,
+                right: icon.right - 5,
+                bottom: icon.top + 11,
+            };
+            unsafe { FillRect(draw.dc, &horizontal, white) };
+            if collapsed {
+                let vertical = Rect {
+                    left: icon.left + 9,
+                    top: icon.top + 5,
+                    right: icon.left + 11,
+                    bottom: icon.bottom - 5,
+                };
+                unsafe { FillRect(draw.dc, &vertical, white) };
+            }
+            unsafe { DeleteObject(white) };
         }
     }
     let text_left = if group_color.is_some() {
@@ -9023,33 +9188,17 @@ fn main_layout(
         ));
     }
     let amend_width = text_width(ID_AMEND_CHECK) + m.line + m.gap;
-    rects.push((
-        ID_COMMIT_LABEL,
-        LayoutRect {
-            x: commit_left,
-            y: band_top - m.label,
-            width: (right - commit_left - amend_width - m.gap).max(m.scale(80)),
-            height: m.label,
-        },
-    ));
-    rects.push((
-        ID_COMMIT_MESSAGE,
-        LayoutRect {
-            x: commit_left,
-            y: band_top,
-            width: right - commit_left,
-            height: band_height,
-        },
-    ));
-    rects.push((
-        ID_AMEND_CHECK,
-        LayoutRect {
-            x: (right - amend_width).max(commit_left),
-            y: band_top - m.label,
-            width: amend_width,
-            height: m.label,
-        },
-    ));
+    let commit_editor = LayoutRect {
+        x: commit_left,
+        y: band_top,
+        width: right - commit_left,
+        height: band_height,
+    };
+    let (commit_label, amend_check) =
+        commit_header_rects(commit_editor, m.label, amend_width, m.gap);
+    rects.push((ID_COMMIT_LABEL, commit_label));
+    rects.push((ID_COMMIT_MESSAGE, commit_editor));
+    rects.push((ID_AMEND_CHECK, amend_check));
     rects.push((
         ID_STATUS,
         LayoutRect {
@@ -9147,7 +9296,7 @@ fn main_layout(
     };
     let diff_header_top = history_top + history_height + if history_visible { m.gap } else { 0 };
     let diff_top = diff_header_top + m.label;
-    let button_region_width = m.scale(214);
+    let button_region_width = m.scale(326);
     let file_width = m.scale(44);
     let minimum_path_width = m.scale(80);
     let status_width =
@@ -9161,16 +9310,25 @@ fn main_layout(
             pane_left + status_width + file_width,
             path_width,
         ),
-        (ID_DIFF_PREVIOUS, right - m.scale(214), m.scale(100)),
-        (ID_DIFF_NEXT, right - m.scale(106), m.scale(100)),
+        (ID_DIFF_SIDE_BY_SIDE, right - m.scale(326), m.scale(100)),
+        (ID_DIFF_PREVIOUS, right - m.scale(218), m.scale(100)),
+        (ID_DIFF_NEXT, right - m.scale(110), m.scale(100)),
     ] {
+        let (y, height) = if matches!(
+            id,
+            ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE
+        ) {
+            (diff_header_top + 2, (m.label - 4).max(1))
+        } else {
+            (diff_header_top, m.label)
+        };
         rects.push((
             id,
             LayoutRect {
                 x,
-                y: diff_header_top,
+                y,
                 width,
-                height: m.label,
+                height,
             },
         ));
     }
@@ -9201,7 +9359,7 @@ fn main_layout(
     rects.push((
         ID_DIFF_MAP,
         LayoutRect {
-            x: diff_frame_left + gutter_width,
+            x: diff_frame_left + diff_frame_width - map_width,
             y: diff_top + 2,
             width: map_width,
             height: (content_bottom - diff_top - 4).max(1),
@@ -9210,7 +9368,7 @@ fn main_layout(
     rects.push((
         ID_DIFF,
         LayoutRect {
-            x: diff_frame_left + gutter_width + map_width,
+            x: diff_frame_left + gutter_width,
             y: diff_top + 2,
             width: diff_frame_width - gutter_width - map_width,
             height: (content_bottom - diff_top - 4).max(1),
@@ -9405,13 +9563,41 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
     if !diff_font.is_null() {
         let ui_font = unsafe { SelectObject(dc, diff_font) };
         let character_width = measure("0").x.max(1);
-        fit_diff_gutter(&mut layout.rects, character_width);
+        fit_diff_gutter(
+            &mut layout.rects,
+            character_width,
+            app.diff_options.whole_file,
+        );
         if let Some((_, rect)) = layout
             .rects
             .iter_mut()
             .find(|(id, _)| *id == ID_COMMIT_MESSAGE)
         {
             rect.width = commit_editor_width(commit_columns, character_width, rect.width);
+        }
+        let commit_editor = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_COMMIT_MESSAGE)
+            .map(|(_, rect)| *rect);
+        if let Some(editor) = commit_editor {
+            let amend_width = text_width(ID_AMEND_CHECK) + metrics.line + metrics.gap;
+            let (label, amend) =
+                commit_header_rects(editor, metrics.label, amend_width, metrics.gap);
+            if let Some((_, rect)) = layout
+                .rects
+                .iter_mut()
+                .find(|(id, _)| *id == ID_COMMIT_LABEL)
+            {
+                *rect = label;
+            }
+            if let Some((_, rect)) = layout
+                .rects
+                .iter_mut()
+                .find(|(id, _)| *id == ID_AMEND_CHECK)
+            {
+                *rect = amend;
+            }
         }
         if !ui_font.is_null() {
             unsafe { SelectObject(dc, ui_font) };
@@ -9446,6 +9632,16 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
                 }
             }
         }
+    }
+    unsafe {
+        ShowWindow(
+            control_by_id(app, ID_DIFF_MAP),
+            if app.diff_options.whole_file {
+                SW_SHOW
+            } else {
+                0
+            },
+        );
     }
     unsafe {
         InvalidateRect(app.commit_message, null(), 1);
@@ -9532,6 +9728,51 @@ unsafe fn draw_main_tcl_frames(window: Handle, app: &App, dc: Handle) {
                 },
                 border,
             );
+        }
+    }
+    let diff_status = unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) };
+    let diff = unsafe { control_by_id(app, ID_DIFF) };
+    if !diff_status.is_null() && !diff.is_null() {
+        let mut status_bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut diff_bounds = status_bounds;
+        if unsafe { GetWindowRect(diff_status, &mut status_bounds) } != 0
+            && unsafe { GetWindowRect(diff, &mut diff_bounds) } != 0
+        {
+            let header_brush = if high_contrast {
+                unsafe { GetSysColorBrush(15) }
+            } else {
+                unsafe { CreateSolidBrush(main_window_diff_header_color()) }
+            };
+            let mut first = Point {
+                x: status_bounds.left,
+                y: status_bounds.top,
+            };
+            let mut last = Point {
+                x: diff_bounds.right,
+                y: status_bounds.bottom,
+            };
+            unsafe {
+                ScreenToClient(window, &mut first);
+                ScreenToClient(window, &mut last);
+                FillRect(
+                    dc,
+                    &Rect {
+                        left: first.x,
+                        top: first.y,
+                        right: last.x,
+                        bottom: last.y,
+                    },
+                    header_brush,
+                );
+                if !high_contrast {
+                    DeleteObject(header_brush);
+                }
+            }
         }
     }
     let gutter = unsafe { control_by_id(app, ID_DIFF_GUTTER) };
@@ -9780,6 +10021,7 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
                 ("Show &Less Context\tCtrl+-", ID_DIFF_CONTEXT_LESS),
                 ("Show &More Context\tCtrl+=", ID_DIFF_CONTEXT_MORE),
                 ("Always Show Entire &File", ID_DIFF_WHOLE_FILE),
+                ("&Side-by-Side Diff", ID_DIFF_SIDE_BY_SIDE),
                 ("Ne&xt Change\tF3", ID_DIFF_NEXT),
                 ("&Previous Change\tShift+F3", ID_DIFF_PREVIOUS),
                 ("&Find Text...\tCtrl+F", ID_DIFF_SEARCH_COMMAND),
@@ -10245,6 +10487,7 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             append("Show Less Context", ID_DIFF_CONTEXT_LESS);
             append("Show More Context", ID_DIFF_CONTEXT_MORE);
             append("Always Show Entire File", ID_DIFF_WHOLE_FILE);
+            append("Side-by-Side Diff", ID_DIFF_SIDE_BY_SIDE);
             separator();
             append("Refresh", ID_REFRESH);
             append("Copy\tCtrl+C", ID_EDIT_COPY);
@@ -10413,6 +10656,7 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                     | ID_DIFF_CONTEXT_LESS
                     | ID_DIFF_CONTEXT_MORE
                     | ID_DIFF_WHOLE_FILE
+                    | ID_DIFF_SIDE_BY_SIDE
                     | ID_DIFF_SEARCH_COMMAND
                     | ID_OPEN_SUBMODULE
                     | ID_TOGGLE_SUBMODULE
@@ -10445,6 +10689,7 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                         app.worker.is_none() && app.diff_options.context_lines < 99
                     }
                     ID_DIFF_WHOLE_FILE => app.worker.is_none() && app.selected_file.is_some(),
+                    ID_DIFF_SIDE_BY_SIDE => app.worker.is_none() && !app.diff_source.is_empty(),
                     ID_DIFF_SEARCH_COMMAND => app.selected_file.is_some(),
                     ID_STORY_ASSIGNMENT
                     | ID_GROUP_BY_STORY
@@ -10535,6 +10780,15 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                             } else {
                                 0
                             },
+                        )
+                    };
+                }
+                if id == ID_DIFF_SIDE_BY_SIDE {
+                    unsafe {
+                        CheckMenuItem(
+                            menu,
+                            u32::from(id),
+                            if app.diff_side_by_side { MF_CHECKED } else { 0 },
                         )
                     };
                 }
@@ -10827,6 +11081,7 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         (ID_DIFF_CONTEXT_LESS, BN_CLICKED) => unsafe { change_diff_context(app, false) },
         (ID_DIFF_CONTEXT_MORE, BN_CLICKED) => unsafe { change_diff_context(app, true) },
         (ID_DIFF_WHOLE_FILE, BN_CLICKED) => unsafe { toggle_diff_whole_file(app) },
+        (ID_DIFF_SIDE_BY_SIDE, BN_CLICKED) => unsafe { toggle_diff_side_by_side(app) },
         (ID_BROWSE_FILES, BN_CLICKED) => unsafe { show_file_browser(app) },
         (ID_OPEN_REPOSITORY, BN_CLICKED) => unsafe {
             open_repository(GetParent(app.staged_list), app)
@@ -14429,7 +14684,7 @@ unsafe fn handle_worker_result(app: &mut App) {
                 unsafe { refresh(app) };
             }
             if let Some(preview) = preview {
-                unsafe { set_diff_text(app.diff_view, &preview) };
+                unsafe { set_diff_text(app, &preview) };
             }
             if !close_citool {
                 if display_result_message && !message.is_empty() {
@@ -15609,14 +15864,7 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
             );
         }
         unsafe { update_actions(app) };
-        if app.statuses.is_empty() {
-            set_text(app.diff_view, "Working tree is clean.");
-        } else {
-            set_text(
-                app.diff_view,
-                "Select a staged or unstaged file to view its diff.",
-            );
-        }
+        set_diff_message(app, "");
         if previous_selection.is_none() {
             set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
             set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
@@ -16132,7 +16380,7 @@ unsafe fn apply_refresh_error(app: &mut App, error: io::Error) {
     }
     app.commits.clear();
     set_text(app.history_label, "Recent Commits");
-    set_text(app.diff_view, "Unable to load repository state.");
+    set_diff_message(app, "Unable to load repository state.");
     set_text(app.status_text, &error.to_string());
 }
 
@@ -16405,6 +16653,10 @@ unsafe fn update_actions(app: &App) {
         (ID_BLAME, file_selection && !worker_running),
         (ID_DIFF_NEXT, file_selection && !worker_running),
         (ID_DIFF_PREVIOUS, file_selection && !worker_running),
+        (
+            ID_DIFF_SIDE_BY_SIDE,
+            file_selection && !worker_running && !app.diff_source.is_empty(),
+        ),
         (ID_USE_OURS, unmerged_selection && !worker_running),
         (ID_USE_THEIRS, unmerged_selection && !worker_running),
         (ID_MARK_RESOLVED, unmerged_selection && !worker_running),
@@ -16431,6 +16683,24 @@ unsafe fn update_actions(app: &App) {
         (ID_TAB_CONTROLS, !worker_running),
     ] {
         unsafe { EnableWindow(control_by_id(app, id), i32::from(enabled)) };
+    }
+    let side_by_side = unsafe { control_by_id(app, ID_DIFF_SIDE_BY_SIDE) };
+    set_text(
+        side_by_side,
+        if app.diff_side_by_side {
+            "Unified Diff"
+        } else {
+            "Side by Side"
+        },
+    );
+    unsafe {
+        SendMessageW(
+            side_by_side,
+            BM_SETCHECK,
+            usize::from(app.diff_side_by_side),
+            0,
+        );
+        InvalidateRect(side_by_side, null(), 1);
     }
     let (hunk_label, line_label, revert_line_label) =
         partial_action_labels(staged_selection, selected_change_count);
@@ -16652,7 +16922,7 @@ unsafe fn select_commit(app: &mut App) {
             )
         })
     else {
-        set_text(app.diff_view, "Select a commit to view its patch.");
+        set_diff_message(app, "Select a commit to view its patch.");
         return;
     };
 
@@ -16679,7 +16949,7 @@ unsafe fn select_commit(app: &mut App) {
     });
     app.diff_receiver = Some(receiver);
     app.diff_is_binary = false;
-    set_text(app.diff_view, "Loading commit...");
+    set_diff_message(app, "Loading commit...");
     unsafe { update_actions(app) };
 }
 
@@ -16918,7 +17188,7 @@ unsafe fn change_index_hunk(app: &mut App) {
             return;
         }
     };
-    let expected_patch = match diff_hunk_patch(&get_text(app.diff_view), hunk_index) {
+    let expected_patch = match diff_hunk_patch(&app.diff_source, hunk_index) {
         Ok(patch) => patch,
         Err(error) => {
             set_text(app.status_text, &error.to_string());
@@ -16990,7 +17260,7 @@ unsafe fn revert_hunk(app: &mut App) {
         set_text(app.status_text, "Place the caret inside a diff hunk.");
         return;
     };
-    let expected_patch = match diff_hunk_patch(&get_text(app.diff_view), hunk_index) {
+    let expected_patch = match diff_hunk_patch(&app.diff_source, hunk_index) {
         Ok(patch) => patch,
         Err(error) => {
             set_text(app.status_text, &error.to_string());
@@ -17062,10 +17332,16 @@ unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
         )
     };
     let _ = end;
-    let text = get_text(app.diff_view);
-    diff_position_at_utf16(&text, unsafe {
-        rich_edit_position_to_crlf(app.diff_view, start as usize)
-    })
+    if !app.diff_side_by_side {
+        let text = get_text(app.diff_view);
+        return diff_position_at_utf16(&text, unsafe {
+            rich_edit_position_to_crlf(app.diff_view, start as usize)
+        });
+    }
+    let line = unsafe { SendMessageW(app.diff_view, 0x00c9, start as usize, 0) }.max(0) as usize;
+    let display = app.diff_display_lines.get(line)?;
+    let source_line = display.new_source_line.or(display.old_source_line)?;
+    diff_position_at_source_line(&app.diff_source, source_line)
 }
 
 unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
@@ -17079,11 +17355,39 @@ unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
             (&mut end as *mut u32) as isize,
         )
     };
-    diff_changes_in_utf16_range(
-        &get_text(app.diff_view),
-        unsafe { rich_edit_position_to_crlf(app.diff_view, start as usize) },
-        unsafe { rich_edit_position_to_crlf(app.diff_view, end as usize) },
-    )
+    if !app.diff_side_by_side {
+        return diff_changes_in_utf16_range(
+            &get_text(app.diff_view),
+            unsafe { rich_edit_position_to_crlf(app.diff_view, start as usize) },
+            unsafe { rich_edit_position_to_crlf(app.diff_view, end as usize) },
+        );
+    }
+    const EM_LINEFROMCHAR: u32 = 0x00c9;
+    let first =
+        unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, start as usize, 0) }.max(0) as usize;
+    let last =
+        unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, end as usize, 0) }.max(0) as usize;
+    let mut source_lines = Vec::new();
+    for line in app
+        .diff_display_lines
+        .get(first..=last.min(app.diff_display_lines.len().saturating_sub(1)))?
+    {
+        if let Some(index) = line.old_source_line {
+            source_lines.push(index);
+        }
+        if let Some(index) = line.new_source_line
+            && line.old_source_line != line.new_source_line
+        {
+            source_lines.push(index);
+        }
+    }
+    source_lines.sort_unstable();
+    source_lines.dedup();
+    let changes = source_lines
+        .into_iter()
+        .filter_map(|line| diff_change_at_source_line(&app.diff_source, line))
+        .collect::<Vec<_>>();
+    (!changes.is_empty()).then_some(changes)
 }
 
 unsafe fn rich_edit_position_to_crlf(control: Handle, position: usize) -> usize {
@@ -17099,7 +17403,39 @@ unsafe fn navigate_diff_change(app: &App, next: bool) {
     let mut caret = 0i32;
     unsafe { SendMessageW(app.diff_view, EM_GETSEL, &mut caret as *mut i32 as usize, 0) };
     let current_line = unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, caret as usize, 0) };
-    let Some(target_line) = target_diff_change_line(&text, current_line, next) else {
+    let target_line = if app.diff_side_by_side {
+        let changes = app
+            .diff_display_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                [line.old_source_line, line.new_source_line]
+                    .into_iter()
+                    .flatten()
+                    .any(|source_line| {
+                        diff_change_at_source_line(&app.diff_source, source_line).is_some()
+                    })
+            })
+            .map(|(line, _)| line as isize)
+            .collect::<Vec<_>>();
+        if next {
+            changes
+                .iter()
+                .copied()
+                .find(|line| *line > current_line)
+                .or_else(|| changes.first().copied())
+        } else {
+            changes
+                .iter()
+                .copied()
+                .rev()
+                .find(|line| *line < current_line)
+                .or_else(|| changes.last().copied())
+        }
+    } else {
+        target_diff_change_line(&text, current_line, next)
+    };
+    let Some(target_line) = target_line else {
         return;
     };
     let caret = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, target_line as usize, 0) };
@@ -17173,6 +17509,305 @@ enum DiffLineStyle {
     Removal,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DiffDisplayLine {
+    old_source_line: Option<usize>,
+    new_source_line: Option<usize>,
+}
+
+struct DiffRender {
+    text: String,
+    formats: Vec<(usize, usize, DiffLineStyle)>,
+    lines: Vec<DiffDisplayLine>,
+}
+
+type DiffSideLine = (usize, String, usize, bool);
+
+fn inline_changed_ranges(left: &str, right: &str) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let left_chars = left.chars().collect::<Vec<_>>();
+    let right_chars = right.chars().collect::<Vec<_>>();
+    let prefix = left_chars
+        .iter()
+        .zip(&right_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = left_chars
+        .iter()
+        .rev()
+        .zip(right_chars.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(left_chars.len().saturating_sub(prefix))
+        .min(right_chars.len().saturating_sub(prefix));
+    (
+        prefix..left_chars.len().saturating_sub(suffix),
+        prefix..right_chars.len().saturating_sub(suffix),
+    )
+}
+
+fn chars_to_utf16(text: &str, count: usize) -> usize {
+    text.chars().take(count).collect::<String>().encode_utf16().count()
+}
+
+fn diff_line_similarity(left: &str, right: &str) -> f32 {
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let left_chars = left.chars().collect::<Vec<_>>();
+    let right_chars = right.chars().collect::<Vec<_>>();
+    let common_prefix = left_chars
+        .iter()
+        .zip(&right_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let common_suffix = left_chars
+        .iter()
+        .rev()
+        .zip(right_chars.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(left_chars.len().saturating_sub(common_prefix))
+        .min(right_chars.len().saturating_sub(common_prefix));
+    ((common_prefix + common_suffix) as f32)
+        / (left_chars.len().max(right_chars.len()) as f32)
+}
+
+fn flush_side_by_side_change_block(
+    render: &mut DiffRender,
+    removals: &mut Vec<DiffSideLine>,
+    additions: &mut Vec<DiffSideLine>,
+    left_width: usize,
+) {
+    let mut used_additions = vec![false; additions.len()];
+    for removal in removals.drain(..) {
+        let pair = additions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !used_additions[*index])
+            .map(|(index, addition)| (index, diff_line_similarity(&removal.1, &addition.1)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, score)| *score >= 0.2);
+        if let Some((index, _)) = pair {
+            used_additions[index] = true;
+            push_side_by_side_row(
+                render,
+                Some(removal),
+                Some(additions[index].clone()),
+                left_width,
+                " │ ",
+            );
+        } else {
+            push_side_by_side_row(render, Some(removal), None, left_width, " │ ");
+        }
+    }
+    for (index, addition) in additions.drain(..).enumerate() {
+        if !used_additions[index] {
+            push_side_by_side_row(render, None, Some(addition), left_width, " │ ");
+        }
+    }
+}
+
+fn diff_hunk_line_numbers(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.split_whitespace();
+    let _ = ranges.next()?;
+    let old = ranges
+        .next()?
+        .trim_start_matches('-')
+        .split(',')
+        .next()?
+        .parse()
+        .ok()?;
+    let new = ranges
+        .next()?
+        .trim_start_matches('+')
+        .split(',')
+        .next()?
+        .parse()
+        .ok()?;
+    Some((old, new))
+}
+
+fn push_side_by_side_row(
+    render: &mut DiffRender,
+    left: Option<(usize, String, usize, bool)>,
+    right: Option<(usize, String, usize, bool)>,
+    left_width: usize,
+    separator: &str,
+) {
+    const CONTENT_PREFIX_LEN: usize = 7;
+    let start = render.text.encode_utf16().count();
+    let source_line = DiffDisplayLine {
+        old_source_line: left.as_ref().map(|(index, _, _, _)| *index),
+        new_source_line: right.as_ref().map(|(index, _, _, _)| *index),
+    };
+    let left_text = left
+        .as_ref()
+        .map(|(_, text, number, _)| format!("{number:>5}  {text}"))
+        .unwrap_or_default();
+    let right_text = right
+        .as_ref()
+        .map(|(_, text, number, _)| format!("{number:>5}  {text}"))
+        .unwrap_or_default();
+    let left_text = left_text.chars().take(left_width).collect::<String>();
+    let left_padding = " ".repeat(left_width.saturating_sub(left_text.chars().count()));
+    render.text.push_str(&left_text);
+    render.text.push_str(&left_padding);
+    render.text.push_str(separator);
+    let right_start = render.text.encode_utf16().count();
+    render.text.push_str(&right_text);
+    render.text.push('\n');
+    let inline_prefix = match (left.as_ref(), right.as_ref()) {
+        (Some((_, left, _, true)), Some((_, right, _, true))) => {
+            Some(inline_changed_ranges(left, right))
+        }
+        _ => None,
+    };
+    let (left_content_start, left_content_end, right_content_start, right_content_end) =
+        if let Some((left_range, right_range)) = inline_prefix {
+            (
+                left_range.start + CONTENT_PREFIX_LEN,
+                left_range.end + CONTENT_PREFIX_LEN,
+                right_range.start + CONTENT_PREFIX_LEN,
+                right_range.end + CONTENT_PREFIX_LEN,
+            )
+        } else {
+            let left_len = left
+                .as_ref()
+                .map_or(0, |(_, text, _, _)| text.encode_utf16().count());
+            let right_len = right
+                .as_ref()
+                .map_or(0, |(_, text, _, _)| text.encode_utf16().count());
+            (
+                CONTENT_PREFIX_LEN,
+                CONTENT_PREFIX_LEN + left_len,
+                CONTENT_PREFIX_LEN,
+                CONTENT_PREFIX_LEN + right_len,
+            )
+        };
+    if left.as_ref().is_some_and(|(_, _, _, changed)| *changed)
+        && left_content_start < left_content_end
+    {
+        render.formats.push((
+            start
+                + left_text
+                    .chars()
+                    .take(left_content_start)
+                    .collect::<String>()
+                    .encode_utf16()
+                    .count(),
+            start
+                + left_text
+                    .chars()
+                    .take(left_content_end)
+                    .collect::<String>()
+                    .encode_utf16()
+                    .count(),
+            DiffLineStyle::Removal,
+        ));
+    }
+    if right.as_ref().is_some_and(|(_, _, _, changed)| *changed)
+        && right_content_start < right_content_end
+    {
+        render.formats.push((
+            right_start
+                + right_text
+                    .chars()
+                    .take(right_content_start)
+                    .collect::<String>()
+                    .encode_utf16()
+                    .count(),
+            right_start
+                + right_text
+                    .chars()
+                    .take(right_content_end)
+                    .collect::<String>()
+                    .encode_utf16()
+                    .count(),
+            DiffLineStyle::Addition,
+        ));
+    }
+    render.lines.push(source_line);
+}
+
+fn side_by_side_diff_render(text: &str) -> DiffRender {
+    let text = diff_display_text(text);
+    let source_lines = text.lines().collect::<Vec<_>>();
+    let left_width = source_lines
+        .iter()
+        .filter(|line| {
+            line.starts_with(['-', ' ', '+'])
+                && !line.starts_with("--- ")
+                && !line.starts_with("+++ ")
+        })
+        .map(|line| 7 + line.chars().count().saturating_sub(1))
+        .max()
+        .unwrap_or(48)
+        .clamp(32, 96);
+    let mut render = DiffRender {
+        text: String::new(),
+        formats: Vec::new(),
+        lines: Vec::new(),
+    };
+    let mut old_line = 0usize;
+    let mut new_line = 0usize;
+    let mut pending_removals = Vec::new();
+    let mut pending_additions = Vec::new();
+    let flush_changes = |render: &mut DiffRender,
+                         removals: &mut Vec<DiffSideLine>,
+                         additions: &mut Vec<DiffSideLine>| {
+        flush_side_by_side_change_block(render, removals, additions, left_width);
+    };
+    for (source_index, source) in source_lines.into_iter().enumerate() {
+        if source.starts_with("@@ ") {
+            flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
+            let start = render.text.encode_utf16().count();
+            render.text.push_str(source);
+            render.text.push('\n');
+            render.formats.push((
+                start,
+                start + source.encode_utf16().count(),
+                DiffLineStyle::Hunk,
+            ));
+            render.lines.push(DiffDisplayLine {
+                old_source_line: Some(source_index),
+                new_source_line: Some(source_index),
+            });
+            if let Some((old, new)) = diff_hunk_line_numbers(source) {
+                old_line = old;
+                new_line = new;
+            }
+        } else if source.starts_with('-') && !source.starts_with("--- ") {
+            pending_removals.push((source_index, source[1..].to_owned(), old_line, true));
+            old_line += 1;
+        } else if source.starts_with('+') && !source.starts_with("+++ ") {
+            pending_additions.push((source_index, source[1..].to_owned(), new_line, true));
+            new_line += 1;
+        } else if source.starts_with(' ') {
+            flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
+            let content = source[1..].to_owned();
+            push_side_by_side_row(
+                &mut render,
+                Some((source_index, content.clone(), old_line, false)),
+                Some((source_index, content, new_line, false)),
+                left_width,
+                " │ ",
+            );
+            old_line += 1;
+            new_line += 1;
+        } else {
+            flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
+            render.text.push_str(source);
+            render.text.push('\n');
+            render.lines.push(DiffDisplayLine::default());
+        }
+    }
+    flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
+    render
+}
+
+#[cfg(test)]
 fn diff_line_style(line: &str, in_hunk: bool) -> Option<DiffLineStyle> {
     if line.starts_with("@@ ") {
         Some(DiffLineStyle::Hunk)
@@ -17220,6 +17855,51 @@ fn diff_position_at_utf16(text: &str, caret: usize) -> Option<DiffPosition> {
             hunk_index,
             change: None,
         });
+    }
+    None
+}
+
+fn diff_position_at_source_line(text: &str, selected_line: usize) -> Option<DiffPosition> {
+    let mut hunk_index = None;
+    let mut hunk_count = 0;
+    let mut change_count = 0;
+    for (line_index, line) in text.lines().enumerate() {
+        if line.starts_with("@@ ") {
+            hunk_index = Some(hunk_count);
+            hunk_count += 1;
+        }
+        let is_change = hunk_index.is_some()
+            && ((line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- ")));
+        if line_index == selected_line {
+            return Some(DiffPosition {
+                hunk_index,
+                change: is_change.then(|| (change_count, line.to_owned())),
+            });
+        }
+        if is_change {
+            change_count += 1;
+        }
+    }
+    None
+}
+
+fn diff_change_at_source_line(text: &str, selected_line: usize) -> Option<(usize, String)> {
+    let mut in_hunk = false;
+    let mut change_count = 0;
+    for (line_index, line) in text.lines().enumerate() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        }
+        let is_change = in_hunk
+            && ((line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- ")));
+        if line_index == selected_line {
+            return is_change.then(|| (change_count, line.to_owned()));
+        }
+        if is_change {
+            change_count += 1;
+        }
     }
     None
 }
@@ -17429,10 +18109,7 @@ unsafe fn show_selected_diff(app: &mut App) {
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
-        set_text(
-            app.diff_view,
-            "Select a staged or unstaged file to view its diff.",
-        );
+        set_diff_message(app, "");
         return;
     };
     let status = app
@@ -17506,7 +18183,7 @@ unsafe fn show_selected_diff(app: &mut App) {
     app.diff_is_binary = false;
     app.diff_uses_textconv = false;
     app.diff_legacy_encoding = None;
-    set_text(app.diff_view, "Loading diff...");
+    set_diff_message(app, "Loading diff...");
     unsafe { update_actions(app) };
 }
 
@@ -17541,15 +18218,15 @@ unsafe fn handle_diff_result(app: &mut App) {
                     app.diff_is_binary = false;
                     app.diff_uses_textconv = uses_textconv;
                     app.diff_legacy_encoding = (encoding != "UTF-8").then_some(encoding);
-                    set_text(app.diff_view, "No diff for this selection.")
+                    set_diff_message(app, "No diff for this selection.")
                 }
                 Ok(diff) => {
                     app.diff_is_binary = diff_is_binary(&diff);
                     app.diff_uses_textconv = uses_textconv;
                     app.diff_legacy_encoding = (encoding != "UTF-8").then_some(encoding);
-                    unsafe { set_diff_text(app.diff_view, &diff) };
+                    unsafe { set_diff_text(app, &diff) };
                 }
-                Err(error) => set_text(app.diff_view, &error.to_string()),
+                Err(error) => set_diff_message(app, &error.to_string()),
             }
             if let Some((short_hash, subject, author, date)) = commit {
                 set_text(
@@ -17565,7 +18242,7 @@ unsafe fn handle_diff_result(app: &mut App) {
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => {
             app.diff_receiver = None;
-            set_text(app.diff_view, "Diff worker disconnected.");
+            set_diff_message(app, "Diff worker disconnected.");
             unsafe { update_actions(app) };
         }
     }
@@ -17801,7 +18478,7 @@ unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
             Rect {
                 left: page.left,
                 top: page.top,
-                right: page.right,
+                right: page.right - 4,
                 bottom: page.top + 1,
             },
             Rect {
@@ -17812,7 +18489,7 @@ unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
             },
             Rect {
                 left: page.right - 1,
-                top: page.top,
+                top: page.top + 4,
                 right: page.right,
                 bottom: page.bottom,
             },
@@ -17825,6 +18502,39 @@ unsafe fn draw_file_list_item(app: &App, draw: &DrawItemStruct) {
         ] {
             FillRect(draw.dc, &edge, outline_brush);
         }
+        let fold = ((page.right - 5).max(page.left)) as i32;
+        for offset in 0..4 {
+            FillRect(
+                draw.dc,
+                &Rect {
+                    left: fold + offset,
+                    top: page.top + offset,
+                    right: fold + offset + 1,
+                    bottom: page.top + offset + 1,
+                },
+                outline_brush,
+            );
+        }
+        FillRect(
+            draw.dc,
+            &Rect {
+                left: fold,
+                top: page.top + 4,
+                right: fold + 1,
+                bottom: page.top + 7,
+            },
+            outline_brush,
+        );
+        FillRect(
+            draw.dc,
+            &Rect {
+                left: fold,
+                top: page.top + 4,
+                right: page.right,
+                bottom: page.top + 5,
+            },
+            outline_brush,
+        );
         DeleteObject(outline_brush);
         SetBkMode(draw.dc, TRANSPARENT);
         SetTextColor(
@@ -17913,63 +18623,6 @@ fn file_list_icon_left(item_left: i32, nested: bool, dpi: u32) -> i32 {
     item_left + dpi_scale(if nested { 23 } else { 5 }, dpi)
 }
 
-unsafe fn draw_primary_action_button(draw: &DrawItemStruct) {
-    const DFCS_BUTTONPUSH: u32 = 0x0010;
-    const DFCS_PUSHED: u32 = 0x0200;
-    const DFCS_INACTIVE: u32 = 0x0100;
-    const DFC_BUTTON: u32 = 4;
-    let state = DFCS_BUTTONPUSH
-        | if draw.item_state & 0x0001 != 0 {
-            DFCS_PUSHED
-        } else {
-            0
-        }
-        | if draw.item_state & 0x0004 != 0 {
-            DFCS_INACTIVE
-        } else {
-            0
-        };
-    unsafe { FillRect(draw.dc, &draw.item_rect, GetSysColorBrush(15)) };
-    unsafe { DrawFrameControl(draw.dc, &draw.item_rect, DFC_BUTTON, state) };
-    let font = unsafe { SendMessageW(draw.item_window, WM_GETFONT, 0, 0) } as Handle;
-    let previous_font = if font.is_null() {
-        null_mut()
-    } else {
-        unsafe { SelectObject(draw.dc, font) }
-    };
-    unsafe {
-        SetBkMode(draw.dc, 1);
-        SetTextColor(
-            draw.dc,
-            GetSysColor(if draw.item_state & 0x0004 != 0 {
-                17
-            } else {
-                18
-            }),
-        );
-    }
-    let text = wide(&get_text(draw.item_window));
-    let text = &text[..text.len().saturating_sub(1)];
-    let mut size = Point { x: 0, y: 0 };
-    unsafe {
-        GetTextExtentPoint32W(draw.dc, text.as_ptr(), text.len() as i32, &mut size);
-    }
-    let mut left =
-        draw.item_rect.left + ((draw.item_rect.right - draw.item_rect.left - size.x) / 2).max(2);
-    let mut top =
-        draw.item_rect.top + ((draw.item_rect.bottom - draw.item_rect.top - size.y) / 2).max(1);
-    if draw.item_state & 0x0001 != 0 {
-        left += 1;
-        top += 1;
-    }
-    unsafe {
-        TextOutW(draw.dc, left, top, text.as_ptr(), text.len() as i32);
-    }
-    if !previous_font.is_null() {
-        unsafe { SelectObject(draw.dc, previous_font) };
-    }
-}
-
 unsafe fn draw_colored_header(draw: &DrawItemStruct) {
     let (staged_color, unstaged_color) = main_window_header_colors();
     let (color, text_color) = match draw.control_id as u16 {
@@ -18017,6 +18670,71 @@ unsafe fn draw_colored_header(draw: &DrawItemStruct) {
             text.len().saturating_sub(1) as i32,
             &mut rect,
             0x0004 | 0x0020 | 0x0800 | 0x8000,
+        );
+    }
+    if !previous_font.is_null() {
+        unsafe { SelectObject(draw.dc, previous_font) };
+    }
+}
+
+unsafe fn draw_diff_header_button(draw: &DrawItemStruct) {
+    const ODS_SELECTED: u32 = 0x0001;
+    const ODS_DISABLED: u32 = 0x0004;
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let disabled = draw.item_state & ODS_DISABLED != 0;
+    let pressed = draw.item_state & ODS_SELECTED != 0;
+    let checked = draw.control_id as u16 == ID_DIFF_SIDE_BY_SIDE
+        && unsafe { SendMessageW(draw.item_window, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+    let face_color = if high_contrast {
+        unsafe { GetSysColor(15) }
+    } else if disabled {
+        0x00f2_f2_f2
+    } else if pressed || checked {
+        0x00e1_e1_e1
+    } else {
+        0x00fd_fdfd
+    };
+    let border_color = if high_contrast {
+        unsafe { GetSysColor(18) }
+    } else {
+        0x00bf_bfbf
+    };
+    let face = unsafe { CreateSolidBrush(face_color) };
+    let border = unsafe { CreateSolidBrush(border_color) };
+    unsafe {
+        FillRect(draw.dc, &draw.item_rect, face);
+        FrameRect(draw.dc, &draw.item_rect, border);
+        DeleteObject(face);
+        DeleteObject(border);
+    }
+    let font = unsafe { SendMessageW(draw.item_window, WM_GETFONT, 0, 0) } as Handle;
+    let previous_font = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    unsafe {
+        SetBkMode(draw.dc, 1);
+        SetTextColor(
+            draw.dc,
+            if high_contrast {
+                GetSysColor(18)
+            } else if disabled {
+                0x006d_6d6d
+            } else {
+                0x0000_0000
+            },
+        );
+    }
+    let text = wide(&get_text(draw.item_window));
+    let mut text_rect = draw.item_rect;
+    unsafe {
+        DrawTextW(
+            draw.dc,
+            text.as_ptr(),
+            text.len().saturating_sub(1) as i32,
+            &mut text_rect,
+            0x0001 | 0x0004 | 0x0020 | 0x0800,
         );
     }
     if !previous_font.is_null() {
@@ -18124,54 +18842,149 @@ unsafe fn style_commit_message(app: &App) {
     }
 }
 
-unsafe fn set_diff_text(window: Handle, text: &str) {
-    let text = normalize_multiline_text(&diff_display_text(text));
-    set_text(window, &text);
-
-    let mut in_hunk = false;
+fn unified_diff_render(text: &str) -> DiffRender {
+    let text = diff_display_text(text);
     let mut offset = 0usize;
-    let ranges = text.split_inclusive('\n').filter_map(|raw_line| {
-        let start = offset;
-        offset += raw_line.encode_utf16().count();
-        let line = raw_line
-            .strip_suffix('\n')
-            .unwrap_or(raw_line)
-            .strip_suffix('\r')
-            .unwrap_or(raw_line);
-        let style = diff_line_style(line, in_hunk).map(|style| match style {
-            DiffLineStyle::Hunk => {
-                in_hunk = true;
-                CharFormat2W::for_color(0x0099_2f6b, 0x00f2_dee8, true)
-            }
-            DiffLineStyle::Addition => CharFormat2W::for_color(0x0000_6400, 0x00e6_ffe6, false),
-            DiffLineStyle::Removal => CharFormat2W::for_color(0x0000_00b4, 0x00e6_e6_ff, false),
-        });
-        style.map(|format| {
-            let end = start
-                + raw_line
-                    .strip_suffix('\n')
-                    .unwrap_or(raw_line)
-                    .encode_utf16()
-                    .count();
-            (start, end.max(start + line.encode_utf16().count()), format)
+    let lines = text
+        .split_inclusive('\n')
+        .map(|raw_line| {
+            let start = offset;
+            offset += raw_line.encode_utf16().count();
+            let line = raw_line
+                .strip_suffix('\n')
+                .unwrap_or(raw_line)
+                .strip_suffix('\r')
+                .unwrap_or(raw_line);
+            (start, line)
         })
-    });
-    for (start, end, format) in ranges.collect::<Vec<_>>() {
+        .collect::<Vec<_>>();
+    let mut formats = Vec::new();
+    let mut removals = Vec::new();
+    let mut additions = Vec::new();
+    let mut in_hunk = false;
+    let flush_changes = |formats: &mut Vec<(usize, usize, DiffLineStyle)>,
+                         removals: &mut Vec<(usize, &str)>,
+                         additions: &mut Vec<(usize, &str)>| {
+        let mut used = vec![false; additions.len()];
+        for (left_offset, left) in removals.drain(..) {
+            let pair = additions
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !used[*index])
+                .map(|(index, (_, right))| (index, diff_line_similarity(left, right)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, score)| *score >= 0.2);
+            if let Some((index, _)) = pair {
+                let (right_offset, right) = additions[index];
+                let (left_range, right_range) = inline_changed_ranges(left, right);
+                used[index] = true;
+                if !left_range.is_empty() {
+                    formats.push((
+                        left_offset + 1 + chars_to_utf16(left, left_range.start),
+                        left_offset + 1 + chars_to_utf16(left, left_range.end),
+                        DiffLineStyle::Removal,
+                    ));
+                }
+                if !right_range.is_empty() {
+                    formats.push((
+                        right_offset + 1 + chars_to_utf16(right, right_range.start),
+                        right_offset + 1 + chars_to_utf16(right, right_range.end),
+                        DiffLineStyle::Addition,
+                    ));
+                }
+            } else {
+                formats.push((
+                    left_offset + 1,
+                    left_offset + 1 + left.encode_utf16().count(),
+                    DiffLineStyle::Removal,
+                ));
+            }
+        }
+        for (index, (offset, line)) in additions.drain(..).enumerate() {
+            if !used[index] {
+                formats.push((
+                    offset + 1,
+                    offset + 1 + line.encode_utf16().count(),
+                    DiffLineStyle::Addition,
+                ));
+            }
+        }
+    };
+    for (start, line) in lines {
+        if line.starts_with("@@ ") {
+            flush_changes(&mut formats, &mut removals, &mut additions);
+            in_hunk = true;
+            formats.push((
+                start,
+                start + line.encode_utf16().count(),
+                DiffLineStyle::Hunk,
+            ));
+        } else if in_hunk && line.starts_with('-') && !line.starts_with("--- ") {
+            removals.push((start, &line[1..]));
+        } else if in_hunk && line.starts_with('+') && !line.starts_with("+++ ") {
+            additions.push((start, &line[1..]));
+        } else {
+            flush_changes(&mut formats, &mut removals, &mut additions);
+        }
+    }
+    flush_changes(&mut formats, &mut removals, &mut additions);
+    DiffRender {
+        lines: text
+            .lines()
+            .enumerate()
+            .map(|(index, _)| DiffDisplayLine {
+                old_source_line: Some(index),
+                new_source_line: Some(index),
+            })
+            .collect(),
+        formats,
+        text,
+    }
+}
+
+fn set_diff_message(app: &mut App, text: &str) {
+    app.diff_source.clear();
+    app.diff_display_lines.clear();
+    app.diff_gutter_lines.clear();
+    set_text(app.diff_view, text);
+}
+
+unsafe fn set_diff_text(app: &mut App, text: &str) {
+    app.diff_source = diff_display_text(text);
+    let render = if app.diff_side_by_side && !diff_is_binary(&app.diff_source) {
+        side_by_side_diff_render(&app.diff_source)
+    } else {
+        unified_diff_render(&app.diff_source)
+    };
+    let text = normalize_multiline_text(&render.text);
+    set_text(app.diff_view, &text);
+    for (start, end, style) in render.formats {
         if start == end {
             continue;
         }
+        let format = match style {
+            DiffLineStyle::Hunk => CharFormat2W::for_color(0x0099_2f6b, 0x00f2_dee8, true),
+            DiffLineStyle::Addition => CharFormat2W::for_color(0x0000_6400, 0x00e6_ffe6, false),
+            DiffLineStyle::Removal => CharFormat2W::for_color(0x0000_00b4, 0x00e6_e6_ff, false),
+        };
         unsafe {
-            SendMessageW(window, EM_SETSEL, start, end as isize);
+            SendMessageW(app.diff_view, EM_SETSEL, start, end as isize);
             SendMessageW(
-                window,
+                app.diff_view,
                 EM_SETCHARFORMAT,
                 SCF_SELECTION,
                 &format as *const CharFormat2W as isize,
             );
         }
     }
-    unsafe { SendMessageW(window, EM_SETSEL, 0, 0) };
-    let parent = unsafe { GetParent(window) };
+    app.diff_display_lines = render.lines;
+    app.diff_gutter_lines = if app.diff_side_by_side {
+        vec![String::new(); app.diff_display_lines.len()]
+    } else {
+        diff_line_numbers(&text)
+    };
+    unsafe { SendMessageW(app.diff_view, EM_SETSEL, 0, 0) };
+    let parent = unsafe { GetParent(app.diff_view) };
     unsafe {
         InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_MAP)), null(), 1);
     }
@@ -18403,7 +19216,7 @@ const DIFF_GUTTER_PADDING: i32 = 4;
 
 /// Resizes the gutter to `DIFF_GUTTER_COLUMNS` diff-font characters (at most a third of
 /// the diff pane) and gives the rest of the pane to the change map and diff view.
-fn fit_diff_gutter(rects: &mut [(u16, LayoutRect)], character_width: i32) {
+fn fit_diff_gutter(rects: &mut [(u16, LayoutRect)], character_width: i32, show_map: bool) {
     let find =
         |rects: &[(u16, LayoutRect)], id| rects.iter().position(|(rect_id, _)| *rect_id == id);
     let (Some(gutter), Some(map), Some(diff)) = (
@@ -18414,14 +19227,15 @@ fn fit_diff_gutter(rects: &mut [(u16, LayoutRect)], character_width: i32) {
         return;
     };
     let left = rects[gutter].1.x;
-    let pane_width = rects[diff].1.x + rects[diff].1.width - left;
-    let map_width = rects[map].1.width;
+    let pane_right = rects[map].1.x + rects[map].1.width;
+    let pane_width = pane_right - left;
+    let map_width = if show_map { rects[map].1.width } else { 0 };
     let width = (character_width.max(1) * DIFF_GUTTER_COLUMNS + DIFF_GUTTER_PADDING * 2)
         .min((pane_width - map_width) / 3)
         .max(1);
     rects[gutter].1.width = width;
-    rects[map].1.x = left + width;
-    rects[diff].1.x = left + width + map_width;
+    rects[map].1.x = pane_right - rects[map].1.width;
+    rects[diff].1.x = left + width;
     rects[diff].1.width = (pane_width - width - map_width).max(1);
 }
 
@@ -18594,11 +19408,9 @@ impl GuiFontHandles {
             unsafe { EnumChildWindows(window, Some(set_child_font), self.ui as isize) };
         }
         if !self.link.is_null() {
-            for id in [ID_REPOSITORY_PATH, ID_DIFF_HEADER_PATH] {
-                let path = unsafe { GetDlgItem(window, i32::from(id)) };
-                if !path.is_null() {
-                    unsafe { SendMessageW(path, WM_SETFONT, self.link as usize, 1) };
-                }
+            let path = unsafe { GetDlgItem(window, i32::from(ID_DIFF_HEADER_PATH)) };
+            if !path.is_null() {
+                unsafe { SendMessageW(path, WM_SETFONT, self.link as usize, 1) };
             }
         }
         self.apply(&[], diff_controls);
@@ -19088,7 +19900,8 @@ mod tests {
         assert!(is_supported_win32_session_version(1));
         assert!(is_supported_win32_session_version(2));
         assert!(is_supported_win32_session_version(3));
-        assert!(!is_supported_win32_session_version(4));
+        assert!(is_supported_win32_session_version(4));
+        assert!(!is_supported_win32_session_version(5));
         let legacy: Win32SavedSession = serde_json::from_str(
             r#"{"version":1,"repositories":["C:\\repo"],"active_repository":"C:\\repo"}"#,
         )
@@ -19131,6 +19944,11 @@ mod tests {
                 "v3 grouping should round-trip"
             );
         }
+        let side_by_side: Win32SavedSession = serde_json::from_str(
+            r#"{"version":4,"repositories":["C:\\repo"],"active_repository":"C:\\repo","diff_side_by_side":true}"#,
+        )
+        .unwrap();
+        assert!(side_by_side.diff_side_by_side);
     }
 
     #[test]
@@ -19673,6 +20491,125 @@ mod tests {
     }
 
     #[test]
+    fn side_by_side_diff_pairs_replacements_and_preserves_source_lines() {
+        let render = side_by_side_diff_render(
+            "@@ -10,3 +10,3 @@\n jobs:\n- job: FetchScripts\n+ job: FetchReports\n tail\n",
+        );
+        assert!(render.text.contains("FetchScripts"));
+        assert!(render.text.contains(" │ "));
+        assert!(render.text.contains("FetchReports"));
+        assert_eq!(render.lines.len(), 4);
+        assert_eq!(render.lines[2].old_source_line, Some(2));
+        assert_eq!(render.lines[2].new_source_line, Some(3));
+        assert_eq!(
+            render
+                .formats
+                .iter()
+                .filter(|(_, _, style)| {
+                    matches!(
+                        style,
+                        DiffLineStyle::Removal | DiffLineStyle::Addition
+                    )
+                })
+                .count(),
+            2
+        );
+        assert_eq!(
+            diff_change_at_source_line(
+                "@@ -10,3 +10,3 @@\n jobs:\n- job: FetchScripts\n+ job: FetchReports\n tail\n",
+                2,
+            )
+            .map(|change| change.1),
+            Some("- job: FetchScripts".to_owned())
+        );
+    }
+
+    #[test]
+    fn side_by_side_diff_only_highlights_inserted_suffix() {
+        let render = side_by_side_diff_render(
+            "@@ -11,2 +11,2 @@\n- job:\n+ job: FetchScripts\n workspace:\n",
+        );
+        assert_eq!(
+            render
+                .formats
+                .iter()
+                .filter(|(_, _, style)| *style == DiffLineStyle::Removal)
+                .count(),
+            0
+        );
+        let additions = render
+            .formats
+            .iter()
+            .filter(|(_, _, style)| *style == DiffLineStyle::Addition)
+            .collect::<Vec<_>>();
+        assert_eq!(additions.len(), 1);
+        let (start, end, _) = *additions[0];
+        let highlighted = String::from_utf16(
+            &render
+                .text
+                .encode_utf16()
+                .skip(start)
+                .take(end - start)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(highlighted, " FetchScripts");
+    }
+
+    #[test]
+    fn rendered_diff_format_ranges_remain_lf_based_for_rich_edit() {
+        let render = side_by_side_diff_render(
+            "@@ -1,2 +1,2 @@\n job:\n-old\n+new value\n context\n",
+        );
+        let second_line_start = render
+            .text
+            .split_inclusive('\n')
+            .take(2)
+            .map(|line| line.encode_utf16().count())
+            .sum::<usize>();
+        assert!(render
+            .formats
+            .iter()
+            .any(|(start, _, style)| *style == DiffLineStyle::Removal && *start >= second_line_start));
+    }
+
+    #[test]
+    fn unified_diff_only_highlights_inserted_suffix() {
+        let render = unified_diff_render("@@ -1 +1 @@\n- job:\n+ job: FetchScripts\n");
+        assert!(!render
+            .formats
+            .iter()
+            .any(|(_, _, style)| *style == DiffLineStyle::Removal));
+        let addition = render
+            .formats
+            .iter()
+            .find(|(_, _, style)| *style == DiffLineStyle::Addition)
+            .unwrap();
+        let highlighted = String::from_utf16(
+            &render
+                .text
+                .encode_utf16()
+                .skip(addition.0)
+                .take(addition.1 - addition.0)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(highlighted, " FetchScripts");
+    }
+
+    #[test]
+    fn side_by_side_diff_does_not_pair_unrelated_change_lines() {
+        let render = side_by_side_diff_render(
+            "@@ -20,4 +20,6 @@\n-old unrelated setting\n+new unrelated setting\n+name: FetchScripts\n+enabled: true\n",
+        );
+        assert_eq!(render.lines.len(), 4);
+        assert_eq!(render.lines[1].old_source_line, Some(1));
+        assert_eq!(render.lines[1].new_source_line, Some(2));
+        assert_eq!(render.lines[2].old_source_line, None);
+        assert_eq!(render.lines[2].new_source_line, Some(3));
+    }
+
+    #[test]
     fn diff_gutter_fits_eleven_columns_and_caps_on_narrow_panes() {
         let rect = |x, width| LayoutRect {
             x,
@@ -19682,21 +20619,21 @@ mod tests {
         };
         let mut rects = vec![
             (ID_DIFF_GUTTER, rect(100, 72)),
-            (ID_DIFF_MAP, rect(172, 12)),
-            (ID_DIFF, rect(184, 816)),
+            (ID_DIFF_MAP, rect(988, 12)),
+            (ID_DIFF, rect(172, 816)),
         ];
-        fit_diff_gutter(&mut rects, 10);
+        fit_diff_gutter(&mut rects, 10, true);
         assert_eq!(rects[0].1, rect(100, 118));
-        assert_eq!(rects[1].1, rect(218, 12));
-        assert_eq!(rects[2].1, rect(230, 770));
+        assert_eq!(rects[1].1, rect(988, 12));
+        assert_eq!(rects[2].1, rect(218, 770));
 
         let mut narrow = vec![
             (ID_DIFF_GUTTER, rect(0, 72)),
-            (ID_DIFF_MAP, rect(72, 12)),
-            (ID_DIFF, rect(84, 228)),
+            (ID_DIFF_MAP, rect(300, 12)),
+            (ID_DIFF, rect(72, 228)),
         ];
-        fit_diff_gutter(&mut narrow, 10);
-        assert_eq!(narrow[0].1.width, 100);
+        fit_diff_gutter(&mut narrow, 10, false);
+        assert_eq!(narrow[0].1.width, 104);
         assert_eq!(narrow[2].1.x + narrow[2].1.width, 312);
     }
 
@@ -20006,6 +20943,27 @@ mod tests {
     }
 
     #[test]
+    fn commit_header_tracks_the_editor_width() {
+        let (label, amend) = commit_header_rects(
+            LayoutRect {
+                x: 240,
+                y: 500,
+                width: 735,
+                height: 216,
+            },
+            24,
+            170,
+            8,
+        );
+        assert_eq!(label.x, 240);
+        assert_eq!(label.y, 476);
+        assert_eq!(label.width, 557);
+        assert_eq!(amend.x, 805);
+        assert_eq!(amend.x + amend.width, 975);
+        assert_eq!(amend.y, 476);
+    }
+
+    #[test]
     fn main_layout_grows_with_font_without_overlap_or_overflow() {
         let hidden: Vec<u16> = MENU_ONLY_CONTROLS
             .into_iter()
@@ -20085,18 +21043,27 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(tabs.height, LayoutMetrics::from_line_height(28).line + 10);
-        for id in [ID_DIFF_HEADER_PATH, ID_DIFF_PREVIOUS, ID_DIFF_NEXT] {
-            assert_eq!(
-                layout
-                    .rects
-                    .iter()
-                    .find(|(control, _)| *control == id)
-                    .unwrap()
-                    .1
-                    .height,
-                LayoutMetrics::from_line_height(28).label,
-                "diff control {id} should align with its header row"
-            );
+        let label_height = LayoutMetrics::from_line_height(28).label;
+        let path = layout
+            .rects
+            .iter()
+            .find(|(id, _)| *id == ID_DIFF_HEADER_PATH)
+            .unwrap()
+            .1;
+        assert_eq!(path.height, label_height);
+        for id in [
+            ID_DIFF_SIDE_BY_SIDE,
+            ID_DIFF_PREVIOUS,
+            ID_DIFF_NEXT,
+        ] {
+            let button = layout
+                .rects
+                .iter()
+                .find(|(control, _)| *control == id)
+                .unwrap()
+                .1;
+            assert_eq!(button.y, path.y + 2);
+            assert_eq!(button.height, label_height - 4);
         }
         assert!(layout.rects.iter().any(|(id, _)| *id == ID_BRANCH_VALUE));
         assert!(!layout.rects.iter().any(|(id, _)| *id == ID_BRANCH_LIST));
