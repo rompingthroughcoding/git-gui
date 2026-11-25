@@ -16,6 +16,5 @@ exit /b
 echo Git GUI Rust was not found at:
 echo "%APP%"
 echo.
-echo Build it with:
-echo cargo build --manifest-path "%~dp0rust\Cargo.toml" --bin git-gui-rust
+echo Build it with "%~dp0build.bat"
 exit /b 1

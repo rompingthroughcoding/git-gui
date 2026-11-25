@@ -11,6 +11,13 @@ page](https://git-scm.com/docs/git-gui).
 Git GUI was initially written by Shawn O. Pearce, and is distributed with the
 standard Git installation.
 
+## Build and run on Windows
+
+Run `build.bat` from the repository root to build the default Win32 debug
+binary. Extra arguments are forwarded to Cargo, for example
+`build.bat --locked`. Run `run.bat` with no arguments to open this repository,
+or pass one or more repository paths to open them as tabs.
+
 ## File-list autosizing
 
 The Unstaged and Staged file lists automatically share the left column
