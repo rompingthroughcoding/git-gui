@@ -1,4 +1,5 @@
 use encoding_rs::{Encoding, UTF_8};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -7,9 +8,19 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LastCommitMetadata {
+    pub author: String,
+    pub author_date: String,
+    pub parent_count: usize,
+}
 
 /// Creates a command for a console program that opens no console window when the
 /// caller is a Windows GUI-subsystem process.
@@ -739,12 +750,50 @@ fn cancellable_output(
     })
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileStatus {
     pub path: PathBuf,
     pub index_status: char,
     pub worktree_status: char,
     pub is_submodule: bool,
+}
+
+pub fn file_status_description(status: &FileStatus, staged: bool) -> String {
+    let index_status = if status.index_status == ' ' {
+        '_'
+    } else {
+        status.index_status
+    };
+    let worktree_status = if status.worktree_status == ' ' {
+        '_'
+    } else {
+        status.worktree_status
+    };
+    let (index, worktree) = if staged {
+        (index_status, '_')
+    } else if status.index_status == '?' {
+        ('_', 'O')
+    } else {
+        (index_status, worktree_status)
+    };
+    match (index, worktree) {
+        ('_', 'M') => "Modified, not staged",
+        ('M', '_') | ('A', '_') => "Staged for commit",
+        ('M', 'M') | ('A', 'M') => "Portions staged for commit",
+        ('M', 'D') | ('A', 'D') => "Staged for commit, missing",
+        ('_', 'O') => "Untracked, not staged",
+        ('_', 'D') => "Missing",
+        ('D', '_') => "Staged for removal",
+        ('D', 'O') => "Staged for removal, still present",
+        ('_', 'T') => "File type changed, not staged",
+        ('T', '_') => "File type changed, staged",
+        ('M', 'T') | ('A', 'T') => "File type changed, old type staged for commit",
+        ('T', 'M') => "File type change staged, modification not staged",
+        ('T', 'D') => "File type change staged, file missing",
+        (_, 'U') | ('U', _) | ('A', 'A') | ('D', 'D') => "Requires merge resolution",
+        _ => "Changed",
+    }
+    .to_owned()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -841,8 +890,18 @@ pub struct CommitSummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeFile {
     pub path: PathBuf,
+    pub repository_path: PathBuf,
     pub object_id: String,
     pub commit_id: String,
+    pub is_submodule: bool,
+    pub repository_root: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkingTreeFile {
+    pub path: PathBuf,
+    pub repository_path: PathBuf,
+    pub repository_root: PathBuf,
     pub is_submodule: bool,
 }
 
@@ -858,6 +917,22 @@ pub struct RevertUndo {
     path: PathBuf,
     patches: Vec<String>,
     after: RevertFileState,
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+}
+
+impl TemporaryFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 impl RevertUndo {
@@ -986,7 +1061,7 @@ pub struct GuiToolConfigScope {
     pub system: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -1015,6 +1090,8 @@ pub struct DiffOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuiBehaviorOptions {
     pub prune_during_fetch: bool,
+    pub match_tracking_branch: bool,
+    pub restore_tabs: bool,
     pub trust_modification_time: bool,
     pub warn_detached_commit: bool,
     pub diff_context_lines: u8,
@@ -1417,6 +1494,8 @@ impl Repository {
     pub fn gui_behavior_options(&self) -> io::Result<GuiBehaviorOptions> {
         Ok(GuiBehaviorOptions {
             prune_during_fetch: self.prune_during_fetch()?,
+            match_tracking_branch: self.match_tracking_branch()?,
+            restore_tabs: self.read_bool_config("gui.restoretabs", true)?,
             trust_modification_time: self.trust_modification_time()?,
             warn_detached_commit: self.warn_before_detached_commit()?,
             diff_context_lines: self.read_u8_config("gui.diffcontext", 3, 99)?,
@@ -1453,6 +1532,8 @@ impl Repository {
     pub fn global_gui_behavior_options(&self) -> io::Result<GuiBehaviorOptions> {
         Ok(GuiBehaviorOptions {
             prune_during_fetch: self.global_bool("gui.pruneduringfetch", false)?,
+            match_tracking_branch: self.global_bool("gui.matchtrackingbranch", false)?,
+            restore_tabs: self.global_bool("gui.restoretabs", true)?,
             trust_modification_time: self.global_bool("gui.trustmtime", false)?,
             warn_detached_commit: self.global_bool("gui.warndetachedcommit", true)?,
             diff_context_lines: self.global_u8("gui.diffcontext", 3, 99)?,
@@ -1565,6 +1646,11 @@ impl Repository {
                 "gui.pruneduringfetch",
                 options.prune_during_fetch.to_string(),
             ),
+            (
+                "gui.matchtrackingbranch",
+                options.match_tracking_branch.to_string(),
+            ),
+            ("gui.restoretabs", options.restore_tabs.to_string()),
             (
                 "gui.trustmtime",
                 options.trust_modification_time.to_string(),
@@ -1703,6 +1789,13 @@ impl Repository {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "branch name must not be empty",
+            ));
+        }
+        self.require_local_branch_ref(old_name)?;
+        if self.branches()?.iter().any(|branch| branch == new_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("local branch '{new_name}' already exists"),
             ));
         }
         checked_output(
@@ -2297,6 +2390,50 @@ impl Repository {
         Ok(())
     }
 
+    pub fn open_working_copy_file(&self, path: &Path) -> io::Result<()> {
+        let file = self.working_copy_file(path)?;
+        #[cfg(windows)]
+        background_command("explorer.exe").arg(file).spawn()?;
+        #[cfg(target_os = "macos")]
+        background_command("open").arg(file).spawn()?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        background_command("xdg-open").arg(file).spawn()?;
+        Ok(())
+    }
+
+    pub fn working_copy_file(&self, path: &Path) -> io::Result<PathBuf> {
+        if path.as_os_str().is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected file escapes the working copy",
+            ));
+        }
+        let root = std::fs::canonicalize(&self.root)?;
+        let file = self.root.join(path);
+        let file = std::fs::canonicalize(&file).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("cannot open missing working-tree file: {}", path.display()),
+                )
+            } else {
+                error
+            }
+        })?;
+        if !file.starts_with(&root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected file escapes the working copy",
+            ));
+        }
+        Ok(file)
+    }
+
     pub fn open_git_bash(&self) -> io::Result<()> {
         #[cfg(windows)]
         {
@@ -2364,6 +2501,25 @@ impl Repository {
             .lines()
             .map(str::to_owned)
             .collect())
+    }
+
+    pub fn branches_and_remote_tracking(&self) -> io::Result<(Vec<String>, Vec<String>)> {
+        let output = self.git_output([
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)"),
+            OsStr::new("refs/heads"),
+            OsStr::new("refs/remotes"),
+        ])?;
+        let mut branches = Vec::new();
+        let mut remote_branches = Vec::new();
+        for reference in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(branch) = reference.strip_prefix("refs/heads/") {
+                branches.push(branch.to_owned());
+            } else if reference.starts_with("refs/remotes/") && !reference.ends_with("/HEAD") {
+                remote_branches.push(reference.to_owned());
+            }
+        }
+        Ok((branches, remote_branches))
     }
 
     pub fn gui_tools(&self) -> io::Result<Vec<GuiTool>> {
@@ -2805,16 +2961,32 @@ impl Repository {
     }
 
     pub fn last_commit_author(&self) -> io::Result<Option<String>> {
+        Ok(self.last_commit_metadata()?.map(|metadata| metadata.author))
+    }
+
+    pub fn last_commit_metadata(&self) -> io::Result<Option<LastCommitMetadata>> {
         if self.head_commit_id()?.is_none() {
             return Ok(None);
         }
         let output = self.git_output([
             OsStr::new("log"),
             OsStr::new("-1"),
-            OsStr::new("--format=%an <%ae>"),
+            OsStr::new("--format=%an <%ae>%x00%ai%x00%P"),
         ])?;
-        let author = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok((!author.is_empty()).then_some(author))
+        let decoded = String::from_utf8_lossy(&output.stdout);
+        let mut fields = decoded.trim_end_matches('\n').split('\0');
+        let Some(author) = fields.next().filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(author_date) = fields.next().filter(|value| !value.is_empty()) else {
+            return Err(io::Error::other("read previous commit author date"));
+        };
+        let parents = fields.next().unwrap_or_default();
+        Ok(Some(LastCommitMetadata {
+            author: author.to_owned(),
+            author_date: author_date.to_owned(),
+            parent_count: parents.split_whitespace().count(),
+        }))
     }
 
     pub fn worktrees(&self) -> io::Result<Vec<WorktreeInfo>> {
@@ -2824,6 +2996,26 @@ impl Repository {
             .output()?;
         let output = checked_output(output, "list repository worktrees")?;
         parse_worktrees(&output.stdout)
+    }
+
+    pub fn open_worktree(&self, path: &Path) -> io::Result<Self> {
+        let worktree = self
+            .worktrees()?
+            .into_iter()
+            .find(|worktree| worktree.path == path)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "worktree is not linked to this repository",
+                )
+            })?;
+        if worktree.bare || worktree.prunable || !worktree.path.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "worktree is bare, prunable, or no longer exists",
+            ));
+        }
+        Self::open(&worktree.path)
     }
 
     pub fn recent_commits(&self, limit: usize) -> io::Result<Vec<CommitSummary>> {
@@ -2837,6 +3029,31 @@ impl Repository {
             .output()?;
         let output = checked_output(output, "read commit history")?;
         parse_commit_summaries(&output.stdout)
+    }
+
+    pub fn revision_summary(&self, revision: &str) -> io::Result<CommitSummary> {
+        let revision = revision.trim();
+        if revision.is_empty() || revision.starts_with('-') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid revision for commit summary",
+            ));
+        }
+        let output = git_command()
+            .args(["show", "-s", "-z", "--format=%H%x00%h%x00%s%x00%an%x00%as"])
+            .arg(format!("{revision}^{{commit}}"))
+            .current_dir(&self.root)
+            .output()?;
+        let output = checked_output(output, "read revision summary")?;
+        parse_commit_summaries(&output.stdout)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "revision did not resolve to a commit",
+                )
+            })
     }
 
     pub fn commit_diff(&self, hash: &str) -> io::Result<String> {
@@ -2885,6 +3102,74 @@ impl Repository {
         })
     }
 
+    pub fn tree_entries_with_submodules(&self, revision: &str) -> io::Result<Vec<TreeFile>> {
+        let mut entries = self.tree_entries(revision)?;
+        let mut expanded = Vec::new();
+        let mut visited = HashSet::new();
+        if let Some(entry) = entries.first() {
+            visited.insert((self.root.clone(), entry.commit_id.clone()));
+        } else {
+            let commit = self.git_output([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{revision}^{{commit}}"),
+            ])?;
+            visited.insert((
+                self.root.clone(),
+                String::from_utf8_lossy(&commit.stdout).trim().to_owned(),
+            ));
+        }
+        Self::expand_submodule_tree_entries(
+            self,
+            Path::new(""),
+            &mut entries,
+            &mut expanded,
+            &mut visited,
+            0,
+        )?;
+        expanded.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(expanded)
+    }
+
+    fn expand_submodule_tree_entries(
+        repository: &Repository,
+        prefix: &Path,
+        entries: &mut Vec<TreeFile>,
+        expanded: &mut Vec<TreeFile>,
+        visited: &mut HashSet<(PathBuf, String)>,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= 32 {
+            return Ok(());
+        }
+        for mut entry in entries.drain(..) {
+            entry.path = prefix.join(entry.path);
+            expanded.push(entry.clone());
+            if !entry.is_submodule
+                || !visited.insert((repository.root.clone(), entry.object_id.clone()))
+            {
+                continue;
+            }
+            let relative = entry.repository_path.clone();
+            let Ok(nested) = repository.open_submodule(&relative) else {
+                continue;
+            };
+            let Ok(mut nested_entries) = nested.tree_entries(&entry.object_id) else {
+                continue;
+            };
+            Self::expand_submodule_tree_entries(
+                &nested,
+                &entry.path,
+                &mut nested_entries,
+                expanded,
+                visited,
+                depth + 1,
+            )?;
+        }
+        Ok(())
+    }
+
     fn tree_entries(&self, revision: &str) -> io::Result<Vec<TreeFile>> {
         let tree = self.git_output([
             "rev-parse",
@@ -2916,11 +3201,14 @@ impl Repository {
                 ));
             }
             if fields[1] == "blob" || fields[1] == "commit" {
+                let path = path_from_git_bytes(&record[separator + 1..])?;
                 files.push(TreeFile {
-                    path: path_from_git_bytes(&record[separator + 1..])?,
+                    path: path.clone(),
+                    repository_path: path,
                     object_id: fields[2].to_owned(),
                     commit_id: tree.trim().to_owned(),
                     is_submodule: fields[1] == "commit",
+                    repository_root: self.root.clone(),
                 });
             }
         }
@@ -2956,6 +3244,52 @@ impl Repository {
         }
         files.sort();
         Ok(files)
+    }
+
+    pub fn working_tree_files_with_submodules(&self) -> io::Result<Vec<WorkingTreeFile>> {
+        let mut files = Vec::new();
+        let mut visited = HashSet::new();
+        self.expand_working_tree_files(Path::new(""), &mut files, &mut visited, 0)?;
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(files)
+    }
+
+    fn expand_working_tree_files(
+        &self,
+        prefix: &Path,
+        files: &mut Vec<WorkingTreeFile>,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= 32 || !visited.insert(self.root.clone()) {
+            return Ok(());
+        }
+        for path in self.working_tree_files()? {
+            files.push(WorkingTreeFile {
+                path: prefix.join(&path),
+                repository_path: path,
+                repository_root: self.root.clone(),
+                is_submodule: false,
+            });
+        }
+        for status in self
+            .status()?
+            .into_iter()
+            .filter(|status| status.is_submodule)
+        {
+            let entry = WorkingTreeFile {
+                path: prefix.join(&status.path),
+                repository_path: status.path.clone(),
+                repository_root: self.root.clone(),
+                is_submodule: true,
+            };
+            files.push(entry.clone());
+            let Ok(nested) = self.open_submodule(&status.path) else {
+                continue;
+            };
+            nested.expand_working_tree_files(&entry.path, files, visited, depth + 1)?;
+        }
+        Ok(())
     }
 
     pub fn working_tree_file_contents(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -3249,6 +3583,12 @@ impl Repository {
         cancellation: &CancellationToken,
     ) -> io::Result<()> {
         self.require_remote(remote)?;
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git operation cancelled",
+            ));
+        }
         if !self.tags()?.iter().any(|tag| tag == name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3325,6 +3665,64 @@ impl Repository {
         .map(|_| ())
     }
 
+    pub fn checkout_remote_tracking_branch_as_local(&self, branch: &str) -> io::Result<String> {
+        if !branch.starts_with("refs/remotes/")
+            || branch.ends_with("/HEAD")
+            || !self
+                .remote_tracking_branches()?
+                .iter()
+                .any(|name| name == branch)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "branch is not a remote-tracking branch in this repository",
+            ));
+        }
+        let local = branch
+            .strip_prefix("refs/remotes/")
+            .and_then(|branch| branch.split_once('/').map(|(_, name)| name))
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote-tracking branch has no local branch name",
+                )
+            })?;
+        if self.branches()?.iter().any(|name| name == local) {
+            self.switch_branch(local)?;
+        } else {
+            self.create_and_switch_branch_from(local, Some(branch))?;
+        }
+        let (remote, remote_branch) = branch
+            .strip_prefix("refs/remotes/")
+            .and_then(|branch| branch.split_once('/'))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote-tracking branch has no remote name",
+                )
+            })?;
+        checked_output(
+            git_command()
+                .arg("config")
+                .arg(format!("branch.{local}.remote"))
+                .arg(remote)
+                .current_dir(&self.root)
+                .output()?,
+            "set tracking branch remote",
+        )?;
+        checked_output(
+            git_command()
+                .arg("config")
+                .arg(format!("branch.{local}.merge"))
+                .arg(format!("refs/heads/{remote_branch}"))
+                .current_dir(&self.root)
+                .output()?,
+            "set tracking branch merge ref",
+        )?;
+        Ok(local.to_owned())
+    }
+
     pub fn checkout_revision_detached(&self, revision: &str) -> io::Result<()> {
         let revision = revision.trim();
         if revision.is_empty() {
@@ -3385,6 +3783,14 @@ impl Repository {
     }
 
     pub fn delete_branch(&self, branch: &str) -> io::Result<()> {
+        self.require_local_branch_ref(branch)?;
+        let head = self.head_label()?;
+        if head == branch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot delete the currently checked-out branch",
+            ));
+        }
         let output = git_command()
             .args(["branch", "-d", "--"])
             .arg(branch)
@@ -3399,6 +3805,20 @@ impl Repository {
                 "a merge is in progress; use Abort Merge instead",
             ));
         }
+        git_command()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(&self.root)
+            .output()
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "reset requires an existing commit",
+                    ))
+                }
+            })?;
         checked_output(
             git_command()
                 .args(["reset", "--hard", "HEAD"])
@@ -3520,6 +3940,111 @@ impl Repository {
         self.snapshot()
     }
 
+    pub fn amend_snapshot_for_gui(&self) -> io::Result<RepositorySnapshot> {
+        let mut snapshot = self.snapshot_for_gui()?;
+        let base = self.amend_base()?;
+        let output = self.git_output([
+            OsStr::new("diff"),
+            OsStr::new("--cached"),
+            OsStr::new("--name-status"),
+            OsStr::new("-z"),
+            OsStr::new("--no-renames"),
+            OsStr::new(&base),
+            OsStr::new("--"),
+        ])?;
+        let records = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+            .collect::<Vec<_>>();
+        let mut synthetic = HashMap::new();
+        for pair in records.chunks(2) {
+            if pair.len() != 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git returned malformed amend diff status",
+                ));
+            }
+            let index_status = pair[0]
+                .first()
+                .copied()
+                .filter(|byte| byte.is_ascii())
+                .map(char::from)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Git omitted amend status")
+                })?;
+            let path = path_from_git_bytes(pair[1])?;
+            synthetic.insert(path, index_status);
+        }
+        let mut merged = HashMap::new();
+        for status in snapshot.statuses.drain(..) {
+            if status.is_unstaged() || !synthetic.contains_key(&status.path) {
+                merged.insert(
+                    status.path.clone(),
+                    FileStatus {
+                        index_status: synthetic
+                            .get(&status.path)
+                            .copied()
+                            .unwrap_or(status.index_status),
+                        ..status
+                    },
+                );
+            }
+        }
+        for (path, index_status) in synthetic {
+            merged.entry(path.clone()).or_insert(FileStatus {
+                path,
+                index_status,
+                worktree_status: ' ',
+                is_submodule: false,
+            });
+        }
+        snapshot.statuses = merged.into_values().collect();
+        snapshot
+            .statuses
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(snapshot)
+    }
+
+    pub fn amend_base(&self) -> io::Result<String> {
+        let output = git_command()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^"])
+            .current_dir(&self.root)
+            .output()?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+        let head = git_command()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(&self.root)
+            .output()?;
+        if !head.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Amend requires a previous commit.",
+            ));
+        }
+        let output = {
+            use std::process::Stdio;
+            let mut child = git_command()
+                .args(["hash-object", "-t", "tree", "--stdin"])
+                .current_dir(&self.root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(stdin) = child.stdin.take() {
+                drop(stdin);
+            }
+            child.wait_with_output()?
+        };
+        Ok(
+            String::from_utf8_lossy(&checked_output(output, "read empty tree")?.stdout)
+                .trim()
+                .to_owned(),
+        )
+    }
+
     pub fn snapshot(&self) -> io::Result<RepositorySnapshot> {
         let output = git_command()
             .args([
@@ -3535,6 +4060,10 @@ impl Repository {
             .output()?;
         let output = checked_output(output, "read repository snapshot")?;
         let (head, mut statuses, upstream) = parse_status_v2(&output.stdout)?;
+        let upstream = match upstream {
+            Some(upstream) => Some(upstream),
+            None => self.configured_upstream(&head)?,
+        };
         statuses.sort_by(|left, right| left.path.cmp(&right.path));
         let merge_in_progress = self.git_dir.join("MERGE_HEAD").is_file();
         let merge_message = if merge_in_progress {
@@ -3549,6 +4078,84 @@ impl Repository {
             upstream,
             merge_message,
         })
+    }
+
+    fn configured_upstream(&self, head: &str) -> io::Result<Option<UpstreamStatus>> {
+        if head.is_empty() || head.starts_with("HEAD (") {
+            return Ok(None);
+        }
+        let remote_key = format!("branch.{head}.remote");
+        let merge_key = format!("branch.{head}.merge");
+        let remote = git_config_output(Some(&self.root), &["--get", &remote_key])?;
+        if remote.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let merge = git_config_output(Some(&self.root), &["--get", &merge_key])?;
+        if merge.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let remote = String::from_utf8_lossy(&checked_output(remote, "read branch remote")?.stdout)
+            .trim()
+            .to_owned();
+        let merge =
+            String::from_utf8_lossy(&checked_output(merge, "read branch merge ref")?.stdout)
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or("")
+                .to_owned();
+        if remote.is_empty() || merge.is_empty() {
+            return Ok(None);
+        }
+        let upstream_ref = if remote == "." {
+            format!("refs/heads/{merge}")
+        } else {
+            format!("refs/remotes/{remote}/{merge}")
+        };
+        let exists = git_command()
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(&upstream_ref)
+            .current_dir(&self.root)
+            .output()?;
+        if !exists.status.success() {
+            return Ok(Some(UpstreamStatus {
+                name: if remote == "." {
+                    merge
+                } else {
+                    format!("{remote}/{merge}")
+                },
+                ahead: 0,
+                behind: 0,
+                gone: true,
+            }));
+        }
+        let counts = checked_output(
+            git_command()
+                .args(["rev-list", "--left-right", "--count"])
+                .arg(format!("HEAD...{upstream_ref}"))
+                .current_dir(&self.root)
+                .output()?,
+            "count configured upstream divergence",
+        )?;
+        let counts = String::from_utf8_lossy(&counts.stdout);
+        let mut counts = counts.split_whitespace();
+        let ahead = counts
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ahead count"))?;
+        let behind = counts
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid behind count"))?;
+        Ok(Some(UpstreamStatus {
+            name: if remote == "." {
+                merge
+            } else {
+                format!("{remote}/{merge}")
+            },
+            ahead,
+            behind,
+            gone: false,
+        }))
     }
 
     fn merge_message(&self) -> Option<String> {
@@ -3840,53 +4447,63 @@ impl Repository {
             ));
         }
         let remote_prefix = format!("refs/remotes/{remote}/");
+        let known_remote_branches = self.remote_tracking_branches()?;
         for branch in branches {
-            if !branch.starts_with(&remote_prefix) || branch.ends_with("/HEAD") {
+            if !branch.starts_with(&remote_prefix)
+                || branch.ends_with("/HEAD")
+                || !known_remote_branches.iter().any(|known| known == branch)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("'{branch}' is not a branch of remote '{remote}'"),
                 ));
             }
-            if let Some(target) = merged_into {
-                let target_ref = self.require_local_branch_ref(target)?;
-                let mut not_merged = Vec::new();
-                for branch in branches {
-                    let output = git_command()
-                        .args(["merge-base", "--is-ancestor"])
-                        .arg(branch)
-                        .arg(&target_ref)
-                        .current_dir(&self.root)
-                        .output()?;
-                    match output.status.code() {
-                        Some(0) => {}
-                        Some(1) => not_merged.push(
-                            branch
-                                .strip_prefix(&remote_prefix)
-                                .unwrap_or(branch)
-                                .to_owned(),
-                        ),
-                        _ => {
-                            return Err(io::Error::other(format!(
-                                "could not check whether remote branches are merged; fetch the remote and try again: {}",
-                                String::from_utf8_lossy(&output.stderr).trim()
-                            )));
-                        }
-                    }
-                }
-                if !not_merged.is_empty() {
+        }
+        if let Some(target) = merged_into {
+            let target_ref = self.require_local_branch_ref(target)?;
+            let mut not_merged = Vec::new();
+            for branch in branches {
+                if cancellation.is_cancelled() {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "remote branch deletion refused: {} not merged into '{target}': {}",
-                            if not_merged.len() == 1 {
-                                "branch is"
-                            } else {
-                                "branches are"
-                            },
-                            not_merged.join(", ")
-                        ),
+                        io::ErrorKind::Interrupted,
+                        "Git operation cancelled",
                     ));
                 }
+                let output = git_command()
+                    .args(["merge-base", "--is-ancestor"])
+                    .arg(branch)
+                    .arg(&target_ref)
+                    .current_dir(&self.root)
+                    .output()?;
+                match output.status.code() {
+                    Some(0) => {}
+                    Some(1) => not_merged.push(
+                        branch
+                            .strip_prefix(&remote_prefix)
+                            .unwrap_or(branch)
+                            .to_owned(),
+                    ),
+                    _ => {
+                        return Err(io::Error::other(format!(
+                            "could not check whether remote branches are merged; fetch the remote and try again: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        )));
+                    }
+                }
+            }
+            if !not_merged.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "remote branch deletion refused: {} not merged into '{target}': {}",
+                        if not_merged.len() == 1 {
+                            "branch is"
+                        } else {
+                            "branches are"
+                        },
+                        not_merged.join(", ")
+                    ),
+                ));
             }
         }
         let mut command = network_git_command();
@@ -3968,6 +4585,25 @@ impl Repository {
         &self,
         cancellation: &CancellationToken,
     ) -> io::Result<()> {
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git operation cancelled",
+            ));
+        }
+        let snapshot = self.snapshot()?;
+        let upstream = snapshot.upstream.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "current branch has no configured upstream",
+            )
+        })?;
+        if upstream.gone {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("upstream '{}' no longer exists", upstream.name),
+            ));
+        }
         let mut command = network_git_command();
         command
             .args(["pull", "--ff-only", "--no-rebase"])
@@ -3999,6 +4635,12 @@ impl Repository {
         cancellation: &CancellationToken,
     ) -> io::Result<String> {
         self.require_remote(remote)?;
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git operation cancelled",
+            ));
+        }
         let branch = git_command()
             .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
             .current_dir(&self.root)
@@ -4010,6 +4652,9 @@ impl Repository {
             ));
         }
         let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+        if force_with_lease {
+            self.fetch_cancellable(remote, false, cancellation)?;
+        }
         let mut command = network_git_command();
         command.arg("push");
         if set_upstream {
@@ -4045,8 +4690,17 @@ impl Repository {
                 "select at least one branch to push",
             ));
         }
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git operation cancelled",
+            ));
+        }
         for branch in branches {
             self.require_local_branch_ref(branch)?;
+        }
+        if force_with_lease && self.remotes()?.iter().any(|remote| remote == destination) {
+            self.fetch_cancellable(destination, false, cancellation)?;
         }
         let mut command = network_git_command();
         command.arg("push");
@@ -4097,6 +4751,49 @@ impl Repository {
         let (_, encoding) = self.text_details(path, encoding_override)?;
         let bytes = self.file_diff_bytes(path, staged, options, textconv)?;
         decode_file_diff_output(bytes, encoding)
+    }
+
+    pub fn amend_diff_with_encoding(
+        &self,
+        path: impl AsRef<Path>,
+        options: DiffOptions,
+        encoding_override: Option<&str>,
+    ) -> io::Result<String> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let base = self.amend_base()?;
+        let textconv = self.textconv_enabled()?;
+        let (_, encoding) = self.text_details(path, encoding_override)?;
+        let mut command = git_command();
+        command
+            .args([
+                "--literal-pathspecs",
+                "--no-pager",
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--submodule=log",
+            ])
+            .current_dir(&self.root);
+        command.arg(if textconv {
+            "--textconv"
+        } else {
+            "--no-textconv"
+        });
+        command.arg(if options.whole_file {
+            "--unified=999999999".to_owned()
+        } else {
+            format!("--unified={}", options.context_lines.min(20))
+        });
+        command.args(self.diff_option_args()?);
+        if options.ignore_whitespace {
+            command.arg("--ignore-all-space");
+        }
+        command.arg("--cached").arg(base).arg("--").arg(path);
+        decode_file_diff_output(
+            checked_output(command.output()?, "read amend diff")?.stdout,
+            encoding,
+        )
     }
 
     fn raw_file_diff(&self, path: &Path, staged: bool, options: DiffOptions) -> io::Result<String> {
@@ -4223,7 +4920,14 @@ impl Repository {
     }
 
     fn encoding_from_label(label: &str) -> io::Result<&'static Encoding> {
-        let encoding = Encoding::for_label_no_replacement(label.trim().as_bytes()).ok_or_else(|| {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case("ascii")
+            || label.eq_ignore_ascii_case("us-ascii")
+            || label.eq_ignore_ascii_case("ansi_x3.4-1968")
+        {
+            return Ok(UTF_8);
+        }
+        let encoding = Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("Unsupported diff encoding '{label}'; choose UTF-8 or an ASCII-compatible legacy encoding."))
         })?;
         if !encoding.is_ascii_compatible() {
@@ -4344,6 +5048,30 @@ impl Repository {
         let path = path.as_ref();
         validate_repo_relative(path)?;
         let status = self.partial_file_status(path)?;
+        let is_untracked = !unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == '?');
+        let diff = if is_untracked {
+            self.raw_untracked_diff(path, options)?
+        } else {
+            self.raw_file_diff(path, unstage, options)?
+        };
+        let patch = diff_hunk_patch(&diff, hunk_index)?;
+        self.apply_diff_hunk_patch_with_options(path, hunk_index, unstage, options, &patch)
+    }
+
+    pub fn apply_diff_hunk_patch_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        hunk_index: usize,
+        unstage: bool,
+        options: DiffOptions,
+        expected_patch: &str,
+    ) -> io::Result<()> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        let status = self.partial_file_status(path)?;
         let remove_empty_added_file = unstage
             && status
                 .as_ref()
@@ -4357,7 +5085,14 @@ impl Repository {
         } else {
             self.raw_file_diff(path, unstage, options)?
         };
-        let mut patch = diff_hunk_patch(&diff, hunk_index)?;
+        let current_patch = diff_hunk_patch(&diff, hunk_index)?;
+        if current_patch != expected_patch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected hunk changed; refresh the diff and try again",
+            ));
+        }
+        let mut patch = current_patch;
         if remove_empty_added_file {
             patch = patch_for_added_file_reverse(&patch)?;
         }
@@ -4457,21 +5192,117 @@ impl Repository {
         unstage: bool,
         options: DiffOptions,
     ) -> io::Result<()> {
+        let path = path.as_ref();
+        validate_repo_relative(path)?;
+        if changes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no changed lines were selected",
+            ));
+        }
+        let status = self.partial_file_status(path)?;
+        let remove_empty_added_file = unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == 'A');
+        let is_untracked = !unstage
+            && status
+                .as_ref()
+                .is_some_and(|status| status.index_status == '?');
+        let diff = if is_untracked {
+            self.zero_context_diff(path, false, true, options)?
+        } else {
+            self.zero_context_diff(path, unstage, false, options)?
+        };
         let mut changes: Vec<_> = changes
             .iter()
             .map(|(index, line)| (*index, line.as_str()))
             .collect();
         changes.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-        for (change_index, expected_line) in changes {
-            self.apply_diff_line_with_options(
-                path.as_ref(),
-                change_index,
-                expected_line,
-                unstage,
-                options,
-            )?;
+        let mut patches = Vec::with_capacity(changes.len());
+        for (position, (change_index, expected_line)) in changes.iter().copied().enumerate() {
+            if position > 0 && changes[position - 1].0 == change_index {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a changed line was selected more than once",
+                ));
+            }
+            let mut patch = patch_for_change_line(&diff, change_index, unstage)?;
+            if remove_empty_added_file {
+                patch = patch_for_added_file_reverse(&patch)?;
+            }
+            if patch.lines().rev().find(|line| !line.starts_with("\\ ")) != Some(expected_line) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "selected line changed; refresh the diff and try again",
+                ));
+            }
+            patches.push(patch);
         }
-        Ok(())
+
+        let index = self.git_dir.join("index");
+        let temporary_index = self.git_dir.join(format!(
+            "git-gui-rust-index-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            TEMPORARY_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _temporary_file = TemporaryFile::new(temporary_index.clone());
+        if index.exists() {
+            fs::copy(&index, &temporary_index)?;
+        }
+        let original_entries = index_entry_records(self, None)?;
+        (|| {
+            for patch in patches {
+                let mut command = git_command();
+                command
+                    .env("GIT_INDEX_FILE", &temporary_index)
+                    .args(["apply", "--cached", "--unidiff-zero"])
+                    .current_dir(&self.root)
+                    .stdin(Stdio::piped());
+                if options.ignore_whitespace {
+                    command.arg("--ignore-whitespace");
+                }
+                if unstage {
+                    command.arg("--reverse");
+                }
+                let mut child = command.spawn()?;
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("could not open git apply input"))?
+                    .write_all(patch.as_bytes())?;
+                checked_output(child.wait_with_output()?, "apply diff line to index")?;
+            }
+            if remove_empty_added_file {
+                let mut object = OsString::from(":");
+                object.push(path.as_os_str());
+                let output = git_command()
+                    .env("GIT_INDEX_FILE", &temporary_index)
+                    .arg("--literal-pathspecs")
+                    .arg("show")
+                    .arg(object)
+                    .current_dir(&self.root)
+                    .output()?;
+                let output = checked_output(output, "inspect staged file")?;
+                if output.stdout.is_empty() {
+                    checked_output(
+                        git_command()
+                            .env("GIT_INDEX_FILE", &temporary_index)
+                            .args(["--literal-pathspecs", "rm", "--cached", "--force", "--"])
+                            .arg(path)
+                            .current_dir(&self.root)
+                            .output()?,
+                        "remove empty staged file",
+                    )?;
+                }
+            }
+            let updated_entries = index_entry_records(self, Some(&temporary_index))?;
+            apply_index_entry_delta(self, &original_entries, &updated_entries)
+        })()
     }
 
     pub fn revert_diff_line(
@@ -5036,7 +5867,7 @@ impl Repository {
         }
 
         let mut command = background_command(program);
-        command.args(["--mode=none", "--encoding=utf-8"]);
+        command.arg("--encoding=utf-8");
         if let Some(dictionary) = dictionary.filter(|value| !value.trim().is_empty()) {
             command.arg(format!("--master={dictionary}"));
         }
@@ -5082,7 +5913,7 @@ impl Repository {
         }
         let message = self.git_dir.join("PREPARE_COMMIT_MSG");
         fs::write(&message, saved_draft)?;
-        git_command()
+        let hook_result = git_command()
             .args(["hook", "run", "prepare-commit-msg", "--"])
             .arg(&message)
             .arg("")
@@ -5095,8 +5926,19 @@ impl Repository {
                     error.kind(),
                     format!("prepare-commit-msg hook failed after leaving amend: {error}"),
                 )
-            })?;
-        let updated = fs::read_to_string(&message)?;
+            });
+        if let Err(error) = hook_result {
+            let _ = fs::remove_file(&message);
+            return Err(error);
+        }
+        let updated = fs::read_to_string(&message);
+        let cleanup = fs::remove_file(&message);
+        let updated = updated?;
+        if let Err(error) = cleanup
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
         if updated == saved_draft {
             Ok(None)
         } else {
@@ -5788,6 +6630,333 @@ fn parse_hunk_range(range: &str, sign: char) -> Option<(usize, usize)> {
     }
 }
 
+pub fn story_id_from_branch(branch: &str) -> Option<String> {
+    let (kind, remainder) = branch.split_once('/')?;
+    if !matches!(kind, "t" | "story" | "bug" | "task") {
+        return None;
+    }
+    let digit_count = remainder
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_count == 0 || remainder.starts_with('0') {
+        return None;
+    }
+    let suffix = &remainder[digit_count..];
+    if suffix
+        .chars()
+        .next()
+        .is_some_and(|character| !matches!(character, '-' | '_' | '/'))
+    {
+        return None;
+    }
+    Some(remainder[..digit_count].to_owned())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoryDetails {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub description: String,
+    pub url: String,
+}
+
+pub fn parse_story_details_json(
+    output: &str,
+    requested_id: &str,
+    organization: &str,
+) -> Result<StoryDetails, String> {
+    let item: serde_json::Value =
+        serde_json::from_str(output).map_err(|error| format!("Invalid Azure CLI JSON: {error}"))?;
+    let id = item["id"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .or_else(|| item["id"].as_str().map(str::to_owned))
+        .ok_or_else(|| "Azure CLI response omitted the work item ID.".to_owned())?;
+    if id != requested_id {
+        return Err("Azure CLI returned a different work item ID.".to_owned());
+    }
+    let fields = item["fields"]
+        .as_object()
+        .ok_or_else(|| "Azure CLI response omitted work item fields.".to_owned())?;
+    let field = |name: &str| {
+        fields
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let title = field("System.Title").trim();
+    if title.is_empty() {
+        return Err("Azure CLI response omitted the work item title.".to_owned());
+    }
+    let mut description = html_to_text(field("System.Description"))?;
+    let criteria = html_to_text(field("Microsoft.VSTS.Common.AcceptanceCriteria"))?;
+    let reproduction = html_to_text(field("Microsoft.VSTS.TCM.ReproSteps"))?;
+    for (label, value) in [
+        ("Acceptance criteria", criteria),
+        ("Reproduction steps", reproduction),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        if !description.is_empty() {
+            description.push_str("\n\n");
+        }
+        description.push_str(label);
+        description.push('\n');
+        description.push_str(&value);
+    }
+    if description.is_empty() {
+        description = "No description or acceptance criteria.".to_owned();
+    }
+    Ok(StoryDetails {
+        id: id.clone(),
+        title: title.to_owned(),
+        state: field("System.State").to_owned(),
+        description,
+        url: format!("{organization}/_workitems/edit/{id}"),
+    })
+}
+
+pub fn parse_default_ado_organization(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "organization" {
+            return None;
+        }
+        let organization = value.trim().trim_end_matches('/');
+        valid_ado_organization_url(organization).then(|| organization.to_owned())
+    })
+}
+
+pub fn decode_azure_cli_output(output: &[u8]) -> String {
+    match std::str::from_utf8(output) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(output).0.into_owned(),
+    }
+}
+
+pub fn read_default_ado_organization() -> io::Result<Option<String>> {
+    let azure = azure_cli_program();
+    let output = azure_cli_command(&azure)
+        .args(["devops", "configure", "--list"])
+        .output()?;
+    if !output.status.success() {
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err(io::Error::other(format!(
+            "Could not read Azure DevOps CLI defaults: {}",
+            git_diagnostic(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_default_ado_organization(&decode_azure_cli_output(
+        &output.stdout,
+    )))
+}
+
+pub fn fetch_story_details(story_id: &str, organization: &str) -> Result<StoryDetails, String> {
+    fetch_story_details_with_command(story_id, organization, &azure_cli_program())
+}
+
+fn azure_cli_program() -> String {
+    let search_path = std::env::var_os("PATH");
+    azure_cli_program_from_search_path(
+        std::env::var_os("AZURE_CLI_PATH").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        search_path.as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn azure_cli_program_from(override_path: Option<PathBuf>, appdata: Option<PathBuf>) -> String {
+    azure_cli_program_from_search_path(override_path, appdata, None)
+}
+
+fn azure_cli_program_from_search_path(
+    override_path: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    search_path: Option<&OsStr>,
+) -> String {
+    if let Some(path) = override_path.filter(|path| path.is_file()) {
+        return path.to_string_lossy().into_owned();
+    }
+    if cfg!(windows)
+        && let Some(candidate) = appdata.map(|root| root.join("Azure").join("az.cmd"))
+        && candidate.is_file()
+    {
+        return candidate.to_string_lossy().into_owned();
+    }
+    if cfg!(windows)
+        && let Some(candidate) = search_path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|directory| directory.join("az.cmd"))
+            .find(|candidate| candidate.is_file())
+    {
+        return candidate.to_string_lossy().into_owned();
+    }
+    "az".to_owned()
+}
+
+fn azure_cli_command(program: &str) -> Command {
+    if cfg!(windows) && program.to_ascii_lowercase().ends_with(".cmd") {
+        let script = Path::new(program);
+        let python = script
+            .parent()
+            .and_then(|wbin| wbin.parent())
+            .map(|root| root.join("python.exe"));
+        if let Some(python) = python.filter(|path| path.is_file()) {
+            let mut command = background_command(python);
+            command.args(["-IBm", "azure.cli"]);
+            return command;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut command = background_command("cmd.exe");
+            command
+                .args(["/d", "/c"])
+                .raw_arg(format!("call \"{}\"", program));
+            return command;
+        }
+    }
+    background_command(program)
+}
+
+fn fetch_story_details_with_command(
+    story_id: &str,
+    organization: &str,
+    az_command: &str,
+) -> Result<StoryDetails, String> {
+    fetch_story_details_with_timeout(story_id, organization, az_command, Duration::from_secs(45))
+}
+
+fn fetch_story_details_with_timeout(
+    story_id: &str,
+    organization: &str,
+    az_command: &str,
+    timeout: Duration,
+) -> Result<StoryDetails, String> {
+    if story_id.is_empty() || !story_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Work item ID must contain digits only.".to_owned());
+    }
+    if !valid_ado_organization_url(organization.trim_end_matches('/')) {
+        return Err("Invalid Azure DevOps organization URL.".to_owned());
+    }
+    let mut command = azure_cli_command(az_command);
+    command.args([
+        "boards",
+        "work-item",
+        "show",
+        "--id",
+        story_id,
+        "--organization",
+        organization,
+        "--detect",
+        "false",
+        "--output",
+        "json",
+        "--only-show-errors",
+    ]);
+    command
+        .env("AZURE_CORE_NO_COLOR", "true")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start Azure CLI: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Azure CLI stdout was unavailable.".to_owned())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Azure CLI stderr was unavailable.".to_owned())?;
+    let (stdout_sender, stdout_receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_sender.send(stderr.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                stop_azure_cli_process(&mut child);
+                let _ = stdout_receiver.recv_timeout(Duration::from_secs(2));
+                let _ = stderr_receiver.recv_timeout(Duration::from_secs(2));
+                return Err("Azure CLI timed out. Use Refresh to retry.".to_owned());
+            }
+            Err(error) => {
+                stop_azure_cli_process(&mut child);
+                let _ = stdout_receiver.recv_timeout(Duration::from_secs(2));
+                let _ = stderr_receiver.recv_timeout(Duration::from_secs(2));
+                return Err(format!("Could not wait for Azure CLI: {error}"));
+            }
+        }
+    };
+    let stdout = stdout_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "Azure CLI output reader did not finish.".to_owned())?
+        .map_err(|error| error.to_string())?;
+    let stderr = stderr_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "Azure CLI error reader did not finish.".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "Azure CLI lookup failed. Check sign-in and organization, then retry.\n{}",
+            git_diagnostic(&stderr).trim()
+        ));
+    }
+    parse_story_details_json(&decode_azure_cli_output(&stdout), story_id, organization)
+}
+
+fn stop_azure_cli_process(child: &mut std::process::Child) {
+    if cfg!(windows) {
+        let _ = background_command("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn valid_ado_organization_url(value: &str) -> bool {
+    let valid_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    value
+        .strip_prefix("https://dev.azure.com/")
+        .is_some_and(|name| valid_name(name))
+        || value
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(".visualstudio.com"))
+            .is_some_and(valid_name)
+}
+
+fn html_to_text(html: &str) -> Result<String, String> {
+    if html.trim().is_empty() {
+        return Ok(String::new());
+    }
+    html2text::from_read(html.as_bytes(), 88).map_err(|error| error.to_string())
+}
+
 fn ado_organization_from_remote(remote: &str) -> Option<String> {
     let remote = remote.trim_end_matches('/');
     let remote = remote.strip_suffix(".git").unwrap_or(remote);
@@ -6199,10 +7368,118 @@ fn checked_output(output: Output, operation: &str) -> io::Result<Output> {
     if output.status.success() {
         Ok(output)
     } else {
+        let stderr = git_diagnostic(&output.stderr);
         Err(io::Error::other(format!(
             "could not {operation}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr.trim()
         )))
+    }
+}
+
+fn index_entry_records(
+    repository: &Repository,
+    index_file: Option<&Path>,
+) -> io::Result<HashMap<Vec<u8>, Vec<u8>>> {
+    let mut command = git_command();
+    command
+        .args(["--literal-pathspecs", "ls-files", "--stage", "-z"])
+        .current_dir(repository.root());
+    if let Some(index_file) = index_file {
+        command.env("GIT_INDEX_FILE", index_file);
+    }
+    let output = checked_output(command.output()?, "read index entries")?;
+    let mut entries = HashMap::new();
+    for record in output.stdout.split_inclusive(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed index entry",
+            ));
+        };
+        let mut key = record[..tab].to_vec();
+        key.extend_from_slice(&record[tab + 1..]);
+        entries.insert(key, record.to_vec());
+    }
+    Ok(entries)
+}
+
+fn apply_index_entry_delta(
+    repository: &Repository,
+    original: &HashMap<Vec<u8>, Vec<u8>>,
+    updated: &HashMap<Vec<u8>, Vec<u8>>,
+) -> io::Result<()> {
+    let current = index_entry_records(repository, None)?;
+    let mut changes = Vec::new();
+    for (key, old) in original {
+        match updated.get(key) {
+            Some(new) if new == old => {}
+            Some(new) => {
+                if current.get(key) != Some(old) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "index changed while the selected lines were being applied; refresh and try again",
+                    ));
+                }
+
+                changes.extend_from_slice(new);
+            }
+            None => {
+                if current.get(key) != Some(old) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "index changed while the selected lines were being applied; refresh and try again",
+                    ));
+                }
+                let tab = old.iter().position(|byte| *byte == b'\t').ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "malformed index entry")
+                })?;
+                changes.extend_from_slice(b"0 0000000000000000000000000000000000000000\t");
+                changes.extend_from_slice(&old[tab + 1..]);
+            }
+        }
+    }
+    for (key, new) in updated {
+        if !original.contains_key(key) {
+            if current.contains_key(key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "index changed while the selected lines were being applied; refresh and try again",
+                ));
+            }
+            changes.extend_from_slice(new);
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut child = git_command()
+        .args(["update-index", "-z", "--index-info"])
+        .current_dir(repository.root())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("could not open git update-index input"))?
+        .write_all(&changes)?;
+    checked_output(child.wait_with_output()?, "commit selected index entries").map(|_| ())
+}
+
+fn git_diagnostic(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => format!(
+            "{}\n[diagnostic bytes: {}]",
+            String::from_utf8_lossy(bytes),
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
     }
 }
 
@@ -7243,6 +8520,82 @@ mod tests {
     }
 
     #[test]
+    fn committed_browser_expands_initialized_submodule_snapshots() {
+        let source = TempRepository::new();
+        source.git(["init", "-q"]);
+        source.configure_identity();
+        fs::write(source.path.join("tracked.txt"), "module contents\n").unwrap();
+        source.git(["add", "tracked.txt"]);
+        source.git(["commit", "-qm", "module initial"]);
+
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        let module = "nested/module";
+        temp.git([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--",
+            source.path.to_str().unwrap(),
+            module,
+        ]);
+        temp.git(["commit", "-qm", "add submodule"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let entries = repository.tree_entries_with_submodules("HEAD").unwrap();
+        let gitlink = entries
+            .iter()
+            .find(|entry| entry.path == Path::new(module))
+            .unwrap();
+        assert!(gitlink.is_submodule);
+        assert_eq!(gitlink.repository_root, temp.path);
+
+        let nested_file = entries
+            .iter()
+            .find(|entry| entry.path == Path::new(module).join("tracked.txt"))
+            .unwrap();
+        assert!(!nested_file.is_submodule);
+        assert_eq!(nested_file.repository_path, Path::new("tracked.txt"));
+        assert_eq!(
+            nested_file.repository_root.canonicalize().unwrap(),
+            temp.path.join(module).canonicalize().unwrap()
+        );
+        assert_eq!(
+            repository
+                .blob_contents(&nested_file.object_id)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            Repository::open(&nested_file.repository_root)
+                .unwrap()
+                .blob_contents(&nested_file.object_id)
+                .unwrap(),
+            b"module contents\n"
+        );
+
+        fs::write(
+            temp.path.join(module).join("untracked.txt"),
+            "nested working file\n",
+        )
+        .unwrap();
+        let working = repository
+            .working_tree_files_with_submodules()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == Path::new(module).join("untracked.txt"))
+            .unwrap();
+        assert_eq!(working.repository_path, Path::new("untracked.txt"));
+        assert_eq!(
+            working.repository_root.canonicalize().unwrap(),
+            temp.path.join(module).canonicalize().unwrap()
+        );
+    }
+
+    #[test]
     fn submodule_diffs_opening_and_whole_path_staging_preserve_nested_work() {
         let source = TempRepository::new();
         source.git(["init", "-q"]);
@@ -7587,6 +8940,13 @@ mod tests {
     #[test]
     fn recognizes_supported_ado_remotes_and_ignores_other_hosts() {
         assert_eq!(
+            story_id_from_branch("t/191750-finalreserves"),
+            Some("191750".to_owned())
+        );
+        assert_eq!(story_id_from_branch("bug/123_fix"), Some("123".to_owned()));
+        assert_eq!(story_id_from_branch("t/0191750-fix"), None);
+        assert_eq!(story_id_from_branch("feature/191750"), None);
+        assert_eq!(
             ado_organization_from_remote(
                 "https://dev.azure.com/example_org/Project/_git/repository.git"
             ),
@@ -7649,6 +9009,190 @@ mod tests {
         assert_eq!(
             ado_repository_web_url_from_remote("https://github.com/example/repository.git"),
             None
+        );
+    }
+
+    #[test]
+    fn parses_ado_story_details_in_shared_core() {
+        let response = r#"{"id":191750,"fields":{"System.Title":"Fix totals","System.State":"Active","System.Description":"<p>Details.</p>","Microsoft.VSTS.Common.AcceptanceCriteria":"<ul><li>Match.</li></ul>"}}"#;
+        let details =
+            parse_story_details_json(response, "191750", "https://dev.azure.com/example-org")
+                .unwrap();
+        assert_eq!(details.title, "Fix totals");
+        assert!(details.description.contains("Details."));
+        assert!(details.description.contains("Acceptance criteria"));
+        assert!(
+            parse_story_details_json(response, "191751", "https://dev.azure.com/example-org")
+                .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fetch_story_details_uses_injected_azure_cli_command() {
+        let temp = TempRepository::new();
+        let script = temp.path.join("fake-az.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             echo {\"id\":191750,\"fields\":{\"System.Title\":\"Fake title\",\"System.State\":\"Active\",\"System.Description\":\"<p>Fake details.</p>\"}}\r\n",
+        )
+        .unwrap();
+        let details = fetch_story_details_with_command(
+            "191750",
+            "https://dev.azure.com/example-org",
+            script.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(details.title, "Fake title");
+        assert!(details.description.contains("Fake details."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fetch_story_details_preserves_failure_diagnostics() {
+        let temp = TempRepository::new();
+        let script = temp.path.join("fake-az.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\necho fatal fixture failure 1>&2\r\nexit /b 7\r\n",
+        )
+        .unwrap();
+        let error = fetch_story_details_with_command(
+            "191750",
+            "https://dev.azure.com/example-org",
+            script.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.contains("fatal fixture failure"));
+        assert!(error.contains("Check sign-in and organization"));
+    }
+
+    #[test]
+    fn fetch_story_details_rejects_shell_metacharacters_before_spawning() {
+        let error = fetch_story_details_with_timeout(
+            "191750&whoami",
+            "https://dev.azure.com/example-org",
+            "unused",
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.contains("digits only"));
+        let error = fetch_story_details_with_timeout(
+            "191750",
+            "https://dev.azure.com/example&whoami",
+            "unused",
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.contains("Invalid Azure DevOps organization"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fetch_story_details_times_out_injected_command() {
+        let temp = TempRepository::new();
+        let script = temp.path.join("fake-az.cmd");
+        let pid_file = temp.path.join("child.pid");
+        fs::write(
+            &script,
+            format!(
+                "@echo off\r\npowershell -NoProfile -Command \"Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 30\"\r\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let error = fetch_story_details_with_timeout(
+            "191750",
+            "https://dev.azure.com/example-org",
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file)
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child PID file was not written"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let output = background_command("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&output.stdout);
+        let running = output.lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .is_some_and(|column| column.trim_matches('"') == pid.to_string())
+        });
+        assert!(
+            !running,
+            "timed-out Azure CLI child process {pid} is still running"
+        );
+    }
+
+    #[test]
+    fn parses_default_ado_organization_in_shared_core() {
+        assert_eq!(
+            parse_default_ado_organization(
+                "[defaults]\norganization = https://dev.azure.com/example-org/\n"
+            )
+            .as_deref(),
+            Some("https://dev.azure.com/example-org")
+        );
+        assert_eq!(
+            parse_default_ado_organization(
+                "organization = https://evil&whoami/.visualstudio.com\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn decodes_azure_cli_output_with_utf8_first_fallback() {
+        assert_eq!(
+            decode_azure_cli_output(b"customer\x92s report"),
+            "customer’s report"
+        );
+        assert_eq!(
+            decode_azure_cli_output("customer’s report".as_bytes()),
+            "customer’s report"
+        );
+    }
+
+    #[test]
+    fn azure_cli_path_override_requires_an_existing_file() {
+        let temp = TempRepository::new();
+        let override_path = temp.path.join("az-custom.cmd");
+        fs::write(&override_path, "@echo off\r\n").unwrap();
+        assert_eq!(
+            azure_cli_program_from(Some(override_path.clone()), None),
+            override_path.to_string_lossy()
+        );
+        assert_eq!(
+            azure_cli_program_from(Some(temp.path.join("missing")), None),
+            "az"
+        );
+        let bin = temp.path.join("Azure CLI");
+        fs::create_dir_all(&bin).unwrap();
+        let path_az = bin.join("az.cmd");
+        fs::write(&path_az, "@echo off\r\n").unwrap();
+        let search_path = std::env::join_paths([temp.path.join("empty"), bin.clone()]).unwrap();
+        assert_eq!(
+            azure_cli_program_from_search_path(None, None, Some(&search_path)),
+            path_az.to_string_lossy()
         );
     }
 
@@ -7943,6 +9487,56 @@ mod tests {
     }
 
     #[test]
+    fn ascii_encoding_attributes_resolve_to_utf8_for_partial_edits() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["config", "core.autocrlf", "false"]);
+        temp.git(["config", "gui.textconv", "false"]);
+        fs::write(
+            temp.path.join(".gitattributes"),
+            "*.txt encoding=US-ASCII\n",
+        )
+        .unwrap();
+        fs::write(temp.path.join("modified.txt"), "base\n").unwrap();
+        temp.git(["add", ".gitattributes", "modified.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(
+            temp.path.join("modified.txt"),
+            "base\nUnicode bullet: \u{2022}\n",
+        )
+        .unwrap();
+
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(repository.diff_encoding("modified.txt").unwrap(), "UTF-8");
+        assert_eq!(
+            repository
+                .diff_encoding_with_override("modified.txt", Some("ascii"))
+                .unwrap(),
+            "UTF-8"
+        );
+        assert!(
+            repository
+                .diff("modified.txt", false)
+                .unwrap()
+                .contains("+Unicode bullet: \u{2022}")
+        );
+        repository
+            .apply_diff_hunk("modified.txt", 0, false)
+            .unwrap();
+        assert_eq!(
+            repository
+                .status()
+                .unwrap()
+                .iter()
+                .find(|status| status.path == std::path::Path::new("modified.txt"))
+                .unwrap()
+                .index_status,
+            'M'
+        );
+    }
+
+    #[test]
     fn aspell_pipe_parser_maps_unicode_offsets_suggestions_and_unknown_words() {
         let response = b"@(#) Aspell 0.60.8\n& Ths 1 1: This, Thus\n& teh 1 8: the, ten\n# caf\xc3\xa9 12\n\n# helo 1\n\n";
         let checked = [(1, "Ths is teh café"), (4, "helo world")];
@@ -7992,6 +9586,32 @@ mod tests {
     }
 
     #[test]
+    fn amend_leave_hook_temporary_message_is_removed() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        let hook = temp
+            .path
+            .join(".git")
+            .join("hooks")
+            .join("prepare-commit-msg");
+        fs::write(&hook, "#!/bin/sh\nprintf '\\nhook addition\\n' >> \"$1\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let repository = Repository::open(&temp.path).unwrap();
+        assert_eq!(
+            repository
+                .prepared_commit_message_after_amend("subject")
+                .unwrap()
+                .as_deref(),
+            Some("subject\nhook addition")
+        );
+        assert!(!temp.path.join(".git").join("PREPARE_COMMIT_MSG").exists());
+    }
+
+    #[test]
     fn commit_comment_prefix_prefers_commentstring_then_char_and_defaults() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -8028,7 +9648,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             fs::read_to_string(arguments).unwrap().trim(),
-            "\"--mode=none\" \"--encoding=utf-8\" \"--master=en_US\" pipe"
+            "\"--encoding=utf-8\" \"--master=en_US\" pipe"
         );
         assert_eq!(issues[0].word, "teh");
         assert_eq!(issues[0].line, 1);
@@ -8084,6 +9704,25 @@ mod tests {
             .unwrap();
         assert!(diff.contains("caf\u{e9}"));
         assert!(diff.contains("+valid UTF-8 content"));
+    }
+
+    #[test]
+    fn revision_summary_resolves_branch_and_annotated_tag_to_commit_metadata() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "summary subject"]);
+        temp.git(["branch", "topic"]);
+        temp.git(["tag", "-a", "release", "-m", "release annotation"]);
+        let repository = Repository::open(&temp.path).unwrap();
+
+        let branch = repository.revision_summary("refs/heads/topic").unwrap();
+        let tag = repository.revision_summary("refs/tags/release").unwrap();
+
+        assert_eq!(branch.hash, tag.hash);
+        assert_eq!(branch.subject, "summary subject");
+        assert_eq!(tag.author, "Rust Git GUI Test");
+        assert!(repository.revision_summary("--help").is_err());
     }
 
     #[test]
@@ -9509,7 +11148,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_line_revert_prevalidates_every_selection() {
+    fn multi_line_index_operations_prevalidate_every_selection() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
         temp.configure_identity();
@@ -9531,6 +11170,27 @@ mod tests {
 
         assert!(error.to_string().contains("selected line changed"));
         assert_eq!(fs::read(temp.path.join("file.txt")).unwrap(), changed);
+
+        let index = repository
+            .git_output(["ls-files", "--stage", "-z"])
+            .unwrap()
+            .stdout;
+        let stage_error = repository
+            .apply_diff_lines_with_options(
+                "file.txt",
+                &[(0, "-stale".to_owned()), (2, "+extra".to_owned())],
+                false,
+                DiffOptions::default(),
+            )
+            .unwrap_err();
+        assert!(stage_error.to_string().contains("selected line changed"));
+        assert_eq!(
+            repository
+                .git_output(["ls-files", "--stage", "-z"])
+                .unwrap()
+                .stdout,
+            index
+        );
     }
 
     #[test]
@@ -9672,6 +11332,35 @@ mod tests {
                 .lines()
                 .any(|branch| branch == "refs/heads/obsolete")
         );
+    }
+
+    #[test]
+    fn working_copy_file_rejects_missing_and_escaping_paths() {
+        let temp = TempRepository::new();
+        temp.git(["init"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        fs::write(temp.path.join("existing.txt"), "content\n").unwrap();
+
+        assert_eq!(
+            repository
+                .working_copy_file(Path::new("existing.txt"))
+                .unwrap(),
+            temp.path.join("existing.txt").canonicalize().unwrap()
+        );
+        let missing = repository
+            .working_copy_file(Path::new("deleted.txt"))
+            .unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(
+            missing
+                .to_string()
+                .contains("cannot open missing working-tree file: deleted.txt")
+        );
+        for path in [Path::new("../outside.txt"), Path::new(r"C:\outside.txt")] {
+            let error = repository.working_copy_file(path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("escapes the working copy"));
+        }
     }
 
     #[test]
@@ -9821,6 +11510,45 @@ mod tests {
             .unwrap();
         assert_eq!(untracked.index_status, '?');
         assert!(temp.path.join("untracked.txt").exists());
+    }
+
+    #[test]
+    fn hunk_staging_rejects_a_changed_preview_without_mutating_the_index() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("tracked.txt"), "base\nmiddle\nend\n").unwrap();
+        temp.git(["add", "tracked.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join("tracked.txt"), "changed\nmiddle\nend\n").unwrap();
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let stale_patch =
+            diff_hunk_patch(&repository.diff("tracked.txt", false).unwrap(), 0).unwrap();
+        fs::write(temp.path.join("tracked.txt"), "newer\nmiddle\nend\n").unwrap();
+        let before = repository
+            .git_output(["show", ":tracked.txt"])
+            .unwrap()
+            .stdout;
+
+        let error = repository
+            .apply_diff_hunk_patch_with_options(
+                "tracked.txt",
+                0,
+                false,
+                DiffOptions::default(),
+                &stale_patch,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("selected hunk changed"));
+        assert_eq!(
+            repository
+                .git_output(["show", ":tracked.txt"])
+                .unwrap()
+                .stdout,
+            before
+        );
     }
 
     #[test]
@@ -10116,6 +11844,87 @@ mod tests {
     }
 
     #[test]
+    fn amend_snapshot_lists_the_previous_commit_files_as_staged() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("base.txt"), "base\n").unwrap();
+        temp.git(["add", "base.txt"]);
+        temp.git(["commit", "-qm", "base"]);
+        fs::write(temp.path.join("base.txt"), "changed\n").unwrap();
+        fs::write(temp.path.join("new.txt"), "new\n").unwrap();
+        temp.git(["add", "base.txt", "new.txt"]);
+        temp.git(["commit", "-qm", "commit being amended"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let normal = repository.snapshot_for_gui().unwrap();
+        assert!(normal.statuses.is_empty());
+        let amend = repository.amend_snapshot_for_gui().unwrap();
+        assert_eq!(
+            amend
+                .statuses
+                .iter()
+                .map(|status| (
+                    status.path.clone(),
+                    status.index_status,
+                    status.worktree_status
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (PathBuf::from("base.txt"), 'M', ' '),
+                (PathBuf::from("new.txt"), 'A', ' '),
+            ]
+        );
+        assert!(
+            repository
+                .amend_diff_with_encoding(Path::new("base.txt"), DiffOptions::default(), None,)
+                .unwrap()
+                .contains("-base")
+        );
+        let metadata = repository.last_commit_metadata().unwrap().unwrap();
+        assert_eq!(
+            metadata.author,
+            "Rust Git GUI Test <rust-git-gui@example.invalid>"
+        );
+        assert_eq!(metadata.parent_count, 1);
+        let timezone = metadata.author_date.split_whitespace().last().unwrap();
+        assert_eq!(timezone.len(), 5);
+        assert!(matches!(timezone.as_bytes()[0], b'+' | b'-'));
+        assert!(timezone.as_bytes()[1..].iter().all(u8::is_ascii_digit));
+    }
+
+    #[test]
+    fn amend_snapshot_supports_the_initial_commit() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        fs::write(temp.path.join("initial.txt"), "first\n").unwrap();
+        temp.git(["add", "initial.txt"]);
+        temp.git(["commit", "-qm", "initial"]);
+
+        let repository = Repository::open(&temp.path).unwrap();
+        let metadata = repository.last_commit_metadata().unwrap().unwrap();
+        assert_eq!(metadata.parent_count, 0);
+        let amend = repository.amend_snapshot_for_gui().unwrap();
+        assert_eq!(
+            amend
+                .statuses
+                .iter()
+                .map(|status| (
+                    status.path.clone(),
+                    status.index_status,
+                    status.worktree_status
+                ))
+                .collect::<Vec<_>>(),
+            [(PathBuf::from("initial.txt"), 'A', ' ')]
+        );
+        let diff = repository
+            .amend_diff_with_encoding(Path::new("initial.txt"), DiffOptions::default(), None)
+            .unwrap();
+        assert!(diff.contains("+first"));
+    }
+
+    #[test]
     fn switches_local_branches_and_preserves_conflicting_worktree_edits() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -10273,6 +12082,23 @@ mod tests {
         );
         assert!(repository.head_label().unwrap().starts_with("HEAD ("));
         temp.git(["switch", &current_branch]);
+        assert_eq!(
+            repository
+                .checkout_remote_tracking_branch_as_local(remote_branch)
+                .unwrap(),
+            "feature/remote"
+        );
+        assert_eq!(repository.head_label().unwrap(), "feature/remote");
+        assert_eq!(
+            repository
+                .snapshot_for_gui()
+                .unwrap()
+                .upstream
+                .expect("tracking upstream")
+                .name,
+            "origin/feature/remote"
+        );
+        temp.git(["switch", &current_branch]);
         repository
             .checkout_revision_detached("refs/remotes/origin/feature/remote~0")
             .unwrap();
@@ -10325,6 +12151,34 @@ mod tests {
     }
 
     #[test]
+    fn branches_and_remote_tracking_are_batched_without_head_aliases() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "initial"]);
+        temp.git(["branch", "topic"]);
+        let commit = String::from_utf8(
+            background_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&temp.path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        temp.git(["update-ref", "refs/remotes/origin/main", commit.trim()]);
+        temp.git([
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let (branches, remote_branches) = repository.branches_and_remote_tracking().unwrap();
+        assert!(branches.contains(&"topic".to_owned()));
+        assert_eq!(remote_branches, ["refs/remotes/origin/main"]);
+    }
+
+    #[test]
     fn gui_rescan_honors_trust_modification_time_setting() {
         let temp = TempRepository::new();
         temp.git(["init", "-q"]);
@@ -10356,6 +12210,8 @@ mod tests {
 
         let updated = GuiBehaviorOptions {
             prune_during_fetch: true,
+            match_tracking_branch: true,
+            restore_tabs: false,
             trust_modification_time: true,
             warn_detached_commit: false,
             diff_context_lines: 17,
@@ -10594,6 +12450,14 @@ mod tests {
         assert_eq!(repository.tab_size().unwrap(), 4);
         temp.git(["config", "gui.tabsize", "0"]);
         assert!(repository.tab_size().is_err());
+    }
+
+    #[test]
+    fn git_diagnostic_preserves_non_utf8_bytes_in_error_text() {
+        let text = git_diagnostic(b"fatal: bad \xff token\n");
+        assert!(text.contains("fatal: bad"));
+        assert!(text.contains("ff"));
+        assert!(text.contains("[diagnostic bytes:"));
     }
 
     #[test]
@@ -11044,6 +12908,31 @@ mod tests {
                 .is_err()
         );
         assert!(repository.tags().unwrap().is_empty());
+    }
+
+    #[test]
+    fn signed_commit_failure_never_falls_back_to_unsigned_commit() {
+        let temp = TempRepository::new();
+        temp.git(["init", "-q"]);
+        temp.configure_identity();
+        temp.git(["commit", "--allow-empty", "-qm", "initial"]);
+        let repository = Repository::open(&temp.path).unwrap();
+        let initial_head = repository.recent_commits(1).unwrap()[0].hash.clone();
+        fs::write(temp.path.join("signed.txt"), "signed contents\n").unwrap();
+        temp.git(["add", "signed.txt"]);
+        temp.git(["config", "commit.gpgsign", "true"]);
+        temp.git(["config", "gpg.format", "openpgp"]);
+        temp.git(["config", "user.signingkey", "test-signing-key"]);
+        temp.git([
+            "config",
+            "gpg.program",
+            temp.path.join("missing-gpg-program").to_str().unwrap(),
+        ]);
+
+        let error = repository.commit("must be signed", false).unwrap_err();
+        assert!(error.to_string().contains("commit changes"));
+        assert_eq!(repository.recent_commits(1).unwrap()[0].hash, initial_head);
+        assert_eq!(repository.status().unwrap().len(), 1);
     }
 
     #[test]
