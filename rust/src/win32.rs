@@ -905,6 +905,14 @@ struct NmTooltipDispInfoW {
 }
 
 #[repr(C)]
+struct TrackMouseEvent {
+    size: u32,
+    flags: u32,
+    track: Handle,
+    hover_time: u32,
+}
+
+#[repr(C)]
 struct BrowseInfoW {
     owner: Handle,
     pidl_root: Handle,
@@ -1156,6 +1164,8 @@ struct App {
     history_label: Handle,
     history_list: Handle,
     diff_view: Handle,
+    diff_tooltip: Handle,
+    diff_tooltip_line: Option<isize>,
     status_text: Handle,
     commit_message: Handle,
     commit_message_columns: u8,
@@ -3059,6 +3069,7 @@ unsafe extern "system" {
     fn GetCursorPos(point: *mut Point) -> i32;
     fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
+    fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -3287,6 +3298,8 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         history_label: null_mut(),
         history_list: null_mut(),
         diff_view: null_mut(),
+        diff_tooltip: null_mut(),
+        diff_tooltip_line: None,
         status_text: null_mut(),
         commit_message: null_mut(),
         commit_message_columns: 75,
@@ -6755,6 +6768,17 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_CTLCOLORSTATIC => {
+            if (unsafe { &*app })
+                .try_borrow()
+                .is_ok_and(|state| lparam as Handle == state.diff_tooltip)
+            {
+                let dc = wparam as Handle;
+                unsafe {
+                    SetBkMode(dc, 1);
+                    SetTextColor(dc, GetSysColor(23));
+                }
+                return unsafe { GetSysColorBrush(24) as isize };
+            }
             if lparam as Handle == unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_PATH)) } {
                 let dc = wparam as Handle;
                 unsafe {
@@ -7625,6 +7649,22 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             0,
         );
     }
+    app.diff_tooltip = unsafe {
+        CreateWindowExW(
+            0x0000_0088,
+            wide("STATIC").as_ptr(),
+            wide("").as_ptr(),
+            0x8000_0000 | WS_BORDER,
+            0,
+            0,
+            1,
+            1,
+            window,
+            null_mut(),
+            instance,
+            null_mut(),
+        )
+    };
     debug_assert!(!gutter.is_null());
     let map = unsafe {
         create_control(
@@ -8001,6 +8041,131 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
     }
 }
 
+fn diff_hunk_range(value: &str, prefix: char) -> Option<(usize, usize)> {
+    let range = value.strip_prefix(prefix)?;
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
+}
+
+fn diff_hunk_range_description(start: usize, count: usize) -> String {
+    if count == 0 {
+        format!("no lines at position {start}")
+    } else if count == 1 {
+        format!("line {start}")
+    } else {
+        format!("lines {start} through {}", start + count - 1)
+    }
+}
+
+fn diff_hunk_tooltip(header: &str) -> Option<String> {
+    let (ranges, context) = header.strip_prefix("@@ ")?.split_once(" @@")?;
+    let mut ranges = ranges.split_whitespace();
+    let old = diff_hunk_range(ranges.next()?, '-')?;
+    let new = diff_hunk_range(ranges.next()?, '+')?;
+    if ranges.next().is_some() {
+        return None;
+    }
+    let mut tooltip = format!(
+        "Original file: {}.\nUpdated file: {}.",
+        diff_hunk_range_description(old.0, old.1),
+        diff_hunk_range_description(new.0, new.1)
+    );
+    if !context.trim().is_empty() {
+        tooltip.push_str(&format!("\nContext: {}", context.trim()));
+    }
+    Some(tooltip)
+}
+
+unsafe fn hide_diff_hunk_tooltip(app: &mut App) {
+    let Some(_) = app.diff_tooltip_line.take() else {
+        return;
+    };
+    if !app.diff_tooltip.is_null() {
+        unsafe { ShowWindow(app.diff_tooltip, 0) };
+    }
+}
+
+unsafe fn show_diff_hunk_tooltip(app: &mut App, client: Point, line: isize, header: &str) {
+    let Some(text) = diff_hunk_tooltip(header) else {
+        unsafe { hide_diff_hunk_tooltip(app) };
+        return;
+    };
+    if app.diff_tooltip.is_null() {
+        return;
+    }
+    if app.diff_tooltip_line != Some(line) {
+        set_text(app.diff_tooltip, &text);
+        app.diff_tooltip_line = Some(line);
+    }
+    let mut position = client;
+    unsafe { ClientToScreen(app.diff_view, &mut position) };
+    let width = 380;
+    let height = if text.contains("\nContext:") { 64 } else { 50 };
+    let x = position.x + 14;
+    let y = position.y + 18;
+    unsafe {
+        SetWindowPos(
+            app.diff_tooltip,
+            (-1isize) as Handle,
+            x,
+            y,
+            width,
+            height,
+            0x0050,
+        );
+        InvalidateRect(app.diff_tooltip, null(), 1);
+        UpdateWindow(app.diff_tooltip);
+    }
+}
+
+unsafe fn diff_hunk_tooltip_at_mouse(app: &mut App, lparam: isize) {
+    const EM_CHARFROMPOS: u32 = 0x00d7;
+    const EM_GETLINE: u32 = 0x00c4;
+    const EM_LINEFROMCHAR: u32 = 0x00c9;
+    const TME_LEAVE: u32 = 0x0000_0002;
+    let point = Point {
+        x: lparam as u16 as i16 as i32,
+        y: ((lparam as u64 >> 16) as u16 as i16) as i32,
+    };
+    let mut tracking = TrackMouseEvent {
+        size: std::mem::size_of::<TrackMouseEvent>() as u32,
+        flags: TME_LEAVE,
+        track: app.diff_view,
+        hover_time: 0,
+    };
+    unsafe { TrackMouseEvent(&mut tracking) };
+    let position = unsafe {
+        SendMessageW(
+            app.diff_view,
+            EM_CHARFROMPOS,
+            0,
+            &point as *const Point as isize,
+        )
+    };
+    if position < 0 {
+        unsafe { hide_diff_hunk_tooltip(app) };
+        return;
+    }
+    let line = unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, position as usize, 0) };
+    let mut buffer = vec![0u16; 1024];
+    buffer[0] = buffer.len() as u16;
+    let length = unsafe {
+        SendMessageW(
+            app.diff_view,
+            EM_GETLINE,
+            line.max(0) as usize,
+            buffer.as_mut_ptr() as isize,
+        )
+    }
+    .max(0) as usize;
+    let header = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
+    if header.starts_with("@@ ") {
+        unsafe { show_diff_hunk_tooltip(app, point, line, &header) };
+    } else {
+        unsafe { hide_diff_hunk_tooltip(app) };
+    }
+}
+
 unsafe extern "system" fn diff_view_subclass_proc(
     window: Handle,
     message: u32,
@@ -8012,9 +8177,31 @@ unsafe extern "system" fn diff_view_subclass_proc(
     let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
     let parent = unsafe { GetParent(window) };
     match message {
-        WM_SETTEXT => unsafe {
-            PostMessageW(parent, WM_APP_GUTTER, DIFF_GUTTER_TEXT_CHANGED, 0);
-        },
+        WM_SETTEXT => {
+            let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+            if !app.is_null()
+                && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            {
+                unsafe { hide_diff_hunk_tooltip(&mut state) };
+            }
+            unsafe { PostMessageW(parent, WM_APP_GUTTER, DIFF_GUTTER_TEXT_CHANGED, 0) };
+        }
+        WM_MOUSEMOVE => {
+            let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+            if !app.is_null()
+                && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            {
+                unsafe { diff_hunk_tooltip_at_mouse(&mut state, lparam) };
+            }
+        }
+        0x02a3 => {
+            let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+            if !app.is_null()
+                && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            {
+                unsafe { hide_diff_hunk_tooltip(&mut state) };
+            }
+        }
         // Every scroll repaints the diff, so repainting the gutter here tracks it exactly.
         WM_PAINT => unsafe {
             InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_GUTTER)), null(), 0);
@@ -20552,6 +20739,26 @@ mod tests {
             ]
         );
         assert_eq!(diff_change_positions("one\n@@ a\nx\n@@ b\ny\n"), vec![1, 3]);
+    }
+
+    #[test]
+    fn diff_hunk_tooltip_explains_old_and_new_ranges() {
+        assert_eq!(
+            diff_hunk_tooltip("@@ -0,0 +1,50 @@"),
+            Some(
+                "Original file: no lines at position 0.\nUpdated file: lines 1 through 50."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            diff_hunk_tooltip("@@ -10,3 +20 @@ configure"),
+            Some(
+                "Original file: lines 10 through 12.\nUpdated file: line 20.\nContext: configure"
+                    .to_owned()
+            )
+        );
+        assert!(diff_hunk_tooltip("ordinary text").is_none());
+        assert!(diff_hunk_tooltip("@@ malformed @@").is_none());
     }
 
     #[test]
