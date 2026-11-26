@@ -50,6 +50,7 @@ const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETREDRAW: u32 = 0x000b;
 const WM_CLOSE: u32 = 0x0010;
 const WM_DRAWITEM: u32 = 0x002b;
 const WM_COMMAND: u32 = 0x0111;
@@ -18754,6 +18755,24 @@ fn set_multiline_text(window: Handle, text: &str) {
     set_text(window, &normalize_multiline_text(text));
 }
 
+struct RedrawGuard<F: FnMut(bool)> {
+    set_redraw: F,
+}
+
+impl<F: FnMut(bool)> Drop for RedrawGuard<F> {
+    fn drop(&mut self) {
+        (self.set_redraw)(true);
+    }
+}
+
+fn with_redraw_suspended<T>(mut set_redraw: impl FnMut(bool), update: impl FnOnce() -> T) -> T {
+    set_redraw(false);
+    let guard = RedrawGuard { set_redraw };
+    let result = update();
+    drop(guard);
+    result
+}
+
 fn file_status_glyph(status: &FileStatus, staged: bool) -> char {
     if status.is_unmerged() {
         '!'
@@ -18957,33 +18976,51 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         unified_diff_render(&app.diff_source)
     };
     let text = normalize_multiline_text(&render.text);
-    set_text(app.diff_view, &text);
-    for (start, end, style) in render.formats {
-        if start == end {
-            continue;
-        }
-        let format = match style {
-            DiffLineStyle::Hunk => CharFormat2W::for_color(0x0099_2f6b, 0x00f2_dee8, true),
-            DiffLineStyle::Addition => CharFormat2W::for_color(0x0000_6400, 0x00e6_ffe6, false),
-            DiffLineStyle::Removal => CharFormat2W::for_color(0x0000_00b4, 0x00e6_e6_ff, false),
-        };
-        unsafe {
-            SendMessageW(app.diff_view, EM_SETSEL, start, end as isize);
-            SendMessageW(
-                app.diff_view,
-                EM_SETCHARFORMAT,
-                SCF_SELECTION,
-                &format as *const CharFormat2W as isize,
-            );
-        }
-    }
-    app.diff_display_lines = render.lines;
-    app.diff_gutter_lines = if app.diff_side_by_side {
-        vec![String::new(); app.diff_display_lines.len()]
-    } else {
-        diff_line_numbers(&text)
-    };
-    unsafe { SendMessageW(app.diff_view, EM_SETSEL, 0, 0) };
+    let diff_view = app.diff_view;
+    with_redraw_suspended(
+        |enabled| unsafe {
+            SendMessageW(diff_view, WM_SETREDRAW, usize::from(enabled), 0);
+            if enabled {
+                InvalidateRect(diff_view, null(), 1);
+                UpdateWindow(diff_view);
+            }
+        },
+        || {
+            set_text(app.diff_view, &text);
+            for (start, end, style) in render.formats {
+                if start == end {
+                    continue;
+                }
+                let format = match style {
+                    DiffLineStyle::Hunk => {
+                        CharFormat2W::for_color(0x0099_2f6b, 0x00f2_dee8, true)
+                    }
+                    DiffLineStyle::Addition => {
+                        CharFormat2W::for_color(0x0000_6400, 0x00e6_ffe6, false)
+                    }
+                    DiffLineStyle::Removal => {
+                        CharFormat2W::for_color(0x0000_00b4, 0x00e6_e6_ff, false)
+                    }
+                };
+                unsafe {
+                    SendMessageW(app.diff_view, EM_SETSEL, start, end as isize);
+                    SendMessageW(
+                        app.diff_view,
+                        EM_SETCHARFORMAT,
+                        SCF_SELECTION,
+                        &format as *const CharFormat2W as isize,
+                    );
+                }
+            }
+            app.diff_display_lines = render.lines;
+            app.diff_gutter_lines = if app.diff_side_by_side {
+                vec![String::new(); app.diff_display_lines.len()]
+            } else {
+                diff_line_numbers(&text)
+            };
+            unsafe { SendMessageW(app.diff_view, EM_SETSEL, 0, 0) };
+        },
+    );
     let parent = unsafe { GetParent(app.diff_view) };
     unsafe {
         InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_MAP)), null(), 1);
@@ -20442,6 +20479,33 @@ mod tests {
             colored_header_text_rect(ID_DIFF_HEADER_FILE, source),
             source
         );
+    }
+
+    #[test]
+    fn redraw_batches_restore_drawing_after_updates_and_panics() {
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let events = RefCell::new(Vec::new());
+        let value = with_redraw_suspended(
+            |enabled| events.borrow_mut().push(enabled),
+            || {
+                events.borrow_mut().push(false);
+                42
+            },
+        );
+        assert_eq!(value, 42);
+        assert_eq!(*events.borrow(), [false, false, true]);
+
+        events.borrow_mut().clear();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            with_redraw_suspended(
+                |enabled| events.borrow_mut().push(enabled),
+                || panic!("update failed"),
+            )
+        }));
+        assert!(panic.is_err());
+        assert_eq!(*events.borrow(), [false, true]);
     }
 
     #[test]
