@@ -98,7 +98,9 @@ const LB_SETITEMHEIGHT: u32 = 0x01a0;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETSELCOUNT: u32 = 0x0190;
+const LB_GETSEL: u32 = 0x0187;
 const LB_GETSELITEMS: u32 = 0x0191;
+const LB_SETSEL: u32 = 0x0185;
 const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -133,6 +135,7 @@ const ID_STAGED_LIST: u16 = 101;
 const ID_UNSTAGED_LABEL: u16 = 102;
 const ID_UNSTAGED_LIST: u16 = 103;
 const ID_DIFF: u16 = 104;
+const ID_VIRTUAL_DIFF: u16 = 417;
 const ID_REFRESH: u16 = 105;
 const ID_STAGE: u16 = 106;
 const ID_UNSTAGE: u16 = 107;
@@ -1164,6 +1167,9 @@ struct App {
     history_label: Handle,
     history_list: Handle,
     diff_view: Handle,
+    virtual_diff: Handle,
+    virtual_diff_active: bool,
+    virtual_diff_lines: Vec<VirtualDiffLine>,
     diff_tooltip: Handle,
     diff_tooltip_line: Option<isize>,
     status_text: Handle,
@@ -1186,7 +1192,9 @@ struct App {
     diff_uses_textconv: bool,
     diff_legacy_encoding: Option<&'static str>,
     diff_restore_position: Option<DiffViewPosition>,
+    virtual_diff_restore: Option<(usize, usize, Vec<usize>)>,
     diff_source: String,
+    full_diff_source: String,
     diff_display_lines: Vec<DiffDisplayLine>,
     diff_side_by_side: bool,
     /// Gutter label for each line of the diff view, rebuilt whenever its text changes.
@@ -2151,6 +2159,7 @@ unsafe fn worktree_prompt(
                     | WS_HSCROLL
                     | WS_TABSTOP
                     | LBS_NOTIFY
+                    | LBS_EXTENDEDSEL
                     | LBS_NOINTEGRALHEIGHT,
                 16,
                 48,
@@ -3298,6 +3307,9 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         history_label: null_mut(),
         history_list: null_mut(),
         diff_view: null_mut(),
+        virtual_diff: null_mut(),
+        virtual_diff_active: false,
+        virtual_diff_lines: Vec::new(),
         diff_tooltip: null_mut(),
         diff_tooltip_line: None,
         status_text: null_mut(),
@@ -3320,7 +3332,9 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         diff_uses_textconv: false,
         diff_legacy_encoding: None,
         diff_restore_position: None,
+        virtual_diff_restore: None,
         diff_source: String::new(),
+        full_diff_source: String::new(),
         diff_display_lines: Vec::new(),
         diff_side_by_side: saved_diff_side_by_side,
         diff_gutter_lines: Vec::new(),
@@ -3764,12 +3778,17 @@ fn navigated_list_index(current: isize, count: usize, up: bool) -> usize {
 
 unsafe fn prompt_diff_search(app: &mut App) {
     let parent = unsafe { GetParent(app.diff_view) };
+    app.window_focused = Some(true);
+    app.window_was_focused = false;
     let value =
         unsafe { named_value_prompt(parent, Vec::new(), "Find in Diff", "Search text", "Find") };
+    app.window_focused = Some(true);
+    app.window_was_focused = true;
     match value {
         Ok(Some((_, query))) if !query.trim().is_empty() => {
+            let is_new_query = !query.eq_ignore_ascii_case(&app.diff_search);
             app.diff_search = query;
-            unsafe { search_diff(app, false) };
+            unsafe { search_diff_with_current(app, false, !is_new_query) };
         }
         Ok(_) => {}
         Err(error) => set_text(app.status_text, &error.to_string()),
@@ -3777,8 +3796,44 @@ unsafe fn prompt_diff_search(app: &mut App) {
 }
 
 unsafe fn search_diff(app: &App, previous: bool) {
+    unsafe { search_diff_with_current(app, previous, true) };
+}
+
+unsafe fn search_diff_with_current(app: &App, previous: bool, skip_current: bool) {
     if app.diff_search.is_empty() {
         set_text(app.status_text, "Press Ctrl+F to search the diff.");
+        return;
+    }
+    if app.virtual_diff_active {
+        let matches = virtual_diff_search_matches(&app.virtual_diff_lines, &app.diff_search);
+        if matches.is_empty() {
+            set_text(app.status_text, "No diff matches found.");
+            return;
+        }
+        let current =
+            unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let index = if previous {
+            matches
+                .iter()
+                .rposition(|line| if skip_current { *line < current } else { *line <= current })
+                .unwrap_or(matches.len() - 1)
+        } else {
+            matches
+                .iter()
+                .position(|line| if skip_current { *line > current } else { *line >= current })
+                .unwrap_or(0)
+        };
+        let line = matches[index];
+        unsafe {
+            SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
+            SendMessageW(app.virtual_diff, LB_SETCURSEL, line, 0);
+            SendMessageW(app.virtual_diff, LB_SETSEL, 1, line as isize);
+            SendMessageW(app.virtual_diff, 0x0197, line.saturating_sub(2), 0);
+        }
+        set_text(
+            app.status_text,
+            &format!("Diff match {} of {}.", index + 1, matches.len()),
+        );
         return;
     }
     let text = get_text(app.diff_view).replace("\r\n", "\n");
@@ -3801,12 +3856,16 @@ unsafe fn search_diff(app: &App, previous: bool) {
     let index = if previous {
         matches
             .iter()
-            .rposition(|(offset, _)| *offset < caret_bytes)
+            .rposition(|(offset, _)| {
+                if skip_current { *offset < caret_bytes } else { *offset <= caret_bytes }
+            })
             .unwrap_or(matches.len() - 1)
     } else {
         matches
             .iter()
-            .position(|(offset, _)| *offset > caret_bytes)
+            .position(|(offset, _)| {
+                if skip_current { *offset > caret_bytes } else { *offset >= caret_bytes }
+            })
             .unwrap_or(0)
     };
     let (start, length) = matches[index];
@@ -3819,6 +3878,15 @@ unsafe fn search_diff(app: &App, previous: bool) {
         app.status_text,
         &format!("Diff match {} of {}.", index + 1, matches.len()),
     );
+}
+
+fn virtual_diff_search_matches(lines: &[VirtualDiffLine], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(line, value)| value.text.to_lowercase().contains(&query).then_some(line))
+        .collect()
 }
 
 unsafe fn toggle_diff_whole_file(app: &mut App) {
@@ -3837,8 +3905,8 @@ unsafe fn toggle_diff_whole_file(app: &mut App) {
 
 unsafe fn toggle_diff_side_by_side(app: &mut App) {
     app.diff_side_by_side = !app.diff_side_by_side;
-    if !app.diff_source.is_empty() {
-        let source = app.diff_source.clone();
+    if !app.full_diff_source.is_empty() {
+        let source = app.full_diff_source.clone();
         unsafe { set_diff_text(app, &source) };
     }
     persist_win32_session(app);
@@ -6141,9 +6209,10 @@ fn main_control_command_is_routed(id: u16, notification: u16) -> bool {
         | ID_DIFF_SEARCH_COMMAND
         | ID_PUSH_DIALOG => notification == BN_CLICKED,
         ID_BROWSE_FILES => notification == BN_CLICKED,
-        ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_HISTORY_LIST => {
+        ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_HISTORY_LIST | ID_VIRTUAL_DIFF => {
             notification == LBN_SELCHANGE
-                || (notification == LBN_DBLCLK && !matches!(id, ID_HISTORY_LIST))
+                || (notification == LBN_DBLCLK
+                    && !matches!(id, ID_HISTORY_LIST | ID_VIRTUAL_DIFF))
         }
         ID_BRANCH_LIST | ID_REMOTE_LIST | ID_TAG_LIST | ID_TOOL_LIST => {
             notification == CBN_SELCHANGE
@@ -6368,6 +6437,20 @@ unsafe extern "system" fn window_proc(
             };
             if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() {
                 unsafe { relayout(&mut state) };
+                if state.virtual_diff_active {
+                    let row_height = state
+                        .fonts
+                        .as_ref()
+                        .map_or(20, |fonts| virtual_diff_row_height(fonts.diff_line) as usize);
+                    unsafe {
+                        SendMessageW(
+                            state.virtual_diff,
+                            LB_SETITEMHEIGHT,
+                            0,
+                            row_height as isize,
+                        );
+                    }
+                }
             }
         }
         0x001a => unsafe {
@@ -6480,7 +6563,9 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
-            let kind = if control == unsafe { GetDlgItem(window, i32::from(ID_DIFF)) } {
+            let kind = if control == unsafe { GetDlgItem(window, i32::from(ID_DIFF)) }
+                || control == unsafe { GetDlgItem(window, i32::from(ID_VIRTUAL_DIFF)) }
+            {
                 Some(ContextMenuKind::Diff)
             } else if control == unsafe { GetDlgItem(window, i32::from(ID_STAGED_LIST)) }
                 || control == unsafe { GetDlgItem(window, i32::from(ID_UNSTAGED_LIST)) }
@@ -6500,7 +6585,9 @@ unsafe extern "system" fn window_proc(
                 let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                     return 0;
                 };
-                if matches!(kind, ContextMenuKind::File) {
+                if matches!(kind, ContextMenuKind::File)
+                    || control == state.virtual_diff
+                {
                     let mut client = point;
                     unsafe { ScreenToClient(control, &mut client) };
                     let packed = (client.x as u16 as usize) | ((client.y as u16 as usize) << 16);
@@ -6508,10 +6595,20 @@ unsafe extern "system" fn window_proc(
                         unsafe { SendMessageW(control, LB_ITEMFROMPOINT, packed, 0) } as isize;
                     let row = result as u32 & 0xffff;
                     if result >= 0 && (result as u32 & 0x1_0000) == 0 {
-                        let staged = control == state.staged_list;
                         unsafe {
-                            SendMessageW(control, LB_SETCURSEL, row as usize, 0);
-                            select_file(&mut state, staged);
+                            if control == state.virtual_diff
+                                && SendMessageW(control, LB_GETSEL, row as usize, 0) != 0
+                            {
+                                SendMessageW(control, LB_SETCURSEL, row as usize, 0);
+                            } else {
+                                SendMessageW(control, LB_SETSEL, 0, -1);
+                                SendMessageW(control, LB_SETCURSEL, row as usize, 0);
+                                SendMessageW(control, LB_SETSEL, 1, row as isize);
+                            }
+                        }
+                        if control != state.virtual_diff {
+                            let staged = control == state.staged_list;
+                            unsafe { select_file(&mut state, staged) };
                         }
                     }
                 }
@@ -6752,6 +6849,14 @@ unsafe extern "system" fn window_proc(
                 match draw.control_id as u16 {
                     ID_DIFF_GUTTER => unsafe { draw_diff_gutter(&state, draw) },
                     _ => unsafe { draw_file_list_item(&state, draw) },
+                }
+                return 1;
+            }
+            if draw.control_id as u16 == ID_VIRTUAL_DIFF {
+                if let Ok(state) = (unsafe { &*app }).try_borrow() {
+                    unsafe { draw_virtual_diff_item(&state, draw) };
+                } else {
+                    unsafe { request_deferred_repaint(window) };
                 }
                 return 1;
             }
@@ -7616,6 +7721,28 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             ID_DIFF,
         )
     };
+    app.virtual_diff = unsafe {
+        create_control(
+            window,
+            "LISTBOX",
+            "",
+            WS_CHILD
+                | WS_VSCROLL
+                | WS_HSCROLL
+                | WS_TABSTOP
+                | LBS_NOTIFY
+                | LBS_EXTENDEDSEL
+                | LBS_NOINTEGRALHEIGHT
+                | LBS_NODATA
+                | LBS_OWNERDRAWFIXED,
+            356,
+            288,
+            1320,
+            366,
+            instance,
+            ID_VIRTUAL_DIFF,
+        )
+    };
     unsafe { SendMessageW(app.diff_view, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024) };
     // Like Tk's `-wrap none`: one display line per diff line keeps the gutter aligned.
     const EM_SETTARGETDEVICE: u32 = 0x0448;
@@ -7646,6 +7773,12 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             gutter,
             Some(diff_gutter_subclass_proc),
             usize::from(ID_DIFF_GUTTER),
+            0,
+        );
+        SetWindowSubclass(
+            app.virtual_diff,
+            Some(virtual_diff_subclass_proc),
+            usize::from(ID_VIRTUAL_DIFF),
             0,
         );
     }
@@ -8225,6 +8358,21 @@ unsafe extern "system" fn diff_gutter_subclass_proc(
         if !diff.is_null() {
             return unsafe { SendMessageW(diff, message, wparam, lparam) };
         }
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn virtual_diff_subclass_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    _reference_data: usize,
+) -> isize {
+    const WM_GETOBJECT: u32 = 0x003d;
+    if message == WM_GETOBJECT {
+        return 0;
     }
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
@@ -9824,11 +9972,49 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
     unsafe {
         ShowWindow(
             control_by_id(app, ID_DIFF_MAP),
-            if app.diff_options.whole_file {
+            if app.diff_options.whole_file && !app.virtual_diff_active {
                 SW_SHOW
             } else {
                 0
             },
+        );
+    }
+    unsafe {
+        let parent = GetParent(app.diff_view);
+        let virtual_rect = if app.virtual_diff_active {
+            let mut gutter = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut diff = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(control_by_id(app, ID_DIFF_GUTTER), &mut gutter);
+            GetWindowRect(app.diff_view, &mut diff);
+            let mut top_left = Point { x: gutter.left, y: gutter.top };
+            ScreenToClient(parent, &mut top_left);
+            Some(LayoutRect {
+                x: top_left.x,
+                y: top_left.y,
+                width: (diff.right - gutter.left).max(1),
+                height: (diff.bottom - gutter.top).max(1),
+            })
+        } else {
+            None
+        };
+        if let Some(rect) = virtual_rect {
+            MoveWindow(
+                app.virtual_diff,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                1,
+            );
+        }
+        ShowWindow(app.diff_view, if app.virtual_diff_active { 0 } else { SW_SHOW });
+        ShowWindow(
+            control_by_id(app, ID_DIFF_GUTTER),
+            if app.virtual_diff_active { 0 } else { SW_SHOW },
+        );
+        ShowWindow(
+            app.virtual_diff,
+            if app.virtual_diff_active { SW_SHOW } else { 0 },
         );
     }
     unsafe {
@@ -10732,6 +10918,12 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             ID_COPY_PATH | ID_COPY_UNIX_PATH => unsafe {
                 copy_selected_file_path(app, id == ID_COPY_UNIX_PATH)
             },
+            ID_EDIT_COPY if app.virtual_diff_active => unsafe {
+                copy_virtual_diff_selection(app)
+            },
+            ID_EDIT_SELECT_ALL if app.virtual_diff_active => unsafe {
+                SendMessageW(app.virtual_diff, LB_SETSEL, 1, -1);
+            },
             ID_EDIT_COPY | ID_EDIT_SELECT_ALL => unsafe { edit_control(app.diff_view, id) },
             ID_COPY_DIFF_ALL => unsafe { copy_diff_all(app) },
             ID_ENCODING_DEFAULT
@@ -11011,6 +11203,27 @@ unsafe fn edit_focused_control(id: u16) {
     if focus.is_null() {
         return;
     }
+    if focus == unsafe {
+        GetDlgItem(
+            GetParent(focus),
+            i32::from(ID_VIRTUAL_DIFF),
+        )
+    } {
+        let parent = unsafe { GetParent(focus) };
+        let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+        if !app.is_null()
+            && let Ok(state) = (unsafe { &*app }).try_borrow()
+        {
+            match id {
+                ID_EDIT_COPY => unsafe { copy_virtual_diff_selection(&state) },
+                ID_EDIT_SELECT_ALL => unsafe {
+                    SendMessageW(state.virtual_diff, LB_SETSEL, 1, -1);
+                },
+                _ => return,
+            }
+            return;
+        }
+    }
     let (message, wparam, lparam) = match id {
         ID_EDIT_UNDO => (EM_UNDO, 0, 0),
         ID_EDIT_REDO => (EM_REDO, 0, 0),
@@ -11044,6 +11257,18 @@ unsafe fn edit_control(window: Handle, id: u16) {
 }
 
 unsafe fn copy_diff_all(app: &App) {
+    if app.virtual_diff_active {
+        let text = app
+            .virtual_diff_lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Err(error) = unsafe { copy_unicode_text(GetParent(app.staged_list), &text) } {
+            set_text(app.status_text, &error.to_string());
+        }
+        return;
+    }
     const WM_COPY: u32 = 0x0301;
     const EM_GETSEL: u32 = 0x00b0;
     const EM_SETSEL: u32 = 0x00b1;
@@ -11060,6 +11285,30 @@ unsafe fn copy_diff_all(app: &App) {
         SendMessageW(app.diff_view, EM_SETSEL, 0, -1);
         SendMessageW(app.diff_view, WM_COPY, 0, 0);
         SendMessageW(app.diff_view, EM_SETSEL, start as usize, end as isize);
+    }
+
+}
+
+unsafe fn copy_virtual_diff_selection(app: &App) {
+    let count = unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+    let mut rows = vec![0i32; count.max(1)];
+    let copied = unsafe {
+        SendMessageW(
+            app.virtual_diff,
+            LB_GETSELITEMS,
+            count,
+            rows.as_mut_ptr() as isize,
+        )
+    }
+    .max(0) as usize;
+    let text = rows[..copied.min(count)]
+        .iter()
+        .filter_map(|row| app.virtual_diff_lines.get(*row as usize))
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Err(error) = unsafe { copy_unicode_text(GetParent(app.staged_list), &text) } {
+        set_text(app.status_text, &error.to_string());
     }
 }
 
@@ -11146,7 +11395,10 @@ unsafe fn apply_app_fonts(app: &mut App) -> Option<String> {
     };
     let window = unsafe { GetParent(app.staged_list) };
     let handles = unsafe { GuiFontHandles::new(window, &fonts.0, &fonts.1) };
-    handles.apply_to_window(window, &[app.diff_view, app.commit_message]);
+    handles.apply_to_window(
+        window,
+        &[app.diff_view, app.virtual_diff, app.commit_message],
+    );
     CURRENT_UI_FONT.set(handles.ui as usize);
     // Replacing the old handles frees them only after every control uses the new fonts.
     app.fonts = Some(handles);
@@ -11185,6 +11437,7 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         },
         (ID_TOGGLE_SUBMODULE, BN_CLICKED) => unsafe { toggle_selected_submodule(app) },
         (ID_HISTORY_LIST, LBN_SELCHANGE) => unsafe { select_commit(app) },
+        (ID_VIRTUAL_DIFF, LBN_SELCHANGE) => unsafe { update_actions(app) },
         (ID_TAB_CONTROLS, BN_CLICKED) => unsafe { show_tab_controls_menu(app) },
         (ID_EXPAND_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, true) },
         (ID_COLLAPSE_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, false) },
@@ -11587,7 +11840,6 @@ unsafe fn push_prompt(
                 PUSH_BRANCH_LIST,
             )
         };
-        const LB_SETSEL: u32 = 0x0185;
         for (index, branch) in state.branches.iter().enumerate() {
             let label = wide(branch);
             unsafe {
@@ -15828,7 +16080,38 @@ fn apply_refresh_data_to_repository(
 unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: RefreshData) {
     let (_, staged_label, unstaged_label) = main_window_labels();
     let previous_selection = app.selected_file.clone();
-    let previous_diff_position = unsafe { diff_view_position(app.diff_view) };
+    let previous_virtual = if app.virtual_diff_restore.is_some() {
+        app.virtual_diff_restore.take()
+    } else if app.virtual_diff_active {
+        let count =
+            unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+        let mut rows = vec![0i32; count];
+        let selected_count = unsafe {
+            SendMessageW(
+                app.virtual_diff,
+                LB_GETSELITEMS,
+                count,
+                rows.as_mut_ptr() as isize,
+            )
+        }
+        .max(0) as usize;
+        rows.truncate(selected_count);
+        let current = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        Some((
+            unsafe { SendMessageW(app.virtual_diff, 0x018e, 0, 0) }.max(0) as usize,
+            current,
+            rows.into_iter().map(|row| row.max(0) as usize).collect(),
+        ))
+    } else {
+        None
+    };
+    let previous_diff_position = if app.diff_restore_position.is_some() {
+        app.diff_restore_position.take()
+    } else {
+        (!app.virtual_diff_active)
+            .then(|| unsafe { diff_view_position(app.diff_view) })
+            .flatten()
+    };
     let RefreshData {
         snapshot,
         branches,
@@ -16077,6 +16360,7 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
                 }
                 app.selected_file = Some(previous);
                 app.diff_restore_position = previous_diff_position;
+                app.virtual_diff_restore = previous_virtual;
                 unsafe { show_selected_diff(app) };
                 unsafe { update_actions(app) };
             }
@@ -16969,14 +17253,19 @@ unsafe fn select_file(app: &mut App, staged: bool) {
             })
     };
     app.diff_restore_position = None;
+    app.virtual_diff_restore = None;
     app.selected_file = selection;
     unsafe { update_actions(app) };
     if nested {
+        app.diff_generation = app.diff_generation.wrapping_add(1);
+        app.diff_receiver = None;
+        app.diff_restore_position = None;
+        app.virtual_diff_restore = None;
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_STATUS) }, "");
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_FILE) }, "");
         set_text(unsafe { control_by_id(app, ID_DIFF_HEADER_PATH) }, "");
-        set_text(
-            app.diff_view,
+        set_diff_message(
+            app,
             "Nested submodule rows are read-only; select the parent submodule to inspect it.",
         );
         return;
@@ -17376,7 +17665,7 @@ unsafe fn change_index_hunk(app: &mut App) {
             return;
         }
     };
-    let expected_patch = match diff_hunk_patch(&app.diff_source, hunk_index) {
+    let expected_patch = match diff_hunk_patch(&app.full_diff_source, hunk_index) {
         Ok(patch) => patch,
         Err(error) => {
             set_text(app.status_text, &error.to_string());
@@ -17448,7 +17737,7 @@ unsafe fn revert_hunk(app: &mut App) {
         set_text(app.status_text, "Place the caret inside a diff hunk.");
         return;
     };
-    let expected_patch = match diff_hunk_patch(&app.diff_source, hunk_index) {
+    let expected_patch = match diff_hunk_patch(&app.full_diff_source, hunk_index) {
         Ok(patch) => patch,
         Err(error) => {
             set_text(app.status_text, &error.to_string());
@@ -17509,6 +17798,12 @@ unsafe fn undo_revert(app: &mut App) {
 }
 
 unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
+    if app.virtual_diff_active {
+        let row = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }
+            .max(0) as usize;
+        let source_line = app.virtual_diff_lines.get(row)?.source_line;
+        return diff_position_at_source_line(&app.diff_source, source_line);
+    }
     let mut start = 0u32;
     let mut end = 0u32;
     unsafe {
@@ -17533,6 +17828,28 @@ unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
 }
 
 unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
+    if app.virtual_diff_active {
+        let count =
+            unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+        let mut rows = vec![0i32; count.max(1)];
+        let copied = unsafe {
+            SendMessageW(
+                app.virtual_diff,
+                LB_GETSELITEMS,
+                count,
+                rows.as_mut_ptr() as isize,
+            )
+        }
+        .max(0) as usize;
+        let changes = rows[..copied.min(count)]
+            .iter()
+            .filter_map(|row| {
+                let source_line = app.virtual_diff_lines.get(*row as usize)?.source_line;
+                diff_change_at_source_line(&app.diff_source, source_line)
+            })
+            .collect::<Vec<_>>();
+        return (!changes.is_empty()).then_some(changes);
+    }
     let mut start = 0u32;
     let mut end = 0u32;
     unsafe {
@@ -17584,9 +17901,56 @@ unsafe fn rich_edit_position_to_crlf(control: Handle, position: usize) -> usize 
     position + line
 }
 
+#[cfg(test)]
+fn virtual_diff_selected_source_lines(
+    lines: &[VirtualDiffLine],
+    rows: &[i32],
+) -> Vec<usize> {
+    rows.iter()
+        .filter_map(|row| lines.get(*row as usize))
+        .map(|line| line.source_line)
+        .collect()
+}
+
 unsafe fn navigate_diff_change(app: &App, next: bool) {
     const EM_LINEFROMCHAR: u32 = 0x00c9;
     const EM_LINEINDEX: u32 = 0x00bb;
+    if app.virtual_diff_active {
+        let current =
+            unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let changes = app
+            .virtual_diff_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                matches!(line.style, Some(DiffLineStyle::Addition | DiffLineStyle::Removal))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let target = if next {
+            changes
+                .iter()
+                .copied()
+                .find(|index| *index > current)
+                .or_else(|| changes.first().copied())
+        } else {
+            changes
+                .iter()
+                .copied()
+                .rev()
+                .find(|index| *index < current)
+                .or_else(|| changes.last().copied())
+        };
+        if let Some(target) = target {
+            unsafe {
+                SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
+                SendMessageW(app.virtual_diff, LB_SETCURSEL, target, 0);
+                SendMessageW(app.virtual_diff, LB_SETSEL, 1, target as isize);
+                SendMessageW(app.virtual_diff, 0x0197, target.saturating_sub(2), 0);
+            }
+        }
+        return;
+    }
     let text = get_text(app.diff_view);
     let mut caret = 0i32;
     unsafe { SendMessageW(app.diff_view, EM_GETSEL, &mut caret as *mut i32 as usize, 0) };
@@ -17703,6 +18067,13 @@ struct DiffDisplayLine {
     new_source_line: Option<usize>,
 }
 
+struct VirtualDiffLine {
+    text: String,
+    gutter: String,
+    style: Option<DiffLineStyle>,
+    source_line: usize,
+}
+
 struct DiffRender {
     text: String,
     formats: Vec<(usize, usize, DiffLineStyle)>,
@@ -17769,15 +18140,21 @@ fn flush_side_by_side_change_block(
     left_width: usize,
 ) {
     let mut used_additions = vec![false; additions.len()];
-    for removal in removals.drain(..) {
-        let pair = additions
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !used_additions[*index])
-            .map(|(index, addition)| (index, diff_line_similarity(&removal.1, &addition.1)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .filter(|(_, score)| *score >= 0.2);
-        if let Some((index, _)) = pair {
+    let large = removals.len() > 256 || additions.len() > 256;
+    for (removal_index, removal) in removals.drain(..).enumerate() {
+        let pair = if large {
+            (removal_index < additions.len()).then_some(removal_index)
+        } else {
+            additions
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !used_additions[*index])
+                .map(|(index, addition)| (index, diff_line_similarity(&removal.1, &addition.1)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, score)| *score >= 0.2)
+                .map(|(index, _)| index)
+        };
+        if let Some(index) = pair {
             used_additions[index] = true;
             push_side_by_side_row(
                 render,
@@ -18371,7 +18748,9 @@ unsafe fn show_selected_diff(app: &mut App) {
     app.diff_is_binary = false;
     app.diff_uses_textconv = false;
     app.diff_legacy_encoding = None;
+    let restore = app.virtual_diff_restore.take();
     set_diff_message(app, "Loading diff...");
+    app.virtual_diff_restore = restore;
     unsafe { update_actions(app) };
 }
 
@@ -18865,6 +19244,75 @@ unsafe fn draw_colored_header(draw: &DrawItemStruct) {
     }
 }
 
+unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
+    const ODS_SELECTED: u32 = 0x0001;
+    const TRANSPARENT: i32 = 1;
+    let Some(line) = app.virtual_diff_lines.get(draw.item_id as usize) else {
+        return;
+    };
+    let selected = draw.item_state & ODS_SELECTED != 0;
+    let background = if selected {
+        file_list_selection_colors(unsafe { GetFocus() } == draw.item_window).0
+    } else {
+        match line.style {
+            Some(DiffLineStyle::Hunk) => 0x00f2_dee8,
+            Some(DiffLineStyle::Addition) => 0x00e6_ffe6,
+            Some(DiffLineStyle::Removal) => 0x00e6_e6_ff,
+            None => 0x00ff_ffff,
+        }
+    };
+    let brush = unsafe { CreateSolidBrush(background) };
+    unsafe { FillRect(draw.dc, &draw.item_rect, brush) };
+    if !brush.is_null() {
+        unsafe { DeleteObject(brush) };
+    }
+    let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
+    let previous = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(draw.dc, font) }
+    };
+    let foreground = if selected {
+        file_list_selection_colors(unsafe { GetFocus() } == draw.item_window).1
+    } else {
+        match line.style {
+            Some(DiffLineStyle::Hunk) => 0x0099_2f6b,
+            Some(DiffLineStyle::Addition) => 0x0000_6400,
+            Some(DiffLineStyle::Removal) => 0x0000_00b4,
+            None => 0x0000_0000,
+        }
+    };
+    unsafe {
+        SetBkMode(draw.dc, TRANSPARENT);
+        SetTextColor(draw.dc, 0x0088_8888);
+    }
+    let gutter = wide(&line.gutter);
+    unsafe {
+        TextOutW(
+            draw.dc,
+            draw.item_rect.left + 5,
+            draw.item_rect.top,
+            gutter.as_ptr(),
+            gutter.len().saturating_sub(1) as i32,
+        );
+        SetTextColor(draw.dc, foreground);
+    }
+    let text = wide(&line.text);
+    unsafe {
+        TextOutW(
+            draw.dc,
+            draw.item_rect.left
+                + virtual_diff_gutter_width(GetDpiForWindow(draw.item_window)),
+            draw.item_rect.top,
+            text.as_ptr(),
+            text.len().saturating_sub(1) as i32,
+        );
+    }
+    if !previous.is_null() {
+        unsafe { SelectObject(draw.dc, previous) };
+    }
+}
+
 unsafe fn draw_diff_header_button(draw: &DrawItemStruct) {
     const ODS_SELECTED: u32 = 0x0001;
     const ODS_DISABLED: u32 = 0x0004;
@@ -19072,15 +19520,21 @@ fn unified_diff_render(text: &str) -> DiffRender {
                          removals: &mut Vec<(usize, &str)>,
                          additions: &mut Vec<(usize, &str)>| {
         let mut used = vec![false; additions.len()];
-        for (left_offset, left) in removals.drain(..) {
-            let pair = additions
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .map(|(index, (_, right))| (index, diff_line_similarity(left, right)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .filter(|(_, score)| *score >= 0.2);
-            if let Some((index, _)) = pair {
+        let large = removals.len() > 256 || additions.len() > 256;
+        for (removal_index, (left_offset, left)) in removals.drain(..).enumerate() {
+            let pair = if large {
+                (removal_index < additions.len()).then_some(removal_index)
+            } else {
+                additions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !used[*index])
+                    .map(|(index, (_, right))| (index, diff_line_similarity(left, right)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|(_, score)| *score >= 0.2)
+                    .map(|(index, _)| index)
+            };
+            if let Some(index) = pair {
                 let (right_offset, right) = additions[index];
                 let (left_range, right_range) = inline_changed_ranges(left, right);
                 used[index] = true;
@@ -19150,12 +19604,154 @@ fn unified_diff_render(text: &str) -> DiffRender {
 
 fn set_diff_message(app: &mut App, text: &str) {
     app.diff_source.clear();
+    app.full_diff_source.clear();
+    app.virtual_diff_restore = None;
     app.diff_display_lines.clear();
     app.diff_gutter_lines.clear();
+    app.virtual_diff_active = false;
+    app.virtual_diff_lines.clear();
+    unsafe {
+        SendMessageW(app.virtual_diff, LB_SETCOUNT, 0, 0);
+        ShowWindow(app.virtual_diff, 0);
+        ShowWindow(app.diff_view, SW_SHOW);
+        ShowWindow(control_by_id(app, ID_DIFF_GUTTER), SW_SHOW);
+    }
     set_text(app.diff_view, text);
 }
 
+fn should_use_virtual_diff(side_by_side: bool, text_len: usize) -> bool {
+    !side_by_side && text_len > 256 * 1024
+}
+
+fn virtual_diff_row_height(diff_line_height: i32) -> i32 {
+    diff_line_height.max(18)
+}
+
+fn virtual_diff_gutter_width(dpi: u32) -> i32 {
+    dpi_scale(105, dpi)
+}
+
+unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
+    app.full_diff_source = source.to_owned();
+    app.diff_source = source.to_owned();
+    let display = diff_display_text(source);
+    let source_line_offset = source
+        .lines()
+        .position(|line| line.starts_with("@@ "))
+        .unwrap_or(0);
+    let gutters = diff_line_numbers(&display);
+    app.virtual_diff_lines = display
+        .lines()
+        .enumerate()
+        .map(|(index, text)| {
+            let style = if text.starts_with("@@ ") {
+                Some(DiffLineStyle::Hunk)
+            } else if text.starts_with('+') && !text.starts_with("+++ ") {
+                Some(DiffLineStyle::Addition)
+            } else if text.starts_with('-') && !text.starts_with("--- ") {
+                Some(DiffLineStyle::Removal)
+            } else {
+                None
+            };
+            VirtualDiffLine {
+                text: text.to_owned(),
+                gutter: gutters.get(index).cloned().unwrap_or_default(),
+                style,
+                source_line: source_line_offset + index,
+            }
+        })
+        .collect();
+    app.diff_display_lines = app
+        .virtual_diff_lines
+        .iter()
+        .map(|line| DiffDisplayLine {
+            old_source_line: Some(line.source_line),
+            new_source_line: Some(line.source_line),
+        })
+        .collect();
+    app.diff_gutter_lines.clear();
+    app.virtual_diff_active = true;
+    let longest = app
+        .virtual_diff_lines
+        .iter()
+        .max_by_key(|line| line.text.chars().count())
+        .map(|line| line.text.as_str())
+        .unwrap_or("");
+    let longest_width = app
+        .fonts
+        .as_ref()
+        .map_or(1, |fonts| unsafe {
+            measure_text_width(app.virtual_diff, fonts.diff, longest)
+        });
+    let line_height = app
+        .fonts
+        .as_ref()
+        .map_or(20, |fonts| virtual_diff_row_height(fonts.diff_line) as usize);
+    unsafe {
+        SendMessageW(
+            app.virtual_diff,
+            LB_SETITEMHEIGHT,
+            0,
+            line_height as isize,
+        );
+        SendMessageW(
+            app.virtual_diff,
+            LB_SETCOUNT,
+            app.virtual_diff_lines.len(),
+            0,
+        );
+        SendMessageW(
+            app.virtual_diff,
+            LB_SETHORIZONTALEXTENT,
+            (longest_width
+                + virtual_diff_gutter_width(GetDpiForWindow(app.virtual_diff))
+                + 15)
+                .max(1) as usize,
+            0,
+        );
+        SendMessageW(app.virtual_diff, LB_SETCURSEL, 0, 0);
+        if let Some((top, current, selected)) = app.virtual_diff_restore.take() {
+            SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
+            for row in selected {
+                SendMessageW(app.virtual_diff, LB_SETSEL, 1, row as isize);
+            }
+            SendMessageW(app.virtual_diff, LB_SETCURSEL, current, 0);
+            SendMessageW(app.virtual_diff, 0x0197, top, 0);
+        }
+        relayout(app);
+    }
+    set_text(
+        app.status_text,
+        &format!(
+            "Large diff loaded with {} virtual rows. Select rows for copy or partial staging.",
+            app.virtual_diff_lines.len()
+        ),
+    );
+}
+
+fn should_style_large_diff_range(
+    side_by_side: bool,
+    format_count: usize,
+    style: DiffLineStyle,
+) -> bool {
+    side_by_side
+        || format_count <= 256
+        || matches!(style, DiffLineStyle::Hunk)
+}
+
 unsafe fn set_diff_text(app: &mut App, text: &str) {
+    app.full_diff_source = text.to_owned();
+    if should_use_virtual_diff(app.diff_side_by_side, text.len()) {
+        unsafe { set_virtual_diff_text(app, text) };
+        return;
+    }
+    app.virtual_diff_restore = None;
+    app.virtual_diff_active = false;
+    app.virtual_diff_lines.clear();
+    unsafe {
+        SendMessageW(app.virtual_diff, LB_SETCOUNT, 0, 0);
+        relayout(app);
+    }
     app.diff_source = diff_display_text(text);
     let render = if app.diff_side_by_side && !diff_is_binary(&app.diff_source) {
         side_by_side_diff_render(&app.diff_source)
@@ -19163,6 +19759,7 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         unified_diff_render(&app.diff_source)
     };
     let text = normalize_multiline_text(&render.text);
+    let format_count = render.formats.len();
     let diff_view = app.diff_view;
     with_redraw_suspended(
         |enabled| unsafe {
@@ -19175,6 +19772,9 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         || {
             set_text(app.diff_view, &text);
             for (start, end, style) in render.formats {
+                if !should_style_large_diff_range(app.diff_side_by_side, format_count, style) {
+                    continue;
+                }
                 if start == end {
                     continue;
                 }
@@ -20759,6 +21359,148 @@ mod tests {
         );
         assert!(diff_hunk_tooltip("ordinary text").is_none());
         assert!(diff_hunk_tooltip("@@ malformed @@").is_none());
+    }
+
+    #[test]
+    fn large_unified_diffs_keep_hunk_highlighting_only() {
+        assert!(should_style_large_diff_range(
+            false,
+            100,
+            DiffLineStyle::Addition
+        ));
+        assert!(!should_style_large_diff_range(
+            false,
+            300,
+            DiffLineStyle::Removal
+        ));
+        assert!(should_style_large_diff_range(
+            false,
+            300,
+            DiffLineStyle::Hunk
+        ));
+        assert!(should_style_large_diff_range(
+            true,
+            300,
+            DiffLineStyle::Addition
+        ));
+    }
+
+    #[test]
+    fn large_unified_diff_renders_each_line_once() {
+        let diff = "@@ -1,300 +1,300 @@\n".to_owned()
+            + &"-old\n".repeat(300)
+            + &"+new\n".repeat(300);
+        let render = unified_diff_render(&diff);
+        assert_eq!(render.text.lines().count(), 601);
+        assert_eq!(
+            render
+                .formats
+                .iter()
+                .filter(|(_, _, style)| *style == DiffLineStyle::Removal)
+                .count(),
+            300
+        );
+        assert_eq!(
+            render
+                .formats
+                .iter()
+                .filter(|(_, _, style)| *style == DiffLineStyle::Addition)
+                .count(),
+            300
+        );
+    }
+
+    #[test]
+    fn virtual_diff_selection_maps_visible_rows_to_source_lines() {
+        let lines = [10, 11, 12]
+            .into_iter()
+            .map(|source_line| VirtualDiffLine {
+                text: source_line.to_string(),
+                gutter: String::new(),
+                style: None,
+                source_line,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(virtual_diff_selected_source_lines(&lines, &[0, 2]), [10, 12]);
+        assert!(virtual_diff_selected_source_lines(&lines, &[99]).is_empty());
+    }
+
+    #[test]
+    fn virtual_diff_source_offset_preserves_file_headers() {
+        let source = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
+        let offset = source
+            .lines()
+            .position(|line| line.starts_with("@@ "))
+            .unwrap_or(0);
+        assert_eq!(offset, 3);
+        assert_eq!(diff_hunk_patch(source, 0).unwrap(), source);
+        assert_eq!(
+            diff_position_at_source_line(source, offset),
+            Some(DiffPosition {
+                hunk_index: Some(0),
+                change: None,
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_diff_activation_and_search_are_case_insensitive() {
+        assert!(!should_use_virtual_diff(true, 300 * 1024));
+        assert!(!should_use_virtual_diff(false, 256 * 1024));
+        assert!(should_use_virtual_diff(false, 256 * 1024 + 1));
+        let lines = ["one", "Two", "three TWO"]
+            .into_iter()
+            .enumerate()
+            .map(|(source_line, text)| VirtualDiffLine {
+                text: text.to_owned(),
+                gutter: String::new(),
+                style: None,
+                source_line,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(virtual_diff_search_matches(&lines, "two"), [1, 2]);
+    }
+
+    #[test]
+    fn virtual_diff_metrics_scale_with_dpi_and_font() {
+        assert_eq!(virtual_diff_row_height(14), 18);
+        assert_eq!(virtual_diff_row_height(31), 31);
+        assert_eq!(virtual_diff_gutter_width(96), 105);
+        assert_eq!(virtual_diff_gutter_width(192), 210);
+    }
+
+    #[test]
+    fn full_diff_source_keeps_headers_for_partial_operations() {
+        let full =
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
+        assert_eq!(diff_display_text(full), "@@ -1 +1 @@\n-old\n+new\n");
+        assert!(diff_hunk_patch(full, 0).unwrap().starts_with("diff --git"));
+    }
+
+    #[test]
+    fn search_match_selection_includes_current_row_for_new_query() {
+        let matches = [(0, 1), (5, 1), (10, 1)];
+        let choose = |previous, skip_current, caret| {
+            if previous {
+                matches
+                    .iter()
+                    .rposition(|(offset, _)| {
+                        if skip_current { *offset < caret } else { *offset <= caret }
+                    })
+                    .unwrap_or(matches.len() - 1)
+            } else {
+                matches
+                    .iter()
+                    .position(|(offset, _)| {
+                        if skip_current { *offset > caret } else { *offset >= caret }
+                    })
+                    .unwrap_or(0)
+            }
+        };
+        assert_eq!(choose(false, false, 5), 1);
+        assert_eq!(choose(false, true, 5), 2);
+        assert_eq!(choose(true, false, 5), 1);
+        assert_eq!(choose(true, true, 5), 0);
     }
 
     #[test]
