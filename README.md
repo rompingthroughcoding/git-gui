@@ -68,6 +68,10 @@ stays aligned through partial-line wheel scrolling and bold hunk headers.
 Labels are rebuilt once whenever the diff text changes (not on every scroll),
 stop at the diff's text area above its horizontal scroll bar, and are blank for
 hunk headers, `\ No newline at end of file`, and non-diff messages.
+Unified diffs larger than 256 KiB automatically use an owner-drawn virtual
+list. It preserves colored diff rows, line numbers, copy, search, navigation,
+and selected hunk/line operations while keeping Rich Edit for ordinary diffs
+and side-by-side mode.
 The gold diff header matches Tcl with a live status description, `File:`, and a
 blue full-path link before the Previous/Next Change controls. Status
 descriptions are shared with the egui frontend. Left-click opens the selected
