@@ -70,8 +70,30 @@ stop at the diff's text area above its horizontal scroll bar, and are blank for
 hunk headers, `\ No newline at end of file`, and non-diff messages.
 Unified diffs larger than 256 KiB automatically use an owner-drawn virtual
 list. It preserves colored diff rows, line numbers, copy, search, navigation,
-and selected hunk/line operations while keeping Rich Edit for ordinary diffs
-and side-by-side mode.
+and selected hunk/line operations while keeping Rich Edit for ordinary diffs.
+Formatted diffs with more than 1,024 ranges use the same virtual renderer
+unless Rich Edit RTF streaming is active, in which case the limit is 4,096.
+Virtual side-by-side rows have independently colored original and updated
+columns, avoiding thousands of native Rich Edit selection-format calls.
+Virtual rows honor repository `gui.tabsize` values, and side-by-side columns
+expand tabs so the separator stays aligned. Under Windows high contrast, native,
+RTF, and virtual rows use the system window colors, like the owner-drawn file
+lists.
+Selecting many virtual rows resolves partial-staging lines in one pass over the
+diff, so Select All remains responsive on very large diffs. Virtual diffs also
+show hunk-header tooltips, highlight every visible search occurrence while
+identifying the active occurrence count, and retain the clickable whole-file
+overview map for jumping to hunks.
+For paired replacement lines, virtual rows retain the exact changed character
+ranges and paint only those spans, matching Rich Edit's inline word highlighting
+while unpaired additions/removals continue to use full-row styling.
+Virtual `LBS_NODATA` rows provide list item text on demand to UI Automation and
+MSAA, including hunk/change type and source line numbers, without duplicating
+native list strings. Keyboard focus is painted explicitly on the current row.
+Rich Edit 5 RTF streaming is automatic for format-heavy ordinary diffs and
+preserves the configured diff font/effects. Set `GIT_GUI_RUST_STREAM_RTF=0` to
+force character formatting, or `1` to force RTF for any ordinary diff. The
+streaming path falls back to character formatting if streaming fails.
 The gold diff header matches Tcl with a live status description, `File:`, and a
 blue full-path link before the Previous/Next Change controls. Status
 descriptions are shared with the egui frontend. Left-click opens the selected
