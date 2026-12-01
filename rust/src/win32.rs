@@ -1237,6 +1237,7 @@ struct App {
     virtual_diff_active: bool,
     virtual_diff_lines: Vec<VirtualDiffLine>,
     virtual_diff_search_active: Option<(usize, usize, usize)>,
+    virtual_diff_text_selection: Option<VirtualTextSelection>,
     diff_tooltip: Handle,
     diff_tooltip_line: Option<isize>,
     status_text: Handle,
@@ -3165,6 +3166,7 @@ unsafe extern "system" {
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
     fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
+    fn GetScrollPos(window: Handle, bar: i32) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -3397,6 +3399,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         virtual_diff_active: false,
         virtual_diff_lines: Vec::new(),
         virtual_diff_search_active: None,
+        virtual_diff_text_selection: None,
         diff_tooltip: null_mut(),
         diff_tooltip_line: None,
         status_text: null_mut(),
@@ -8528,6 +8531,14 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     const TME_LEAVE: u32 = 0x0000_0002;
     let parent = unsafe { GetParent(window) };
     let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+    if message == WM_KEYDOWN && wparam == VK_ESCAPE && !app.is_null() {
+        if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+            && state.virtual_diff_text_selection.take().is_some()
+        {
+            unsafe { InvalidateRect(window, null(), 1) };
+            return 0;
+        }
+    }
     if matches!(message, LB_GETTEXT | LB_GETTEXTLEN)
         && !app.is_null()
         && let Ok(state) = (unsafe { &*app }).try_borrow()
@@ -8545,6 +8556,63 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
             return capacity as isize;
         }
         return -1;
+    }
+    if matches!(message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) && !app.is_null() {
+        let mut state = (unsafe { &*app }).try_borrow_mut().ok();
+        if let Some(state) = state.as_mut() {
+            let control_down = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let dragging = state
+                .virtual_diff_text_selection
+                .is_some_and(|selection| selection.dragging);
+            if message == WM_LBUTTONDOWN && control_down {
+                if let Some(position) =
+                    unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
+                {
+                    unsafe {
+                        SetFocus(window);
+                        SendMessageW(window, LB_SETSEL, 0, -1);
+                        SendMessageW(window, LB_SETCURSEL, position.row, 0);
+                        SetCapture(window);
+                        InvalidateRect(window, null(), 1);
+                    }
+                    state.virtual_diff_text_selection = Some(VirtualTextSelection {
+                        anchor: position,
+                        caret: position,
+                        dragging: true,
+                    });
+                    return 0;
+                }
+            } else if message == WM_MOUSEMOVE && dragging {
+                if let Some(position) =
+                    unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
+                    && state
+                        .virtual_diff_text_selection
+                        .is_some_and(|selection| selection.caret != position)
+                {
+                    if let Some(selection) = state.virtual_diff_text_selection.as_mut() {
+                        selection.caret = position;
+                    }
+                    unsafe { InvalidateRect(window, null(), 1) };
+                }
+                return 0;
+            } else if message == WM_LBUTTONUP && dragging {
+                if let Some(position) =
+                    unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
+                    && let Some(selection) = state.virtual_diff_text_selection.as_mut()
+                {
+                    selection.caret = position;
+                    selection.dragging = false;
+                }
+                unsafe {
+                    ReleaseCapture();
+                    InvalidateRect(window, null(), 1);
+                }
+                return 0;
+            } else if message == WM_LBUTTONDOWN && state.virtual_diff_text_selection.is_some() {
+                state.virtual_diff_text_selection = None;
+                unsafe { InvalidateRect(window, null(), 1) };
+            }
+        }
     }
     let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
     if matches!(message, WM_MOUSEMOVE | 0x02a3) {
@@ -8584,6 +8652,56 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
         }
     }
     result
+}
+
+unsafe fn virtual_text_position_at(app: &App, (x, y): (i32, i32)) -> Option<VirtualTextPosition> {
+    let packed = (x as u16 as usize) | ((y as u16 as usize) << 16);
+    let result = unsafe { SendMessageW(app.virtual_diff, LB_ITEMFROMPOINT, packed, 0) } as isize;
+    if result < 0 || (result as u32 & 0x1_0000) != 0 {
+        return None;
+    }
+    let row = (result as u32 & 0xffff) as usize;
+    let line = app.virtual_diff_lines.get(row)?;
+    const SB_HORZ: i32 = 0;
+    let horizontal = unsafe { GetScrollPos(app.virtual_diff, SB_HORZ) };
+    let text_x = if app.diff_side_by_side {
+        5 - horizontal
+    } else {
+        virtual_diff_gutter_width(unsafe { GetDpiForWindow(app.virtual_diff) }) - horizontal
+    };
+    let target = (x - text_x).max(0);
+    let dc = unsafe { GetDC(app.virtual_diff) };
+    if dc.is_null() {
+        return Some(VirtualTextPosition { row, byte: 0 });
+    }
+    let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
+    let previous = (!font.is_null()).then(|| unsafe { SelectObject(dc, font) });
+    let tabs = unsafe { VirtualDiffTabs::for_dc(dc, text_x, app.diff_tab_size) };
+    let mut closest = (0usize, i32::MAX);
+    for byte in line
+        .text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(line.text.len()))
+    {
+        let prefix = wide(&line.text[..byte]);
+        let width = unsafe { tabs.extent(dc, &prefix) };
+        let distance = width.abs_diff(target) as i32;
+        if distance < closest.1 {
+            closest = (byte, distance);
+        }
+        if width >= target {
+            break;
+        }
+    }
+    if let Some(previous) = previous {
+        unsafe { SelectObject(dc, previous) };
+    }
+    unsafe { ReleaseDC(app.virtual_diff, dc) };
+    Some(VirtualTextPosition {
+        row,
+        byte: closest.0,
+    })
 }
 
 fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
@@ -11158,7 +11276,9 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             },
             ID_EDIT_COPY if app.virtual_diff_active => unsafe { copy_virtual_diff_selection(app) },
             ID_EDIT_SELECT_ALL if app.virtual_diff_active => unsafe {
+                app.virtual_diff_text_selection = None;
                 SendMessageW(app.virtual_diff, LB_SETSEL, 1, -1);
+                InvalidateRect(app.virtual_diff, null(), 1);
             },
             ID_EDIT_COPY | ID_EDIT_SELECT_ALL => unsafe { edit_control(app.diff_view, id) },
             ID_COPY_DIFF_ALL => unsafe { copy_diff_all(app) },
@@ -11443,12 +11563,14 @@ unsafe fn edit_focused_control(id: u16) {
         let parent = unsafe { GetParent(focus) };
         let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
         if !app.is_null()
-            && let Ok(state) = (unsafe { &*app }).try_borrow()
+            && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
         {
             match id {
                 ID_EDIT_COPY => unsafe { copy_virtual_diff_selection(&state) },
                 ID_EDIT_SELECT_ALL => unsafe {
+                    state.virtual_diff_text_selection = None;
                     SendMessageW(state.virtual_diff, LB_SETSEL, 1, -1);
+                    InvalidateRect(state.virtual_diff, null(), 1);
                 },
                 _ => return,
             }
@@ -11520,6 +11642,14 @@ unsafe fn copy_diff_all(app: &App) {
 }
 
 unsafe fn copy_virtual_diff_selection(app: &App) {
+    if let Some(text) =
+        virtual_text_selection_copy(&app.virtual_diff_lines, app.virtual_diff_text_selection)
+    {
+        if let Err(error) = unsafe { copy_unicode_text(GetParent(app.staged_list), &text) } {
+            set_text(app.status_text, &error.to_string());
+        }
+        return;
+    }
     let count = unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
     let mut rows = vec![0i32; count.max(1)];
     let copied = unsafe {
@@ -11540,6 +11670,53 @@ unsafe fn copy_virtual_diff_selection(app: &App) {
     if let Err(error) = unsafe { copy_unicode_text(GetParent(app.staged_list), &text) } {
         set_text(app.status_text, &error.to_string());
     }
+}
+
+fn virtual_text_selection_copy(
+    lines: &[VirtualDiffLine],
+    selection: Option<VirtualTextSelection>,
+) -> Option<String> {
+    let selection = selection?;
+    let (start, end) = if selection.anchor <= selection.caret {
+        (selection.anchor, selection.caret)
+    } else {
+        (selection.caret, selection.anchor)
+    };
+    if start == end {
+        return None;
+    }
+    let mut output = String::new();
+    for row in start.row..=end.row.min(lines.len().saturating_sub(1)) {
+        let line = lines.get(row)?;
+        let from = if row == start.row { start.byte } else { 0 }.min(line.text.len());
+        let to = if row == end.row {
+            end.byte
+        } else {
+            line.text.len()
+        }
+        .min(line.text.len());
+        let from = if line.text.is_char_boundary(from) {
+            from
+        } else {
+            line.text[..from]
+                .char_indices()
+                .last()
+                .map_or(0, |(index, _)| index)
+        };
+        let to = if line.text.is_char_boundary(to) {
+            to
+        } else {
+            line.text[..to]
+                .char_indices()
+                .last()
+                .map_or(0, |(index, character)| index + character.len_utf8())
+        };
+        if row > start.row {
+            output.push('\n');
+        }
+        output.push_str(&line.text[from..to]);
+    }
+    Some(output)
 }
 
 unsafe fn set_diff_encoding(app: &mut App, id: u16) {
@@ -11668,6 +11845,7 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         (ID_TOGGLE_SUBMODULE, BN_CLICKED) => unsafe { toggle_selected_submodule(app) },
         (ID_HISTORY_LIST, LBN_SELCHANGE) => unsafe { select_commit(app) },
         (ID_VIRTUAL_DIFF, LBN_SELCHANGE) => unsafe {
+            app.virtual_diff_text_selection = None;
             app.virtual_diff_search_active = None;
             InvalidateRect(app.virtual_diff, null(), 1);
             update_actions(app);
@@ -18358,6 +18536,19 @@ struct VirtualDiffLine {
     new_source_line: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct VirtualTextPosition {
+    row: usize,
+    byte: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VirtualTextSelection {
+    anchor: VirtualTextPosition,
+    caret: VirtualTextPosition,
+    dragging: bool,
+}
+
 struct DiffRender {
     text: String,
     utf16_len: usize,
@@ -19970,6 +20161,12 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
             virtual_diff_gutter_width(unsafe { GetDpiForWindow(draw.item_window) })
         };
     let tabs = unsafe { VirtualDiffTabs::for_dc(draw.dc, text_x, app.diff_tab_size) };
+    let text_selection = virtual_text_selection_for_row(
+        app.virtual_diff_text_selection,
+        app.virtual_diff_lines.len(),
+        draw.item_id as usize,
+        line.text.len(),
+    );
     let search_ranges = virtual_diff_line_match_ranges(&line.text, &app.diff_search);
     let active_search = app
         .virtual_diff_search_active
@@ -20026,6 +20223,17 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
                 )
             };
             unsafe {
+                paint_virtual_text_selection(
+                    draw.dc,
+                    &tabs,
+                    text_x,
+                    draw.item_rect.top,
+                    draw.item_rect.bottom,
+                    &line.text,
+                    text_selection,
+                )
+            };
+            unsafe {
                 tabs.draw(draw.dc, text_x, draw.item_rect.top, &left);
                 SetTextColor(draw.dc, right_foreground);
                 tabs.draw(draw.dc, split_x, draw.item_rect.top, &right);
@@ -20052,6 +20260,15 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
                 &line.text,
                 &search_ranges,
                 active_search,
+            );
+            paint_virtual_text_selection(
+                draw.dc,
+                &tabs,
+                text_x,
+                draw.item_rect.top,
+                draw.item_rect.bottom,
+                &line.text,
+                text_selection,
             );
             tabs.draw(draw.dc, text_x, draw.item_rect.top, &wide(&line.text));
         },
@@ -20149,6 +20366,91 @@ unsafe fn paint_virtual_inline_change(
             DeleteObject(brush);
         }
     }
+}
+
+unsafe fn paint_virtual_text_selection(
+    dc: Handle,
+    tabs: &VirtualDiffTabs,
+    text_x: i32,
+    top: i32,
+    bottom: i32,
+    text: &str,
+    range: Option<(usize, usize)>,
+) {
+    let Some((start, end)) = range.filter(|(start, end)| {
+        start < end
+            && *end <= text.len()
+            && text.is_char_boundary(*start)
+            && text.is_char_boundary(*end)
+    }) else {
+        return;
+    };
+    let prefix = wide(&expand_diff_tabs(&text[..start], 1, tabs.tab_size));
+    let through = wide(&expand_diff_tabs(&text[..end], 1, tabs.tab_size));
+    let mut start_extent = Point { x: 0, y: 0 };
+    let mut end_extent = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(
+            dc,
+            prefix.as_ptr(),
+            prefix.len().saturating_sub(1) as i32,
+            &mut start_extent,
+        );
+        GetTextExtentPoint32W(
+            dc,
+            through.as_ptr(),
+            through.len().saturating_sub(1) as i32,
+            &mut end_extent,
+        );
+    }
+    let (background, alpha_foreground) = unsafe {
+        if high_contrast_enabled() {
+            (GetSysColor(13), GetSysColor(14))
+        } else {
+            file_list_selection_colors(GetFocus() != null_mut())
+        }
+    };
+    let _ = alpha_foreground;
+    let brush = unsafe { CreateSolidBrush(background) };
+    if !brush.is_null() {
+        unsafe {
+            FillRect(
+                dc,
+                &Rect {
+                    left: text_x + start_extent.x,
+                    top,
+                    right: text_x + end_extent.x.max(start_extent.x + 1),
+                    bottom,
+                },
+                brush,
+            );
+            DeleteObject(brush);
+        }
+    }
+}
+
+fn virtual_text_selection_for_row(
+    selection: Option<VirtualTextSelection>,
+    row_count: usize,
+    row: usize,
+    text_len: usize,
+) -> Option<(usize, usize)> {
+    let selection = selection?;
+    if row_count == 0 {
+        return None;
+    }
+    let (start, end) = if selection.anchor <= selection.caret {
+        (selection.anchor, selection.caret)
+    } else {
+        (selection.caret, selection.anchor)
+    };
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let row_start = if row == start.row { start.byte } else { 0 };
+    let row_end = if row == end.row { end.byte } else { text_len };
+    (row_start.min(text_len) < row_end.min(text_len))
+        .then_some((row_start.min(text_len), row_end.min(text_len)))
 }
 
 /// Tab stops for virtual diff rows, matching Tcl's diff view: every configured
@@ -20568,6 +20870,7 @@ fn set_diff_message(app: &mut App, text: &str) {
     app.diff_gutter_lines.clear();
     app.virtual_diff_active = false;
     app.virtual_diff_lines.clear();
+    app.virtual_diff_text_selection = None;
     unsafe {
         SendMessageW(app.virtual_diff, LB_SETCOUNT, 0, 0);
         ShowWindow(app.virtual_diff, 0);
@@ -20786,6 +21089,7 @@ unsafe fn activate_virtual_diff(app: &mut App) {
     app.diff_gutter_lines.clear();
     app.virtual_diff_active = true;
     app.virtual_diff_search_active = None;
+    app.virtual_diff_text_selection = None;
     set_text(app.virtual_diff, "Diff rows");
     unsafe { hide_diff_hunk_tooltip(app) };
     let longest = app
@@ -22918,6 +23222,82 @@ mod tests {
         assert_eq!(
             virtual_diff_accessible_text(&line),
             "Replacement: source lines 10 and 13: old │ new"
+        );
+    }
+
+    #[test]
+    fn virtual_character_selection_copies_forward_and_reverse_ranges() {
+        let lines = ["alpha", "middle", "omega"]
+            .into_iter()
+            .enumerate()
+            .map(|(source_line, text)| VirtualDiffLine {
+                text: text.to_owned(),
+                gutter: String::new(),
+                style: None,
+                right_style: None,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: None,
+                old_source_line: Some(source_line),
+                new_source_line: Some(source_line),
+            })
+            .collect::<Vec<_>>();
+        let forward = VirtualTextSelection {
+            anchor: VirtualTextPosition { row: 0, byte: 2 },
+            caret: VirtualTextPosition { row: 2, byte: 3 },
+            dragging: false,
+        };
+        assert_eq!(
+            virtual_text_selection_copy(&lines, Some(forward)).as_deref(),
+            Some("pha\nmiddle\nome")
+        );
+        let reverse = VirtualTextSelection {
+            anchor: forward.caret,
+            caret: forward.anchor,
+            dragging: false,
+        };
+        assert_eq!(
+            virtual_text_selection_copy(&lines, Some(reverse)).as_deref(),
+            Some("pha\nmiddle\nome")
+        );
+        assert_eq!(
+            virtual_text_selection_for_row(Some(forward), 3, 1, 6),
+            Some((0, 6))
+        );
+        assert_eq!(
+            virtual_text_selection_for_row(Some(forward), 3, 0, 5),
+            Some((2, 5))
+        );
+        assert_eq!(
+            virtual_text_selection_for_row(Some(forward), 3, 2, 5),
+            Some((0, 3))
+        );
+    }
+
+    #[test]
+    fn virtual_character_selection_is_empty_when_anchor_equals_caret() {
+        let lines = [VirtualDiffLine {
+            text: "text".to_owned(),
+            gutter: String::new(),
+            style: None,
+            right_style: None,
+            inline_change: None,
+            right_inline_change: None,
+            split_at: None,
+            old_source_line: Some(0),
+            new_source_line: Some(0),
+        }];
+        let position = VirtualTextPosition { row: 0, byte: 2 };
+        assert!(
+            virtual_text_selection_copy(
+                &lines,
+                Some(VirtualTextSelection {
+                    anchor: position,
+                    caret: position,
+                    dragging: false,
+                })
+            )
+            .is_none()
         );
     }
 
