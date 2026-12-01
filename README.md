@@ -90,9 +90,10 @@ while unpaired additions/removals continue to use full-row styling.
 Virtual `LBS_NODATA` rows provide list item text on demand to UI Automation and
 MSAA, including hunk/change type and source line numbers, without duplicating
 native list strings. Keyboard focus is painted explicitly on the current row.
-Ctrl+drag selects exact rendered text across virtual rows and Ctrl+C copies that
-substring; ordinary selection continues to select whole rows for partial staging
-and revert operations.
+Ctrl+drag or Shift+Arrow/Home/End selects exact rendered text across virtual
+rows, including Unicode characters, and Ctrl+C copies that substring; ordinary
+selection continues to select whole rows for partial staging and revert
+operations.
 Rich Edit 5 RTF streaming is automatic for format-heavy ordinary diffs and
 preserves the configured diff font/effects. Set `GIT_GUI_RUST_STREAM_RTF=0` to
 force character formatting, or `1` to force RTF for any ordinary diff. The
