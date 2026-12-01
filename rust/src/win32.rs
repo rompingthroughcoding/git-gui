@@ -3159,6 +3159,7 @@ unsafe extern "system" {
     fn SetCapture(window: Handle) -> Handle;
     fn ReleaseCapture() -> i32;
     fn LoadCursorW(instance: Handle, cursor: *const u16) -> Handle;
+    fn LoadIconW(instance: Handle, icon_name: *const u16) -> Handle;
     fn SetCursor(cursor: Handle) -> Handle;
     fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
     fn ShowWindow(window: Handle, command: i32) -> i32;
@@ -3521,7 +3522,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
             class_extra: 0,
             window_extra: 0,
             instance,
-            icon: null_mut(),
+            icon: LoadIconW(instance, 1usize as *const u16),
             cursor: null_mut(),
             background: GetSysColorBrush(15),
             menu_name: null(),
