@@ -114,11 +114,16 @@ const EM_LINESCROLL: u32 = 0x00b6;
 const EM_GETFIRSTVISIBLELINE: u32 = 0x00ce;
 const EM_GETSCROLLPOS: u32 = 0x04dd;
 const EM_SETSCROLLPOS: u32 = 0x04de;
+const EM_GETCHARFORMAT: u32 = 0x043a;
 const EM_SETCHARFORMAT: u32 = 0x0444;
+const EM_STREAMIN: u32 = 0x0449;
 const EM_EXLIMITTEXT: u32 = 0x0435;
+const SF_RTF: usize = 0x0002;
+const SFF_SELECTION: usize = 0x8000;
 const SCF_SELECTION: usize = 0x0001;
 const CFM_BOLD: u32 = 0x0000_0001;
 const CFE_BOLD: u32 = 0x0000_0001;
+const CFE_ITALIC: u32 = 0x0000_0002;
 const CFM_COLOR: u32 = 0x4000_0000;
 const CFM_BACKCOLOR: u32 = 0x0400_0000;
 const LBN_SELCHANGE: u16 = 1;
@@ -1005,6 +1010,43 @@ struct CharFormat2W {
     reserved1: u8,
 }
 
+#[repr(C, packed(4))]
+struct EditStreamW {
+    cookie: usize,
+    error: u32,
+    callback: Option<unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32>,
+}
+
+struct RtfStreamState<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+unsafe extern "system" fn stream_rtf_chunk(
+    cookie: usize,
+    buffer: *mut u8,
+    capacity: i32,
+    copied: *mut i32,
+) -> u32 {
+    if cookie == 0 || buffer.is_null() || copied.is_null() || capacity <= 0 {
+        return 1;
+    }
+    let state = unsafe { &mut *(cookie as *mut RtfStreamState<'_>) };
+    let count = capacity
+        .min(i32::try_from(state.data.len().saturating_sub(state.offset)).unwrap_or(i32::MAX))
+        as usize;
+    if count == 0 {
+        unsafe { copied.write(0) };
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(state.data.as_ptr().add(state.offset), buffer, count);
+        copied.write(count as i32);
+    }
+    state.offset += count;
+    0
+}
+
 impl CharFormat2W {
     fn for_color(color: u32, background: u32, bold: bool) -> Self {
         let mask = CFM_COLOR | if background == 0 { 0 } else { CFM_BACKCOLOR } | CFM_BOLD;
@@ -1030,6 +1072,28 @@ impl CharFormat2W {
             revision_author: 0,
             reserved1: 0,
         }
+    }
+
+    unsafe fn rich_edit_rtf_font(window: Handle) -> (String, i32, u32) {
+        let mut format: CharFormat2W = unsafe { std::mem::zeroed() };
+        format.size = std::mem::size_of::<CharFormat2W>() as u32;
+        unsafe { SendMessageW(window, EM_GETCHARFORMAT, 0, &mut format as *mut _ as isize) };
+        let face = format
+            .face_name
+            .iter()
+            .copied()
+            .take_while(|character| *character != 0)
+            .collect::<Vec<_>>();
+        (
+            if face.is_empty() {
+                "Courier New".to_owned()
+            } else {
+                String::from_utf16_lossy(&face)
+            },
+            // CHARFORMAT heights are twips; RTF `\fs` is half-points (10 twips each).
+            ((format.height + 5) / 10).max(12),
+            format.effects & (CFE_BOLD | CFE_ITALIC),
+        )
     }
 }
 
@@ -1091,6 +1155,7 @@ struct Win32RepoState {
     amend_metadata: Option<LastCommitMetadata>,
     last_revert: Option<RevertUndo>,
     diff_options: DiffOptions,
+    diff_tab_size: usize,
     file_encoding_overrides: HashMap<PathBuf, String>,
     story_id: Option<String>,
     story_override: Option<String>,
@@ -1137,6 +1202,7 @@ impl Win32RepoState {
             amend_metadata: None,
             last_revert: None,
             diff_options: DiffOptions::default(),
+            diff_tab_size: 8,
             file_encoding_overrides: HashMap::new(),
             story_id: None,
             story_override: None,
@@ -1170,6 +1236,7 @@ struct App {
     virtual_diff: Handle,
     virtual_diff_active: bool,
     virtual_diff_lines: Vec<VirtualDiffLine>,
+    virtual_diff_search_active: Option<(usize, usize, usize)>,
     diff_tooltip: Handle,
     diff_tooltip_line: Option<isize>,
     status_text: Handle,
@@ -2703,6 +2770,7 @@ struct RefreshData {
     comment_prefix: String,
     amend_metadata: Option<LastCommitMetadata>,
     gui_options: Result<GuiBehaviorOptions, String>,
+    tab_size: Result<u8, String>,
     tags: Result<Vec<String>, String>,
     ado_organization: Result<Option<String>, String>,
 }
@@ -3024,6 +3092,23 @@ struct BrowserFile {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetDpiForWindow(window: Handle) -> u32;
+    fn TabbedTextOutW(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        text: *const u16,
+        length: i32,
+        tab_count: i32,
+        tab_stops: *const i32,
+        tab_origin: i32,
+    ) -> i32;
+    fn GetTabbedTextExtentW(
+        dc: Handle,
+        text: *const u16,
+        length: i32,
+        tab_count: i32,
+        tab_stops: *const i32,
+    ) -> u32;
     fn CreateWindowExW(
         extended_style: u32,
         class_name: *const u16,
@@ -3079,6 +3164,7 @@ unsafe extern "system" {
     fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
+    fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -3310,6 +3396,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         virtual_diff: null_mut(),
         virtual_diff_active: false,
         virtual_diff_lines: Vec::new(),
+        virtual_diff_search_active: None,
         diff_tooltip: null_mut(),
         diff_tooltip_line: None,
         status_text: null_mut(),
@@ -3542,7 +3629,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                             continue;
                         }
                         if message.wparam == VK_F7 {
-                            search_diff(&state, GetKeyState(VK_SHIFT) < 0);
+                            search_diff(&mut state, GetKeyState(VK_SHIFT) < 0);
                             continue;
                         }
                         if GetKeyState(0x12) < 0 {
@@ -3795,40 +3882,72 @@ unsafe fn prompt_diff_search(app: &mut App) {
     }
 }
 
-unsafe fn search_diff(app: &App, previous: bool) {
+unsafe fn search_diff(app: &mut App, previous: bool) {
     unsafe { search_diff_with_current(app, previous, true) };
 }
 
-unsafe fn search_diff_with_current(app: &App, previous: bool, skip_current: bool) {
+unsafe fn search_diff_with_current(app: &mut App, previous: bool, skip_current: bool) {
     if app.diff_search.is_empty() {
         set_text(app.status_text, "Press Ctrl+F to search the diff.");
         return;
     }
     if app.virtual_diff_active {
-        let matches = virtual_diff_search_matches(&app.virtual_diff_lines, &app.diff_search);
+        let matches = virtual_diff_search_occurrences(&app.virtual_diff_lines, &app.diff_search);
         if matches.is_empty() {
+            app.virtual_diff_search_active = None;
+            unsafe { InvalidateRect(app.virtual_diff, null(), 1) };
             set_text(app.status_text, "No diff matches found.");
             return;
         }
-        let current =
-            unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let current = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let current_match = app
+            .virtual_diff_search_active
+            .filter(|active| matches.contains(active))
+            .or_else(|| matches.iter().copied().find(|(row, _, _)| *row >= current));
         let index = if previous {
             matches
                 .iter()
-                .rposition(|line| if skip_current { *line < current } else { *line <= current })
+                .rposition(|candidate| {
+                    if let Some(active) = current_match {
+                        if skip_current {
+                            *candidate < active
+                        } else {
+                            *candidate <= active
+                        }
+                    } else if skip_current {
+                        candidate.0 < current
+                    } else {
+                        candidate.0 <= current
+                    }
+                })
                 .unwrap_or(matches.len() - 1)
         } else {
             matches
                 .iter()
-                .position(|line| if skip_current { *line > current } else { *line >= current })
+                .position(|candidate| {
+                    if let Some(active) = current_match {
+                        if skip_current {
+                            *candidate > active
+                        } else {
+                            *candidate >= active
+                        }
+                    } else if skip_current {
+                        candidate.0 > current
+                    } else {
+                        candidate.0 >= current
+                    }
+                })
                 .unwrap_or(0)
         };
-        let line = matches[index];
+        let active = matches[index];
+        app.virtual_diff_search_active = Some(active);
+        let line = active.0;
         unsafe {
             SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
             SendMessageW(app.virtual_diff, LB_SETCURSEL, line, 0);
             SendMessageW(app.virtual_diff, LB_SETSEL, 1, line as isize);
             SendMessageW(app.virtual_diff, 0x0197, line.saturating_sub(2), 0);
+            InvalidateRect(app.virtual_diff, null(), 1);
         }
         set_text(
             app.status_text,
@@ -3857,14 +3976,22 @@ unsafe fn search_diff_with_current(app: &App, previous: bool, skip_current: bool
         matches
             .iter()
             .rposition(|(offset, _)| {
-                if skip_current { *offset < caret_bytes } else { *offset <= caret_bytes }
+                if skip_current {
+                    *offset < caret_bytes
+                } else {
+                    *offset <= caret_bytes
+                }
             })
             .unwrap_or(matches.len() - 1)
     } else {
         matches
             .iter()
             .position(|(offset, _)| {
-                if skip_current { *offset > caret_bytes } else { *offset >= caret_bytes }
+                if skip_current {
+                    *offset > caret_bytes
+                } else {
+                    *offset >= caret_bytes
+                }
             })
             .unwrap_or(0)
     };
@@ -3880,12 +4007,52 @@ unsafe fn search_diff_with_current(app: &App, previous: bool, skip_current: bool
     );
 }
 
+#[cfg(test)]
 fn virtual_diff_search_matches(lines: &[VirtualDiffLine], query: &str) -> Vec<usize> {
     let query = query.to_lowercase();
     lines
         .iter()
         .enumerate()
         .filter_map(|(line, value)| value.text.to_lowercase().contains(&query).then_some(line))
+        .collect()
+}
+
+fn virtual_diff_line_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let folded_query = query.to_lowercase().chars().collect::<Vec<_>>();
+    if folded_query.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = Vec::new();
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        for lowercase in character.to_lowercase() {
+            folded.push((lowercase, start, end));
+        }
+    }
+    folded
+        .windows(folded_query.len())
+        .filter_map(|window| {
+            window
+                .iter()
+                .map(|(character, _, _)| *character)
+                .eq(folded_query.iter().copied())
+                .then(|| window[0].1..window[window.len() - 1].2)
+        })
+        .collect()
+}
+
+fn virtual_diff_search_occurrences(
+    lines: &[VirtualDiffLine],
+    query: &str,
+) -> Vec<(usize, usize, usize)> {
+    lines
+        .iter()
+        .enumerate()
+        .flat_map(|(row, line)| {
+            virtual_diff_line_match_ranges(&line.text, query)
+                .into_iter()
+                .map(move |range| (row, range.start, range.end))
+        })
         .collect()
 }
 
@@ -3905,12 +4072,6 @@ unsafe fn toggle_diff_whole_file(app: &mut App) {
 
 unsafe fn toggle_diff_side_by_side(app: &mut App) {
     app.diff_side_by_side = !app.diff_side_by_side;
-    if !app.full_diff_source.is_empty() {
-        let source = app.full_diff_source.clone();
-        unsafe { set_diff_text(app, &source) };
-    }
-    persist_win32_session(app);
-    unsafe { update_actions(app) };
     set_text(
         app.status_text,
         if app.diff_side_by_side {
@@ -3919,6 +4080,12 @@ unsafe fn toggle_diff_side_by_side(app: &mut App) {
             "Showing the unified diff."
         },
     );
+    if !app.full_diff_source.is_empty() {
+        let source = app.full_diff_source.clone();
+        unsafe { set_diff_text(app, &source) };
+    }
+    persist_win32_session(app);
+    unsafe { update_actions(app) };
 }
 
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
@@ -6211,8 +6378,7 @@ fn main_control_command_is_routed(id: u16, notification: u16) -> bool {
         ID_BROWSE_FILES => notification == BN_CLICKED,
         ID_STAGED_LIST | ID_UNSTAGED_LIST | ID_HISTORY_LIST | ID_VIRTUAL_DIFF => {
             notification == LBN_SELCHANGE
-                || (notification == LBN_DBLCLK
-                    && !matches!(id, ID_HISTORY_LIST | ID_VIRTUAL_DIFF))
+                || (notification == LBN_DBLCLK && !matches!(id, ID_HISTORY_LIST | ID_VIRTUAL_DIFF))
         }
         ID_BRANCH_LIST | ID_REMOTE_LIST | ID_TAG_LIST | ID_TOOL_LIST => {
             notification == CBN_SELCHANGE
@@ -6403,15 +6569,7 @@ unsafe extern "system" fn window_proc(
                 right: 0,
                 bottom: 0,
             };
-            if unsafe {
-                SendMessageW(
-                    tabs,
-                    0x130a,
-                    wparam,
-                    &mut rect as *mut Rect as isize,
-                )
-            } == 0
-            {
+            if unsafe { SendMessageW(tabs, 0x130a, wparam, &mut rect as *mut Rect as isize) } == 0 {
                 return -1;
             }
             let x = (rect.left + rect.right) / 2;
@@ -6438,17 +6596,11 @@ unsafe extern "system" fn window_proc(
             if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() {
                 unsafe { relayout(&mut state) };
                 if state.virtual_diff_active {
-                    let row_height = state
-                        .fonts
-                        .as_ref()
-                        .map_or(20, |fonts| virtual_diff_row_height(fonts.diff_line) as usize);
+                    let row_height = state.fonts.as_ref().map_or(20, |fonts| {
+                        virtual_diff_row_height(fonts.diff_line) as usize
+                    });
                     unsafe {
-                        SendMessageW(
-                            state.virtual_diff,
-                            LB_SETITEMHEIGHT,
-                            0,
-                            row_height as isize,
-                        );
+                        SendMessageW(state.virtual_diff, LB_SETITEMHEIGHT, 0, row_height as isize);
                     }
                 }
             }
@@ -6585,9 +6737,7 @@ unsafe extern "system" fn window_proc(
                 let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                     return 0;
                 };
-                if matches!(kind, ContextMenuKind::File)
-                    || control == state.virtual_diff
-                {
+                if matches!(kind, ContextMenuKind::File) || control == state.virtual_diff {
                     let mut client = point;
                     unsafe { ScreenToClient(control, &mut client) };
                     let packed = (client.x as u16 as usize) | ((client.y as u16 as usize) << 16);
@@ -7829,10 +7979,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         (ID_DIFF_PREVIOUS, "Previous Change", 704, 100),
         (ID_DIFF_SIDE_BY_SIDE, "Side by Side", 598, 100),
     ] {
-        let class = if matches!(
-            id,
-            ID_DIFF_NEXT | ID_DIFF_PREVIOUS | ID_DIFF_SIDE_BY_SIDE
-        ) {
+        let class = if matches!(id, ID_DIFF_NEXT | ID_DIFF_PREVIOUS | ID_DIFF_SIDE_BY_SIDE) {
             "BUTTON"
         } else {
             "STATIC"
@@ -8218,7 +8365,13 @@ unsafe fn hide_diff_hunk_tooltip(app: &mut App) {
     }
 }
 
-unsafe fn show_diff_hunk_tooltip(app: &mut App, client: Point, line: isize, header: &str) {
+unsafe fn show_diff_hunk_tooltip(
+    app: &mut App,
+    anchor: Handle,
+    client: Point,
+    line: isize,
+    header: &str,
+) {
     let Some(text) = diff_hunk_tooltip(header) else {
         unsafe { hide_diff_hunk_tooltip(app) };
         return;
@@ -8231,7 +8384,7 @@ unsafe fn show_diff_hunk_tooltip(app: &mut App, client: Point, line: isize, head
         app.diff_tooltip_line = Some(line);
     }
     let mut position = client;
-    unsafe { ClientToScreen(app.diff_view, &mut position) };
+    unsafe { ClientToScreen(anchor, &mut position) };
     let width = 380;
     let height = if text.contains("\nContext:") { 64 } else { 50 };
     let x = position.x + 14;
@@ -8293,7 +8446,7 @@ unsafe fn diff_hunk_tooltip_at_mouse(app: &mut App, lparam: isize) {
     .max(0) as usize;
     let header = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
     if header.starts_with("@@ ") {
-        unsafe { show_diff_hunk_tooltip(app, point, line, &header) };
+        unsafe { show_diff_hunk_tooltip(app, app.diff_view, point, line, &header) };
     } else {
         unsafe { hide_diff_hunk_tooltip(app) };
     }
@@ -8370,11 +8523,90 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     _subclass_id: usize,
     _reference_data: usize,
 ) -> isize {
-    const WM_GETOBJECT: u32 = 0x003d;
-    if message == WM_GETOBJECT {
-        return 0;
+    const LB_GETTEXT: u32 = 0x0189;
+    const LB_GETTEXTLEN: u32 = 0x018a;
+    const TME_LEAVE: u32 = 0x0000_0002;
+    let parent = unsafe { GetParent(window) };
+    let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+    if matches!(message, LB_GETTEXT | LB_GETTEXTLEN)
+        && !app.is_null()
+        && let Ok(state) = (unsafe { &*app }).try_borrow()
+        && let Some(line) = state.virtual_diff_lines.get(wparam)
+    {
+        let text = virtual_diff_accessible_text(line);
+        let wide = wide(&text);
+        if message == LB_GETTEXTLEN {
+            return wide.len().saturating_sub(1) as isize;
+        }
+        if lparam != 0 {
+            let capacity = wide.len().saturating_sub(1);
+            let destination = lparam as *mut u16;
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), destination, capacity + 1) };
+            return capacity as isize;
+        }
+        return -1;
     }
-    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    if matches!(message, WM_MOUSEMOVE | 0x02a3) {
+        if app.is_null() {
+            return result;
+        }
+        let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
+            return result;
+        };
+        if message == 0x02a3 {
+            unsafe { hide_diff_hunk_tooltip(&mut state) };
+            return result;
+        }
+        let (x, y) = mouse_position(lparam);
+        let point = Point { x, y };
+        let mut tracking = TrackMouseEvent {
+            size: std::mem::size_of::<TrackMouseEvent>() as u32,
+            flags: TME_LEAVE,
+            track: window,
+            hover_time: 0,
+        };
+        unsafe { TrackMouseEvent(&mut tracking) };
+        let packed = (point.x as u16 as usize) | ((point.y as u16 as usize) << 16);
+        let result = unsafe { SendMessageW(window, LB_ITEMFROMPOINT, packed, 0) } as isize;
+        let row = result as u32 & 0xffff;
+        if result >= 0
+            && (result as u32 & 0x1_0000) == 0
+            && let Some(header) = state
+                .virtual_diff_lines
+                .get(row as usize)
+                .map(|line| line.text.clone())
+                .filter(|text| text.starts_with("@@ "))
+        {
+            unsafe { show_diff_hunk_tooltip(&mut state, window, point, row as isize, &header) };
+        } else {
+            unsafe { hide_diff_hunk_tooltip(&mut state) };
+        }
+    }
+    result
+}
+
+fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
+    let kind = match (line.style, line.right_style) {
+        (Some(DiffLineStyle::Hunk), _) => "Hunk",
+        (Some(DiffLineStyle::Removal), Some(DiffLineStyle::Addition)) => "Replacement",
+        (Some(DiffLineStyle::Removal), _) => "Removed",
+        (_, Some(DiffLineStyle::Addition)) => "Added",
+        _ => "Context",
+    };
+    match (line.old_source_line, line.new_source_line) {
+        (Some(old), Some(new)) if old != new => {
+            format!(
+                "{kind}: source lines {} and {}: {}",
+                old + 1,
+                new + 1,
+                line.text
+            )
+        }
+        (Some(old), _) => format!("{kind}: source line {}: {}", old + 1, line.text),
+        (_, Some(new)) => format!("{kind}: source line {}: {}", new + 1, line.text),
+        _ => format!("{kind}: {}", line.text),
+    }
 }
 
 unsafe extern "system" fn diff_map_subclass_proc(
@@ -9443,11 +9675,10 @@ fn main_layout(
                 left + metadata_width / 2
             } else {
                 right
-            })
-                - (left
-                    + metadata_column
-                    + m.gap
-                    + branch_label_width.min((metadata_column - m.gap).max(1))))
+            }) - (left
+                + metadata_column
+                + m.gap
+                + branch_label_width.min((metadata_column - m.gap).max(1))))
             .min(metadata_column)
             .max(1),
             height: m.label,
@@ -9461,7 +9692,11 @@ fn main_layout(
             (right - story_left - details_width - refresh_width - m.gap * 2).max(m.scale(80));
         for (id, x, width) in [
             (ID_STORY_TITLE, story_left, title_width),
-            (ID_STORY_DETAILS, story_left + title_width + m.gap, details_width),
+            (
+                ID_STORY_DETAILS,
+                story_left + title_width + m.gap,
+                details_width,
+            ),
             (ID_STORY_REFRESH, right - refresh_width, refresh_width),
         ] {
             rects.push((
@@ -9650,10 +9885,7 @@ fn main_layout(
         (ID_DIFF_PREVIOUS, right - m.scale(218), m.scale(100)),
         (ID_DIFF_NEXT, right - m.scale(110), m.scale(100)),
     ] {
-        let (y, height) = if matches!(
-            id,
-            ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE
-        ) {
+        let (y, height) = if matches!(id, ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE) {
             (diff_header_top + 2, (m.label - 4).max(1))
         } else {
             (diff_header_top, m.label)
@@ -9972,7 +10204,7 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
     unsafe {
         ShowWindow(
             control_by_id(app, ID_DIFF_MAP),
-            if app.diff_options.whole_file && !app.virtual_diff_active {
+            if app.diff_options.whole_file {
                 SW_SHOW
             } else {
                 0
@@ -9982,11 +10214,24 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
     unsafe {
         let parent = GetParent(app.diff_view);
         let virtual_rect = if app.virtual_diff_active {
-            let mut gutter = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-            let mut diff = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut gutter = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut diff = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
             GetWindowRect(control_by_id(app, ID_DIFF_GUTTER), &mut gutter);
             GetWindowRect(app.diff_view, &mut diff);
-            let mut top_left = Point { x: gutter.left, y: gutter.top };
+            let mut top_left = Point {
+                x: gutter.left,
+                y: gutter.top,
+            };
             ScreenToClient(parent, &mut top_left);
             Some(LayoutRect {
                 x: top_left.x,
@@ -9998,16 +10243,12 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
             None
         };
         if let Some(rect) = virtual_rect {
-            MoveWindow(
-                app.virtual_diff,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                1,
-            );
+            MoveWindow(app.virtual_diff, rect.x, rect.y, rect.width, rect.height, 1);
         }
-        ShowWindow(app.diff_view, if app.virtual_diff_active { 0 } else { SW_SHOW });
+        ShowWindow(
+            app.diff_view,
+            if app.virtual_diff_active { 0 } else { SW_SHOW },
+        );
         ShowWindow(
             control_by_id(app, ID_DIFF_GUTTER),
             if app.virtual_diff_active { 0 } else { SW_SHOW },
@@ -10027,10 +10268,7 @@ unsafe fn resize_controls_pixels(app: &mut App, width: i32, height: i32) {
 }
 
 fn tcl_framed_control(id: u16) -> bool {
-    matches!(
-        id,
-        ID_HISTORY_LIST | ID_COMMIT_MESSAGE
-    )
+    matches!(id, ID_HISTORY_LIST | ID_COMMIT_MESSAGE)
 }
 
 unsafe fn draw_main_tcl_frames(window: Handle, app: &App, dc: Handle) {
@@ -10918,9 +11156,7 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             ID_COPY_PATH | ID_COPY_UNIX_PATH => unsafe {
                 copy_selected_file_path(app, id == ID_COPY_UNIX_PATH)
             },
-            ID_EDIT_COPY if app.virtual_diff_active => unsafe {
-                copy_virtual_diff_selection(app)
-            },
+            ID_EDIT_COPY if app.virtual_diff_active => unsafe { copy_virtual_diff_selection(app) },
             ID_EDIT_SELECT_ALL if app.virtual_diff_active => unsafe {
                 SendMessageW(app.virtual_diff, LB_SETSEL, 1, -1);
             },
@@ -11203,12 +11439,7 @@ unsafe fn edit_focused_control(id: u16) {
     if focus.is_null() {
         return;
     }
-    if focus == unsafe {
-        GetDlgItem(
-            GetParent(focus),
-            i32::from(ID_VIRTUAL_DIFF),
-        )
-    } {
+    if focus == unsafe { GetDlgItem(GetParent(focus), i32::from(ID_VIRTUAL_DIFF)) } {
         let parent = unsafe { GetParent(focus) };
         let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
         if !app.is_null()
@@ -11286,7 +11517,6 @@ unsafe fn copy_diff_all(app: &App) {
         SendMessageW(app.diff_view, WM_COPY, 0, 0);
         SendMessageW(app.diff_view, EM_SETSEL, start as usize, end as isize);
     }
-
 }
 
 unsafe fn copy_virtual_diff_selection(app: &App) {
@@ -11437,7 +11667,11 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         },
         (ID_TOGGLE_SUBMODULE, BN_CLICKED) => unsafe { toggle_selected_submodule(app) },
         (ID_HISTORY_LIST, LBN_SELCHANGE) => unsafe { select_commit(app) },
-        (ID_VIRTUAL_DIFF, LBN_SELCHANGE) => unsafe { update_actions(app) },
+        (ID_VIRTUAL_DIFF, LBN_SELCHANGE) => unsafe {
+            app.virtual_diff_search_active = None;
+            InvalidateRect(app.virtual_diff, null(), 1);
+            update_actions(app);
+        },
         (ID_TAB_CONTROLS, BN_CLICKED) => unsafe { show_tab_controls_menu(app) },
         (ID_EXPAND_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, true) },
         (ID_COLLAPSE_ALL_STORIES, BN_CLICKED) => unsafe { set_all_tab_groups(app, false) },
@@ -15981,39 +16215,50 @@ fn load_refresh_data(
     amend: bool,
     include_history: bool,
 ) -> io::Result<RefreshData> {
-    let (snapshot, refs, remotes, commits, comment_prefix, amend_metadata, gui_options, tags) =
-        std::thread::scope(|scope| {
-            let snapshot = scope.spawn(|| {
-                if amend {
-                    repository.amend_snapshot_for_gui()
-                } else {
-                    repository.snapshot_for_gui()
-                }
-            });
-            let refs = scope.spawn(|| repository.branches_and_remote_tracking());
-            let remotes = scope.spawn(|| repository.remotes());
-            let commits = include_history.then(|| scope.spawn(|| repository.recent_commits(30)));
-            let comment_prefix = scope.spawn(|| repository.commit_comment_prefix());
-            let amend_metadata = amend.then(|| scope.spawn(|| repository.last_commit_metadata()));
-            let gui_options = scope.spawn(|| {
-                repository
-                    .gui_behavior_options()
-                    .map_err(|error| error.to_string())
-            });
-            let tags = scope.spawn(|| repository.tags().map_err(|error| error.to_string()));
-            (
-                snapshot.join().expect("snapshot refresh worker panicked"),
-                refs.join().expect("ref refresh worker panicked"),
-                remotes.join().expect("remote refresh worker panicked"),
-                commits.map(|worker| worker.join().expect("history refresh worker panicked")),
-                comment_prefix
-                    .join()
-                    .expect("comment-prefix refresh worker panicked"),
-                amend_metadata.map(|worker| worker.join().expect("amend metadata worker panicked")),
-                gui_options.join().expect("GUI options worker panicked"),
-                tags.join().expect("tag refresh worker panicked"),
-            )
+    let (
+        snapshot,
+        refs,
+        remotes,
+        commits,
+        comment_prefix,
+        amend_metadata,
+        gui_options,
+        tab_size,
+        tags,
+    ) = std::thread::scope(|scope| {
+        let snapshot = scope.spawn(|| {
+            if amend {
+                repository.amend_snapshot_for_gui()
+            } else {
+                repository.snapshot_for_gui()
+            }
         });
+        let refs = scope.spawn(|| repository.branches_and_remote_tracking());
+        let remotes = scope.spawn(|| repository.remotes());
+        let commits = include_history.then(|| scope.spawn(|| repository.recent_commits(30)));
+        let comment_prefix = scope.spawn(|| repository.commit_comment_prefix());
+        let amend_metadata = amend.then(|| scope.spawn(|| repository.last_commit_metadata()));
+        let gui_options = scope.spawn(|| {
+            repository
+                .gui_behavior_options()
+                .map_err(|error| error.to_string())
+        });
+        let tab_size = scope.spawn(|| repository.tab_size().map_err(|error| error.to_string()));
+        let tags = scope.spawn(|| repository.tags().map_err(|error| error.to_string()));
+        (
+            snapshot.join().expect("snapshot refresh worker panicked"),
+            refs.join().expect("ref refresh worker panicked"),
+            remotes.join().expect("remote refresh worker panicked"),
+            commits.map(|worker| worker.join().expect("history refresh worker panicked")),
+            comment_prefix
+                .join()
+                .expect("comment-prefix refresh worker panicked"),
+            amend_metadata.map(|worker| worker.join().expect("amend metadata worker panicked")),
+            gui_options.join().expect("GUI options worker panicked"),
+            tab_size.join().expect("tab-size worker panicked"),
+            tags.join().expect("tag refresh worker panicked"),
+        )
+    });
     let snapshot = snapshot?;
     let (branches, remote_branches) = refs?;
     let remotes = remotes?;
@@ -16043,6 +16288,7 @@ fn load_refresh_data(
         comment_prefix,
         amend_metadata,
         gui_options,
+        tab_size,
         tags,
         ado_organization,
     })
@@ -16083,8 +16329,7 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
     let previous_virtual = if app.virtual_diff_restore.is_some() {
         app.virtual_diff_restore.take()
     } else if app.virtual_diff_active {
-        let count =
-            unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+        let count = unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
         let mut rows = vec![0i32; count];
         let selected_count = unsafe {
             SendMessageW(
@@ -16121,6 +16366,7 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
         comment_prefix,
         amend_metadata,
         gui_options,
+        tab_size,
         tags,
         ado_organization,
     } = data;
@@ -16235,6 +16481,16 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
             }
             Err(error) => Some(error.to_string()),
         };
+        let tab_size_error = match tab_size {
+            Ok(tab_size) => {
+                app.diff_tab_size = usize::from(tab_size);
+                None
+            }
+            Err(error) => {
+                app.diff_tab_size = 8;
+                Some(error)
+            }
+        };
         if options_error.is_some() {
             unsafe {
                 SendMessageW(control_by_id(app, ID_PRUNE), BM_SETCHECK, 0, 0);
@@ -16300,7 +16556,11 @@ unsafe fn apply_refresh_state(app: &mut App, include_history: bool, data: Refres
             );
         }
         unsafe { update_commit_label(app) };
-        if let Some(error) = tag_error.or(tool_error).or(options_error) {
+        if let Some(error) = tag_error
+            .or(tool_error)
+            .or(options_error)
+            .or(tab_size_error)
+        {
             set_text(app.status_text, &error);
         } else {
             let upstream = app.upstream.as_ref().map_or_else(
@@ -17799,9 +18059,11 @@ unsafe fn undo_revert(app: &mut App) {
 
 unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
     if app.virtual_diff_active {
-        let row = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }
-            .max(0) as usize;
-        let source_line = app.virtual_diff_lines.get(row)?.source_line;
+        let row = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let source_line = {
+            let line = app.virtual_diff_lines.get(row)?;
+            line.new_source_line.or(line.old_source_line)?
+        };
         return diff_position_at_source_line(&app.diff_source, source_line);
     }
     let mut start = 0u32;
@@ -17816,8 +18078,7 @@ unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
     };
     let _ = end;
     if !app.diff_side_by_side {
-        let text = get_text(app.diff_view);
-        return diff_position_at_utf16(&text, unsafe {
+        return diff_position_at_utf16(&app.diff_source, unsafe {
             rich_edit_position_to_crlf(app.diff_view, start as usize)
         });
     }
@@ -17829,8 +18090,7 @@ unsafe fn selected_diff_position(app: &App) -> Option<DiffPosition> {
 
 unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
     if app.virtual_diff_active {
-        let count =
-            unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+        let count = unsafe { SendMessageW(app.virtual_diff, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
         let mut rows = vec![0i32; count.max(1)];
         let copied = unsafe {
             SendMessageW(
@@ -17841,13 +18101,10 @@ unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
             )
         }
         .max(0) as usize;
-        let changes = rows[..copied.min(count)]
-            .iter()
-            .filter_map(|row| {
-                let source_line = app.virtual_diff_lines.get(*row as usize)?.source_line;
-                diff_change_at_source_line(&app.diff_source, source_line)
-            })
-            .collect::<Vec<_>>();
+        let changes = diff_changes_at_source_lines(
+            &app.diff_source,
+            virtual_diff_selected_source_lines(&app.virtual_diff_lines, &rows[..copied.min(count)]),
+        );
         return (!changes.is_empty()).then_some(changes);
     }
     let mut start = 0u32;
@@ -17862,7 +18119,7 @@ unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
     };
     if !app.diff_side_by_side {
         return diff_changes_in_utf16_range(
-            &get_text(app.diff_view),
+            &app.diff_source,
             unsafe { rich_edit_position_to_crlf(app.diff_view, start as usize) },
             unsafe { rich_edit_position_to_crlf(app.diff_view, end as usize) },
         );
@@ -17886,12 +18143,7 @@ unsafe fn selected_diff_changes(app: &App) -> Option<Vec<(usize, String)>> {
             source_lines.push(index);
         }
     }
-    source_lines.sort_unstable();
-    source_lines.dedup();
-    let changes = source_lines
-        .into_iter()
-        .filter_map(|line| diff_change_at_source_line(&app.diff_source, line))
-        .collect::<Vec<_>>();
+    let changes = diff_changes_at_source_lines(&app.diff_source, source_lines);
     (!changes.is_empty()).then_some(changes)
 }
 
@@ -17901,29 +18153,39 @@ unsafe fn rich_edit_position_to_crlf(control: Handle, position: usize) -> usize 
     position + line
 }
 
-#[cfg(test)]
-fn virtual_diff_selected_source_lines(
-    lines: &[VirtualDiffLine],
-    rows: &[i32],
-) -> Vec<usize> {
-    rows.iter()
-        .filter_map(|row| lines.get(*row as usize))
-        .map(|line| line.source_line)
-        .collect()
+/// Returns the sorted, de-duplicated diff source lines behind the selected virtual rows.
+fn virtual_diff_selected_source_lines(lines: &[VirtualDiffLine], rows: &[i32]) -> Vec<usize> {
+    let mut source_lines = rows
+        .iter()
+        .filter_map(|row| usize::try_from(*row).ok().and_then(|row| lines.get(row)))
+        .flat_map(|line| {
+            [line.old_source_line, line.new_source_line]
+                .into_iter()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    source_lines.sort_unstable();
+    source_lines.dedup();
+    source_lines
 }
 
 unsafe fn navigate_diff_change(app: &App, next: bool) {
     const EM_LINEFROMCHAR: u32 = 0x00c9;
     const EM_LINEINDEX: u32 = 0x00bb;
     if app.virtual_diff_active {
-        let current =
-            unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let current = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
         let changes = app
             .virtual_diff_lines
             .iter()
             .enumerate()
             .filter(|(_, line)| {
-                matches!(line.style, Some(DiffLineStyle::Addition | DiffLineStyle::Removal))
+                matches!(
+                    line.style,
+                    Some(DiffLineStyle::Addition | DiffLineStyle::Removal)
+                ) || matches!(
+                    line.right_style,
+                    Some(DiffLineStyle::Addition | DiffLineStyle::Removal)
+                )
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
@@ -17956,6 +18218,7 @@ unsafe fn navigate_diff_change(app: &App, next: bool) {
     unsafe { SendMessageW(app.diff_view, EM_GETSEL, &mut caret as *mut i32 as usize, 0) };
     let current_line = unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, caret as usize, 0) };
     let target_line = if app.diff_side_by_side {
+        let changed = diff_changed_source_lines(&app.diff_source);
         let changes = app
             .diff_display_lines
             .iter()
@@ -17964,9 +18227,7 @@ unsafe fn navigate_diff_change(app: &App, next: bool) {
                 [line.old_source_line, line.new_source_line]
                     .into_iter()
                     .flatten()
-                    .any(|source_line| {
-                        diff_change_at_source_line(&app.diff_source, source_line).is_some()
-                    })
+                    .any(|source_line| changed.get(source_line).copied().unwrap_or(false))
             })
             .map(|(line, _)| line as isize)
             .collect::<Vec<_>>();
@@ -18061,51 +18322,153 @@ enum DiffLineStyle {
     Removal,
 }
 
+impl DiffLineStyle {
+    const ALL: [Self; 3] = [Self::Hunk, Self::Addition, Self::Removal];
+
+    /// Foreground and background `COLORREF`s (0x00BBGGRR) shared by the native Rich Edit,
+    /// RTF stream, and virtual renderers.
+    fn colors(self, high_contrast: bool) -> (u32, u32) {
+        if high_contrast {
+            return unsafe { (GetSysColor(8), GetSysColor(5)) };
+        }
+        match self {
+            Self::Hunk => (0x0099_2f6b, 0x00f2_dee8),
+            Self::Addition => (0x0000_6400, 0x00e6_ffe6),
+            Self::Removal => (0x0000_00b4, 0x00e6_e6ff),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct DiffDisplayLine {
     old_source_line: Option<usize>,
     new_source_line: Option<usize>,
+    split_at: Option<usize>,
 }
 
 struct VirtualDiffLine {
     text: String,
     gutter: String,
     style: Option<DiffLineStyle>,
-    source_line: usize,
+    right_style: Option<DiffLineStyle>,
+    inline_change: Option<(usize, usize)>,
+    right_inline_change: Option<(usize, usize)>,
+    split_at: Option<usize>,
+    old_source_line: Option<usize>,
+    new_source_line: Option<usize>,
 }
 
 struct DiffRender {
     text: String,
+    utf16_len: usize,
     formats: Vec<(usize, usize, DiffLineStyle)>,
     lines: Vec<DiffDisplayLine>,
 }
 
+impl DiffRender {
+    fn append(&mut self, text: &str) {
+        self.utf16_len += text.encode_utf16().count();
+        self.text.push_str(text);
+    }
+
+    fn append_char(&mut self, character: char) {
+        self.utf16_len += character.len_utf16();
+        self.text.push(character);
+    }
+}
+
 type DiffSideLine = (usize, String, usize, bool);
 
-fn inline_changed_ranges(left: &str, right: &str) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
-    let left_chars = left.chars().collect::<Vec<_>>();
-    let right_chars = right.chars().collect::<Vec<_>>();
-    let prefix = left_chars
-        .iter()
-        .zip(&right_chars)
+/// Expands tabs to spaces with stops every `tab_size` columns starting at `origin`,
+/// matching Tcl's diff tab stops for display-only text.
+fn expand_diff_tabs(text: &str, origin: usize, tab_size: usize) -> String {
+    let tab_size = tab_size.max(1);
+    if !text.contains('\t') {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len() + tab_size);
+    let mut column = 0usize;
+    for character in text.chars() {
+        if character == '\t' {
+            let next = next_diff_tab_stop(column, origin, tab_size);
+            output.extend(std::iter::repeat_n(' ', next - column));
+            column = next;
+        } else {
+            output.push(character);
+            column += 1;
+        }
+    }
+    output
+}
+
+/// Display width in columns of `text` after `expand_diff_tabs`, without allocating.
+fn diff_tab_columns(text: &str, origin: usize, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    text.chars().fold(0, |column, character| {
+        if character == '\t' {
+            next_diff_tab_stop(column, origin, tab_size)
+        } else {
+            column + 1
+        }
+    })
+}
+
+fn next_diff_tab_stop(column: usize, origin: usize, tab_size: usize) -> usize {
+    if column < origin {
+        origin
+    } else {
+        origin + ((column - origin) / tab_size + 1) * tab_size
+    }
+}
+
+fn inline_changed_ranges(
+    left: &str,
+    right: &str,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    let prefix = left
+        .chars()
+        .zip(right.chars())
         .take_while(|(a, b)| a == b)
         .count();
-    let suffix = left_chars
-        .iter()
+    let suffix = left
+        .chars()
         .rev()
-        .zip(right_chars.iter().rev())
+        .zip(right.chars().rev())
         .take_while(|(a, b)| a == b)
         .count()
-        .min(left_chars.len().saturating_sub(prefix))
-        .min(right_chars.len().saturating_sub(prefix));
+        .min(left_len.saturating_sub(prefix))
+        .min(right_len.saturating_sub(prefix));
     (
-        prefix..left_chars.len().saturating_sub(suffix),
-        prefix..right_chars.len().saturating_sub(suffix),
+        prefix..left_len.saturating_sub(suffix),
+        prefix..right_len.saturating_sub(suffix),
     )
 }
 
 fn chars_to_utf16(text: &str, count: usize) -> usize {
-    text.chars().take(count).collect::<String>().encode_utf16().count()
+    text.chars().take(count).map(char::len_utf16).sum()
+}
+
+fn char_range_to_byte_range(
+    text: &str,
+    range: std::ops::Range<usize>,
+    max_chars: usize,
+) -> Option<(usize, usize)> {
+    let start = range.start.min(max_chars);
+    let end = range.end.min(max_chars);
+    if start >= end {
+        return None;
+    }
+    let start_byte = text
+        .char_indices()
+        .nth(start)
+        .map_or(text.len(), |(offset, _)| offset);
+    let end_byte = text
+        .char_indices()
+        .nth(end)
+        .map_or(text.len(), |(offset, _)| offset);
+    Some((start_byte, end_byte))
 }
 
 fn diff_line_similarity(left: &str, right: &str) -> f32 {
@@ -18114,23 +18477,22 @@ fn diff_line_similarity(left: &str, right: &str) -> f32 {
     if left.is_empty() || right.is_empty() {
         return 0.0;
     }
-    let left_chars = left.chars().collect::<Vec<_>>();
-    let right_chars = right.chars().collect::<Vec<_>>();
-    let common_prefix = left_chars
-        .iter()
-        .zip(&right_chars)
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    let common_prefix = left
+        .chars()
+        .zip(right.chars())
         .take_while(|(a, b)| a == b)
         .count();
-    let common_suffix = left_chars
-        .iter()
+    let common_suffix = left
+        .chars()
         .rev()
-        .zip(right_chars.iter().rev())
+        .zip(right.chars().rev())
         .take_while(|(a, b)| a == b)
         .count()
-        .min(left_chars.len().saturating_sub(common_prefix))
-        .min(right_chars.len().saturating_sub(common_prefix));
-    ((common_prefix + common_suffix) as f32)
-        / (left_chars.len().max(right_chars.len()) as f32)
+        .min(left_len.saturating_sub(common_prefix))
+        .min(right_len.saturating_sub(common_prefix));
+    ((common_prefix + common_suffix) as f32) / (left_len.max(right_len) as f32)
 }
 
 fn flush_side_by_side_change_block(
@@ -18159,7 +18521,10 @@ fn flush_side_by_side_change_block(
             push_side_by_side_row(
                 render,
                 Some(removal),
-                Some(additions[index].clone()),
+                Some(std::mem::replace(
+                    &mut additions[index],
+                    (0, String::new(), 0, false),
+                )),
                 left_width,
                 " │ ",
             );
@@ -18202,11 +18567,8 @@ fn push_side_by_side_row(
     separator: &str,
 ) {
     const CONTENT_PREFIX_LEN: usize = 7;
-    let start = render.text.encode_utf16().count();
-    let source_line = DiffDisplayLine {
-        old_source_line: left.as_ref().map(|(index, _, _, _)| *index),
-        new_source_line: right.as_ref().map(|(index, _, _, _)| *index),
-    };
+    let start = render.utf16_len;
+    let row_start = render.text.len();
     let left_text = left
         .as_ref()
         .map(|(_, text, number, _)| format!("{number:>5}  {text}"))
@@ -18217,12 +18579,13 @@ fn push_side_by_side_row(
         .unwrap_or_default();
     let left_text = left_text.chars().take(left_width).collect::<String>();
     let left_padding = " ".repeat(left_width.saturating_sub(left_text.chars().count()));
-    render.text.push_str(&left_text);
-    render.text.push_str(&left_padding);
-    render.text.push_str(separator);
-    let right_start = render.text.encode_utf16().count();
-    render.text.push_str(&right_text);
-    render.text.push('\n');
+    render.append(&left_text);
+    render.append(&left_padding);
+    render.append(separator);
+    let split_at = render.text.len() - row_start;
+    let right_start = render.utf16_len;
+    render.append(&right_text);
+    render.append_char('\n');
     let inline_prefix = match (left.as_ref(), right.as_ref()) {
         (Some((_, left, _, true)), Some((_, right, _, true))) => {
             Some(inline_changed_ranges(left, right))
@@ -18255,20 +18618,8 @@ fn push_side_by_side_row(
         && left_content_start < left_content_end
     {
         render.formats.push((
-            start
-                + left_text
-                    .chars()
-                    .take(left_content_start)
-                    .collect::<String>()
-                    .encode_utf16()
-                    .count(),
-            start
-                + left_text
-                    .chars()
-                    .take(left_content_end)
-                    .collect::<String>()
-                    .encode_utf16()
-                    .count(),
+            start + chars_to_utf16(&left_text, left_content_start),
+            start + chars_to_utf16(&left_text, left_content_end),
             DiffLineStyle::Removal,
         ));
     }
@@ -18276,27 +18627,24 @@ fn push_side_by_side_row(
         && right_content_start < right_content_end
     {
         render.formats.push((
-            right_start
-                + right_text
-                    .chars()
-                    .take(right_content_start)
-                    .collect::<String>()
-                    .encode_utf16()
-                    .count(),
-            right_start
-                + right_text
-                    .chars()
-                    .take(right_content_end)
-                    .collect::<String>()
-                    .encode_utf16()
-                    .count(),
+            right_start + chars_to_utf16(&right_text, right_content_start),
+            right_start + chars_to_utf16(&right_text, right_content_end),
             DiffLineStyle::Addition,
         ));
     }
-    render.lines.push(source_line);
+    render.lines.push(DiffDisplayLine {
+        old_source_line: left.as_ref().map(|(index, _, _, _)| *index),
+        new_source_line: right.as_ref().map(|(index, _, _, _)| *index),
+        split_at: Some(split_at),
+    });
 }
 
+#[cfg(test)]
 fn side_by_side_diff_render(text: &str) -> DiffRender {
+    side_by_side_diff_render_with_tab_size(text, 8)
+}
+
+fn side_by_side_diff_render_with_tab_size(text: &str, tab_size: usize) -> DiffRender {
     let text = diff_display_text(text);
     let source_lines = text.lines().collect::<Vec<_>>();
     let left_width = source_lines
@@ -18306,12 +18654,13 @@ fn side_by_side_diff_render(text: &str) -> DiffRender {
                 && !line.starts_with("--- ")
                 && !line.starts_with("+++ ")
         })
-        .map(|line| 7 + line.chars().count().saturating_sub(1))
+        .map(|line| 7 + diff_tab_columns(line.get(1..).unwrap_or_default(), 0, tab_size))
         .max()
         .unwrap_or(48)
         .clamp(32, 96);
     let mut render = DiffRender {
         text: String::new(),
+        utf16_len: 0,
         formats: Vec::new(),
         lines: Vec::new(),
     };
@@ -18327,9 +18676,9 @@ fn side_by_side_diff_render(text: &str) -> DiffRender {
     for (source_index, source) in source_lines.into_iter().enumerate() {
         if source.starts_with("@@ ") {
             flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
-            let start = render.text.encode_utf16().count();
-            render.text.push_str(source);
-            render.text.push('\n');
+            let start = render.utf16_len;
+            render.append(source);
+            render.append_char('\n');
             render.formats.push((
                 start,
                 start + source.encode_utf16().count(),
@@ -18338,20 +18687,31 @@ fn side_by_side_diff_render(text: &str) -> DiffRender {
             render.lines.push(DiffDisplayLine {
                 old_source_line: Some(source_index),
                 new_source_line: Some(source_index),
+                split_at: None,
             });
             if let Some((old, new)) = diff_hunk_line_numbers(source) {
                 old_line = old;
                 new_line = new;
             }
         } else if source.starts_with('-') && !source.starts_with("--- ") {
-            pending_removals.push((source_index, source[1..].to_owned(), old_line, true));
+            pending_removals.push((
+                source_index,
+                expand_diff_tabs(&source[1..], 0, tab_size),
+                old_line,
+                true,
+            ));
             old_line += 1;
         } else if source.starts_with('+') && !source.starts_with("+++ ") {
-            pending_additions.push((source_index, source[1..].to_owned(), new_line, true));
+            pending_additions.push((
+                source_index,
+                expand_diff_tabs(&source[1..], 0, tab_size),
+                new_line,
+                true,
+            ));
             new_line += 1;
         } else if source.starts_with(' ') {
             flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
-            let content = source[1..].to_owned();
+            let content = expand_diff_tabs(&source[1..], 0, tab_size);
             push_side_by_side_row(
                 &mut render,
                 Some((source_index, content.clone(), old_line, false)),
@@ -18363,13 +18723,273 @@ fn side_by_side_diff_render(text: &str) -> DiffRender {
             new_line += 1;
         } else {
             flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
-            render.text.push_str(source);
-            render.text.push('\n');
+            render.append(source);
+            render.append_char('\n');
             render.lines.push(DiffDisplayLine::default());
         }
     }
     flush_changes(&mut render, &mut pending_removals, &mut pending_additions);
     render
+}
+
+fn guaranteed_side_by_side_virtual(text: &str, format_limit: usize) -> bool {
+    let changed_lines = text
+        .lines()
+        .skip_while(|line| !line.starts_with("@@ "))
+        .filter(|line| {
+            (line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- "))
+        })
+        .count();
+    changed_lines > format_limit.saturating_mul(2)
+}
+
+struct DirectVirtualSideLine<'a> {
+    source_index: usize,
+    text: std::borrow::Cow<'a, str>,
+    number: usize,
+    changed: bool,
+}
+
+impl<'a> DirectVirtualSideLine<'a> {
+    fn new(
+        source_index: usize,
+        text: &'a str,
+        number: usize,
+        changed: bool,
+        tab_size: usize,
+    ) -> Self {
+        Self {
+            source_index,
+            text: if text.contains('\t') {
+                std::borrow::Cow::Owned(expand_diff_tabs(text, 0, tab_size))
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            },
+            number,
+            changed,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            source_index: 0,
+            text: std::borrow::Cow::Borrowed(""),
+            number: 0,
+            changed: false,
+        }
+    }
+}
+
+fn side_by_side_virtual_lines_direct(
+    source: &str,
+    display: &str,
+    tab_size: usize,
+) -> Vec<VirtualDiffLine> {
+    let display_offset = source
+        .lines()
+        .position(|line| line.starts_with("@@ "))
+        .unwrap_or(0);
+    let source_lines = display.lines().collect::<Vec<_>>();
+    let left_width = source_lines
+        .iter()
+        .filter(|line| {
+            line.starts_with(['-', ' ', '+'])
+                && !line.starts_with("--- ")
+                && !line.starts_with("+++ ")
+        })
+        .map(|line| 7 + diff_tab_columns(line.get(1..).unwrap_or_default(), 0, tab_size))
+        .max()
+        .unwrap_or(48)
+        .clamp(32, 96);
+    let mut output = Vec::with_capacity(source_lines.len());
+    let mut pending_removals = Vec::new();
+    let mut pending_additions = Vec::new();
+    let mut old_line = 0usize;
+    let mut new_line = 0usize;
+
+    let flush = |output: &mut Vec<VirtualDiffLine>,
+                 removals: &mut Vec<DirectVirtualSideLine<'_>>,
+                 additions: &mut Vec<DirectVirtualSideLine<'_>>| {
+        let mut used = vec![false; additions.len()];
+        let large = removals.len() > 256 || additions.len() > 256;
+        for (removal_index, removal) in removals.drain(..).enumerate() {
+            let pair = if large {
+                (removal_index < additions.len()).then_some(removal_index)
+            } else {
+                additions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !used[*index])
+                    .map(|(index, addition)| {
+                        (index, diff_line_similarity(&removal.text, &addition.text))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|(_, score)| *score >= 0.2)
+                    .map(|(index, _)| index)
+            };
+            if let Some(index) = pair {
+                used[index] = true;
+                output.push(side_by_side_virtual_row_direct(
+                    Some(removal),
+                    Some(std::mem::replace(
+                        &mut additions[index],
+                        DirectVirtualSideLine::empty(),
+                    )),
+                    left_width,
+                    display_offset,
+                ));
+            } else {
+                output.push(side_by_side_virtual_row_direct(
+                    Some(removal),
+                    None,
+                    left_width,
+                    display_offset,
+                ));
+            }
+        }
+        for (index, addition) in additions.drain(..).enumerate() {
+            if !used[index] {
+                output.push(side_by_side_virtual_row_direct(
+                    None,
+                    Some(addition),
+                    left_width,
+                    display_offset,
+                ));
+            }
+        }
+    };
+
+    for (source_index, source) in source_lines.into_iter().enumerate() {
+        if source.starts_with("@@ ") {
+            flush(&mut output, &mut pending_removals, &mut pending_additions);
+            output.push(VirtualDiffLine {
+                text: source.to_owned(),
+                gutter: String::new(),
+                style: Some(DiffLineStyle::Hunk),
+                right_style: None,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: None,
+                old_source_line: Some(display_offset + source_index),
+                new_source_line: Some(display_offset + source_index),
+            });
+            if let Some((old, new)) = diff_hunk_line_numbers(source) {
+                old_line = old;
+                new_line = new;
+            }
+        } else if source.starts_with('-') && !source.starts_with("--- ") {
+            pending_removals.push(DirectVirtualSideLine::new(
+                source_index,
+                &source[1..],
+                old_line,
+                true,
+                tab_size,
+            ));
+            old_line += 1;
+        } else if source.starts_with('+') && !source.starts_with("+++ ") {
+            pending_additions.push(DirectVirtualSideLine::new(
+                source_index,
+                &source[1..],
+                new_line,
+                true,
+                tab_size,
+            ));
+            new_line += 1;
+        } else if source.starts_with(' ') {
+            flush(&mut output, &mut pending_removals, &mut pending_additions);
+            let content =
+                DirectVirtualSideLine::new(source_index, &source[1..], old_line, false, tab_size);
+            output.push(side_by_side_virtual_row_direct(
+                Some(DirectVirtualSideLine::new(
+                    source_index,
+                    &source[1..],
+                    old_line,
+                    false,
+                    tab_size,
+                )),
+                Some(content),
+                left_width,
+                display_offset,
+            ));
+            old_line += 1;
+            new_line += 1;
+        } else {
+            flush(&mut output, &mut pending_removals, &mut pending_additions);
+            output.push(VirtualDiffLine {
+                text: source.to_owned(),
+                gutter: String::new(),
+                style: None,
+                right_style: None,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: None,
+                old_source_line: Some(display_offset + source_index),
+                new_source_line: Some(display_offset + source_index),
+            });
+        }
+    }
+    flush(&mut output, &mut pending_removals, &mut pending_additions);
+    output
+}
+
+fn side_by_side_virtual_row_direct(
+    left: Option<DirectVirtualSideLine<'_>>,
+    right: Option<DirectVirtualSideLine<'_>>,
+    left_width: usize,
+    display_offset: usize,
+) -> VirtualDiffLine {
+    use std::fmt::Write as _;
+
+    let estimated_right = right.as_ref().map_or(0, |line| 7 + line.text.len());
+    let mut text = String::with_capacity(left_width + " │ ".len() + estimated_right);
+    let mut left_columns = 0;
+    if let Some(line) = left.as_ref() {
+        let _ = write!(text, "{:>5}  ", line.number);
+        left_columns = 7;
+        for character in line.text.chars().take(left_width - left_columns) {
+            text.push(character);
+            left_columns += 1;
+        }
+    }
+    text.extend(std::iter::repeat_n(' ', left_width - left_columns));
+    text.push_str(" │ ");
+    let split_at = text.len();
+    if let Some(line) = right.as_ref() {
+        let _ = write!(text, "{:>5}  {}", line.number, line.text);
+    }
+    let (inline_change, right_inline_change) = match (left.as_ref(), right.as_ref()) {
+        (Some(left), Some(right)) if left.changed && right.changed => {
+            let (left_range, right_range) =
+                inline_changed_ranges(left.text.as_ref(), right.text.as_ref());
+            (
+                char_range_to_byte_range(
+                    left.text.as_ref(),
+                    left_range,
+                    left_width.saturating_sub(7),
+                )
+                .map(|(start, end)| (7 + start, 7 + end)),
+                char_range_to_byte_range(right.text.as_ref(), right_range, usize::MAX)
+                    .map(|(start, end)| (split_at + 7 + start, split_at + 7 + end)),
+            )
+        }
+        _ => (None, None),
+    };
+    VirtualDiffLine {
+        text,
+        gutter: String::new(),
+        style: left
+            .as_ref()
+            .and_then(|line| line.changed.then_some(DiffLineStyle::Removal)),
+        right_style: right
+            .as_ref()
+            .and_then(|line| line.changed.then_some(DiffLineStyle::Addition)),
+        inline_change,
+        right_inline_change,
+        split_at: Some(split_at),
+        old_source_line: left.map(|line| display_offset + line.source_index),
+        new_source_line: right.map(|line| display_offset + line.source_index),
+    }
 }
 
 #[cfg(test)]
@@ -18449,24 +19069,55 @@ fn diff_position_at_source_line(text: &str, selected_line: usize) -> Option<Diff
     None
 }
 
-fn diff_change_at_source_line(text: &str, selected_line: usize) -> Option<(usize, String)> {
+/// Marks which diff source lines are stageable `+`/`-` changes, in one pass.
+fn diff_changed_source_lines(text: &str) -> Vec<bool> {
+    let mut in_hunk = false;
+    text.lines()
+        .map(|line| {
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+            in_hunk
+                && ((line.starts_with('+') && !line.starts_with("+++ "))
+                    || (line.starts_with('-') && !line.starts_with("--- ")))
+        })
+        .collect()
+}
+
+/// Resolves selected diff source lines to partial-staging changes in a single pass, so
+/// large selections stay linear in the diff size instead of rescanning it per line.
+fn diff_changes_at_source_lines(
+    text: &str,
+    source_lines: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, String)> {
+    let mut wanted = source_lines.into_iter().collect::<Vec<_>>();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut wanted = wanted.into_iter().peekable();
     let mut in_hunk = false;
     let mut change_count = 0;
+    let mut changes = Vec::new();
     for (line_index, line) in text.lines().enumerate() {
+        let Some(&next) = wanted.peek() else {
+            break;
+        };
         if line.starts_with("@@ ") {
             in_hunk = true;
         }
         let is_change = in_hunk
             && ((line.starts_with('+') && !line.starts_with("+++ "))
                 || (line.starts_with('-') && !line.starts_with("--- ")));
-        if line_index == selected_line {
-            return is_change.then(|| (change_count, line.to_owned()));
+        if line_index == next {
+            wanted.next();
+            if is_change {
+                changes.push((change_count, line.to_owned()));
+            }
         }
         if is_change {
             change_count += 1;
         }
     }
-    None
+    changes
 }
 
 fn diff_changes_in_utf16_range(
@@ -19246,45 +19897,60 @@ unsafe fn draw_colored_header(draw: &DrawItemStruct) {
 
 unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
     const ODS_SELECTED: u32 = 0x0001;
+    const ODS_FOCUS: u32 = 0x0010;
     const TRANSPARENT: i32 = 1;
+    const COLOR_HIGHLIGHT: i32 = 13;
+    const COLOR_HIGHLIGHTTEXT: i32 = 14;
+    const COLOR_GRAYTEXT: i32 = 17;
     let Some(line) = app.virtual_diff_lines.get(draw.item_id as usize) else {
         return;
     };
     let selected = draw.item_state & ODS_SELECTED != 0;
-    let background = if selected {
-        file_list_selection_colors(unsafe { GetFocus() } == draw.item_window).0
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let colors = |style: Option<DiffLineStyle>| virtual_diff_colors(style, high_contrast);
+    let base_style = if line.inline_change.is_some() {
+        None
     } else {
-        match line.style {
-            Some(DiffLineStyle::Hunk) => 0x00f2_dee8,
-            Some(DiffLineStyle::Addition) => 0x00e6_ffe6,
-            Some(DiffLineStyle::Removal) => 0x00e6_e6_ff,
-            None => 0x00ff_ffff,
-        }
+        line.style
     };
-    let brush = unsafe { CreateSolidBrush(background) };
-    unsafe { FillRect(draw.dc, &draw.item_rect, brush) };
-    if !brush.is_null() {
-        unsafe { DeleteObject(brush) };
-    }
+    let right_base_style = if line.right_inline_change.is_some() {
+        None
+    } else {
+        line.right_style
+    };
+    let (foreground, background) = if selected {
+        if high_contrast {
+            unsafe {
+                (
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                    GetSysColor(COLOR_HIGHLIGHT),
+                )
+            }
+        } else {
+            let (background, foreground) =
+                file_list_selection_colors(unsafe { GetFocus() } == draw.item_window);
+            (foreground, background)
+        }
+    } else {
+        colors(base_style)
+    };
+    fill_solid(draw.dc, &draw.item_rect, background);
     let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
     let previous = if font.is_null() {
         null_mut()
     } else {
         unsafe { SelectObject(draw.dc, font) }
     };
-    let foreground = if selected {
-        file_list_selection_colors(unsafe { GetFocus() } == draw.item_window).1
-    } else {
-        match line.style {
-            Some(DiffLineStyle::Hunk) => 0x0099_2f6b,
-            Some(DiffLineStyle::Addition) => 0x0000_6400,
-            Some(DiffLineStyle::Removal) => 0x0000_00b4,
-            None => 0x0000_0000,
-        }
-    };
     unsafe {
         SetBkMode(draw.dc, TRANSPARENT);
-        SetTextColor(draw.dc, 0x0088_8888);
+        SetTextColor(
+            draw.dc,
+            if high_contrast && !selected {
+                GetSysColor(COLOR_GRAYTEXT)
+            } else {
+                0x0088_8888
+            },
+        );
     }
     let gutter = wide(&line.gutter);
     unsafe {
@@ -19297,19 +19963,305 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
         );
         SetTextColor(draw.dc, foreground);
     }
-    let text = wide(&line.text);
-    unsafe {
-        TextOutW(
-            draw.dc,
-            draw.item_rect.left
-                + virtual_diff_gutter_width(GetDpiForWindow(draw.item_window)),
-            draw.item_rect.top,
-            text.as_ptr(),
-            text.len().saturating_sub(1) as i32,
-        );
+    let text_x = draw.item_rect.left
+        + if app.diff_side_by_side {
+            5
+        } else {
+            virtual_diff_gutter_width(unsafe { GetDpiForWindow(draw.item_window) })
+        };
+    let tabs = unsafe { VirtualDiffTabs::for_dc(draw.dc, text_x, app.diff_tab_size) };
+    let search_ranges = virtual_diff_line_match_ranges(&line.text, &app.diff_search);
+    let active_search = app
+        .virtual_diff_search_active
+        .filter(|(row, _, _)| *row == draw.item_id as usize);
+    match line.split_at.filter(|_| !selected) {
+        Some(split_at) => {
+            // Side-by-side column text is tab-expanded during rendering, so the left
+            // column's plain extent is its exact width.
+            let left = wide(&line.text[..split_at]);
+            let right = wide(&line.text[split_at..]);
+            let split_x = text_x + unsafe { tabs.extent(draw.dc, &left) };
+            let (right_foreground, right_background) = colors(right_base_style);
+            fill_solid(
+                draw.dc,
+                &Rect {
+                    left: split_x,
+                    ..draw.item_rect
+                },
+                right_background,
+            );
+            if !selected {
+                unsafe {
+                    paint_virtual_inline_change(
+                        draw.dc,
+                        &tabs,
+                        text_x,
+                        draw.item_rect.top,
+                        draw.item_rect.bottom,
+                        &line.text,
+                        line.inline_change,
+                        line.style,
+                    );
+                    paint_virtual_inline_change(
+                        draw.dc,
+                        &tabs,
+                        text_x,
+                        draw.item_rect.top,
+                        draw.item_rect.bottom,
+                        &line.text,
+                        line.right_inline_change,
+                        line.right_style,
+                    );
+                }
+            }
+            unsafe {
+                tabs.draw_search_highlights(
+                    draw.dc,
+                    text_x,
+                    draw.item_rect.top,
+                    draw.item_rect.bottom,
+                    &line.text,
+                    &search_ranges,
+                    active_search,
+                )
+            };
+            unsafe {
+                tabs.draw(draw.dc, text_x, draw.item_rect.top, &left);
+                SetTextColor(draw.dc, right_foreground);
+                tabs.draw(draw.dc, split_x, draw.item_rect.top, &right);
+            }
+        }
+        None => unsafe {
+            if !selected {
+                paint_virtual_inline_change(
+                    draw.dc,
+                    &tabs,
+                    text_x,
+                    draw.item_rect.top,
+                    draw.item_rect.bottom,
+                    &line.text,
+                    line.inline_change,
+                    line.style,
+                );
+            }
+            tabs.draw_search_highlights(
+                draw.dc,
+                text_x,
+                draw.item_rect.top,
+                draw.item_rect.bottom,
+                &line.text,
+                &search_ranges,
+                active_search,
+            );
+            tabs.draw(draw.dc, text_x, draw.item_rect.top, &wide(&line.text));
+        },
     }
     if !previous.is_null() {
         unsafe { SelectObject(draw.dc, previous) };
+    }
+    if draw.item_state & ODS_FOCUS != 0 {
+        let focus = Rect {
+            left: draw.item_rect.left + 1,
+            top: draw.item_rect.top + 1,
+            right: draw.item_rect.right - 1,
+            bottom: draw.item_rect.bottom - 1,
+        };
+        unsafe { DrawFocusRect(draw.dc, &focus) };
+    }
+
+    fn fill_solid(dc: Handle, rect: &Rect, color: u32) {
+        let brush = unsafe { CreateSolidBrush(color) };
+        if !brush.is_null() {
+            unsafe {
+                FillRect(dc, rect, brush);
+                DeleteObject(brush);
+            }
+        }
+    }
+}
+
+/// Foreground and background for an unselected virtual diff row. High contrast uses the
+/// system window colors, like the owner-drawn file lists, instead of fixed diff tints.
+fn virtual_diff_colors(style: Option<DiffLineStyle>, high_contrast: bool) -> (u32, u32) {
+    const COLOR_WINDOW: i32 = 5;
+    const COLOR_WINDOWTEXT: i32 = 8;
+    if high_contrast {
+        return unsafe { (GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOW)) };
+    }
+    style.map_or((0x0000_0000, 0x00ff_ffff), |style| {
+        style.colors(high_contrast)
+    })
+}
+
+unsafe fn paint_virtual_inline_change(
+    dc: Handle,
+    tabs: &VirtualDiffTabs,
+    text_x: i32,
+    top: i32,
+    bottom: i32,
+    text: &str,
+    range: Option<(usize, usize)>,
+    style: Option<DiffLineStyle>,
+) {
+    let Some((start, end)) = range.filter(|(start, end)| {
+        *start < *end
+            && *end <= text.len()
+            && text.is_char_boundary(*start)
+            && text.is_char_boundary(*end)
+    }) else {
+        return;
+    };
+    let Some(style) = style else {
+        return;
+    };
+    let (_, background) = style.colors(unsafe { high_contrast_enabled() });
+    let left = wide(&expand_diff_tabs(&text[..start], 1, tabs.tab_size));
+    let through = wide(&expand_diff_tabs(&text[..end], 1, tabs.tab_size));
+    let mut left_extent = Point { x: 0, y: 0 };
+    let mut through_extent = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(
+            dc,
+            left.as_ptr(),
+            left.len().saturating_sub(1) as i32,
+            &mut left_extent,
+        );
+        GetTextExtentPoint32W(
+            dc,
+            through.as_ptr(),
+            through.len().saturating_sub(1) as i32,
+            &mut through_extent,
+        );
+    }
+    let brush = unsafe { CreateSolidBrush(background) };
+    if !brush.is_null() {
+        unsafe {
+            FillRect(
+                dc,
+                &Rect {
+                    left: text_x + left_extent.x,
+                    top,
+                    right: text_x + through_extent.x,
+                    bottom,
+                },
+                brush,
+            );
+            DeleteObject(brush);
+        }
+    }
+}
+
+/// Tab stops for virtual diff rows, matching Tcl's diff view: every configured
+/// `gui.tabsize` digit widths, offset one column so code after the `+`/`-`/` `
+/// prefix aligns as it does in the file.
+struct VirtualDiffTabs {
+    interval: i32,
+    origin: i32,
+    tab_size: usize,
+}
+
+impl VirtualDiffTabs {
+    unsafe fn for_dc(dc: Handle, text_x: i32, tab_size: usize) -> Self {
+        let digit = wide("0");
+        let mut size = Point { x: 0, y: 0 };
+        unsafe { GetTextExtentPoint32W(dc, digit.as_ptr(), 1, &mut size) };
+        let width = size.x.max(1);
+        Self {
+            interval: width * tab_size.max(1) as i32,
+            origin: text_x + width,
+            tab_size: tab_size.max(1),
+        }
+    }
+
+    unsafe fn draw(&self, dc: Handle, x: i32, y: i32, text: &[u16]) {
+        let tabs = [self.interval];
+        unsafe {
+            TabbedTextOutW(
+                dc,
+                x,
+                y,
+                text.as_ptr(),
+                text.len().saturating_sub(1) as i32,
+                1,
+                tabs.as_ptr(),
+                self.origin,
+            )
+        };
+    }
+
+    unsafe fn extent(&self, dc: Handle, text: &[u16]) -> i32 {
+        let tabs = [self.interval];
+        let extent = unsafe {
+            GetTabbedTextExtentW(
+                dc,
+                text.as_ptr(),
+                text.len().saturating_sub(1) as i32,
+                1,
+                tabs.as_ptr(),
+            )
+        };
+        (extent & 0xffff) as i32
+    }
+
+    unsafe fn draw_search_highlights(
+        &self,
+        dc: Handle,
+        x: i32,
+        top: i32,
+        bottom: i32,
+        text: &str,
+        ranges: &[std::ops::Range<usize>],
+        active: Option<(usize, usize, usize)>,
+    ) {
+        const MATCH_COLOR: u32 = 0x00cc_eeff;
+        const ACTIVE_MATCH_COLOR: u32 = 0x0077_ddff;
+        for range in ranges {
+            let prefix = expand_diff_tabs(&text[..range.start], 1, self.tab_size);
+            let through = expand_diff_tabs(&text[..range.end], 1, self.tab_size);
+            let prefix = wide(&prefix);
+            let through = wide(&through);
+            let mut start_size = Point { x: 0, y: 0 };
+            let mut end_size = Point { x: 0, y: 0 };
+            unsafe {
+                GetTextExtentPoint32W(
+                    dc,
+                    prefix.as_ptr(),
+                    prefix.len().saturating_sub(1) as i32,
+                    &mut start_size,
+                );
+                GetTextExtentPoint32W(
+                    dc,
+                    through.as_ptr(),
+                    through.len().saturating_sub(1) as i32,
+                    &mut end_size,
+                );
+            }
+            let start = x + start_size.x;
+            let end = x + end_size.x;
+            let color = if active.is_some_and(|(_, active_start, active_end)| {
+                active_start == range.start && active_end == range.end
+            }) {
+                ACTIVE_MATCH_COLOR
+            } else {
+                MATCH_COLOR
+            };
+            let brush = unsafe { CreateSolidBrush(color) };
+            if !brush.is_null() {
+                unsafe {
+                    FillRect(
+                        dc,
+                        &Rect {
+                            left: start,
+                            top,
+                            right: end.max(start + 1),
+                            bottom,
+                        },
+                        brush,
+                    );
+                    DeleteObject(brush);
+                }
+            }
+        }
     }
 }
 
@@ -19421,15 +20373,19 @@ fn file_status_glyph(status: &FileStatus, staged: bool) -> char {
 }
 
 fn diff_display_text(text: &str) -> String {
+    diff_display_slice(text).to_owned()
+}
+
+fn diff_display_slice(text: &str) -> &str {
     let start = if text.starts_with("@@ ") {
         Some(0)
     } else {
         text.find("\n@@ ").map(|index| index + 1)
     };
     let Some(start) = start else {
-        return text.to_owned();
+        return text;
     };
-    text[start..].to_owned()
+    &text[start..]
 }
 
 fn commit_comment_ranges(message: &str, prefix: &str) -> Vec<(usize, usize)> {
@@ -19589,12 +20545,14 @@ fn unified_diff_render(text: &str) -> DiffRender {
     }
     flush_changes(&mut formats, &mut removals, &mut additions);
     DiffRender {
+        utf16_len: offset,
         lines: text
             .lines()
             .enumerate()
             .map(|(index, _)| DiffDisplayLine {
                 old_source_line: Some(index),
                 new_source_line: Some(index),
+                split_at: None,
             })
             .collect(),
         formats,
@@ -19623,6 +20581,10 @@ fn should_use_virtual_diff(side_by_side: bool, text_len: usize) -> bool {
     !side_by_side && text_len > 256 * 1024
 }
 
+fn should_use_virtual_formatted_diff(format_count: usize, rtf_streaming: bool) -> bool {
+    format_count > if rtf_streaming { 4096 } else { 1024 }
+}
+
 fn virtual_diff_row_height(diff_line_height: i32) -> i32 {
     diff_line_height.max(18)
 }
@@ -19634,66 +20596,212 @@ fn virtual_diff_gutter_width(dpi: u32) -> i32 {
 unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
     app.full_diff_source = source.to_owned();
     app.diff_source = source.to_owned();
-    let display = diff_display_text(source);
+    app.virtual_diff_lines = virtual_unified_diff_lines(source);
+    unsafe { activate_virtual_diff(app) };
+}
+
+fn virtual_unified_diff_lines(source: &str) -> Vec<VirtualDiffLine> {
+    let display = diff_display_slice(source);
     let source_line_offset = source
         .lines()
         .position(|line| line.starts_with("@@ "))
         .unwrap_or(0);
-    let gutters = diff_line_numbers(&display);
-    app.virtual_diff_lines = display
-        .lines()
-        .enumerate()
-        .map(|(index, text)| {
-            let style = if text.starts_with("@@ ") {
-                Some(DiffLineStyle::Hunk)
-            } else if text.starts_with('+') && !text.starts_with("+++ ") {
-                Some(DiffLineStyle::Addition)
+    let mut lines = Vec::with_capacity(display.lines().count());
+    let mut old_line = None;
+    let mut new_line = None;
+    for (index, text) in display.lines().enumerate() {
+        let (style, gutter) = if text.starts_with("@@ ") {
+            let body = text.split_whitespace().collect::<Vec<_>>();
+            old_line = body
+                .get(1)
+                .and_then(|value| value.trim_start_matches('-').split(',').next())
+                .and_then(|value| value.parse::<usize>().ok());
+            new_line = body
+                .get(2)
+                .and_then(|value| value.trim_start_matches('+').split(',').next())
+                .and_then(|value| value.parse::<usize>().ok());
+            (Some(DiffLineStyle::Hunk), String::new())
+        } else if let (Some(old), Some(new)) = (old_line, new_line) {
+            if text.starts_with('+') && !text.starts_with("+++ ") {
+                new_line = Some(new + 1);
+                (Some(DiffLineStyle::Addition), format!("      {new:>5}"))
             } else if text.starts_with('-') && !text.starts_with("--- ") {
-                Some(DiffLineStyle::Removal)
+                old_line = Some(old + 1);
+                (Some(DiffLineStyle::Removal), format!("{old:>5}      "))
+            } else if text.is_empty() || text.starts_with(' ') {
+                old_line = Some(old + 1);
+                new_line = Some(new + 1);
+                (None, format!("{old:>5} {new:>5}"))
             } else {
-                None
+                (None, String::new())
+            }
+        } else if text.starts_with('+') && !text.starts_with("+++ ") {
+            (Some(DiffLineStyle::Addition), String::new())
+        } else if text.starts_with('-') && !text.starts_with("--- ") {
+            (Some(DiffLineStyle::Removal), String::new())
+        } else {
+            (None, String::new())
+        };
+        lines.push(VirtualDiffLine {
+            text: text.to_owned(),
+            gutter,
+            style,
+            right_style: None,
+            inline_change: None,
+            right_inline_change: None,
+            split_at: None,
+            old_source_line: Some(source_line_offset + index),
+            new_source_line: Some(source_line_offset + index),
+        });
+    }
+    apply_virtual_unified_inline_changes(&mut lines);
+    lines
+}
+
+fn apply_virtual_unified_inline_changes(lines: &mut [VirtualDiffLine]) {
+    let mut block = 0;
+    while block < lines.len() {
+        let start = block;
+        while block < lines.len()
+            && matches!(
+                lines[block].style,
+                Some(DiffLineStyle::Addition | DiffLineStyle::Removal)
+            )
+        {
+            block += 1;
+        }
+        if block == start {
+            block += 1;
+            continue;
+        }
+        let removals = (start..block)
+            .filter(|index| lines[*index].style == Some(DiffLineStyle::Removal))
+            .collect::<Vec<_>>();
+        let additions = (start..block)
+            .filter(|index| lines[*index].style == Some(DiffLineStyle::Addition))
+            .collect::<Vec<_>>();
+        let large = removals.len() > 256 || additions.len() > 256;
+        let mut used = vec![false; additions.len()];
+        for (removal_position, removal) in removals.into_iter().enumerate() {
+            let left = lines[removal]
+                .text
+                .strip_prefix('-')
+                .unwrap_or(&lines[removal].text);
+            let addition = if large {
+                (removal_position < additions.len()).then_some(removal_position)
+            } else {
+                additions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !used[*index])
+                    .map(|(index, addition)| {
+                        let right = lines[*addition]
+                            .text
+                            .strip_prefix('+')
+                            .unwrap_or(&lines[*addition].text);
+                        (index, diff_line_similarity(left, right))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|(_, score)| *score >= 0.2)
+                    .map(|(index, _)| index)
             };
+            let Some(addition_position) = addition else {
+                continue;
+            };
+            used[addition_position] = true;
+            let addition = additions[addition_position];
+            let right = lines[addition]
+                .text
+                .strip_prefix('+')
+                .unwrap_or(&lines[addition].text);
+            let (left_range, right_range) = inline_changed_ranges(left, right);
+            lines[removal].inline_change = char_range_to_byte_range(left, left_range, usize::MAX)
+                .map(|(start, end)| (start + 1, end + 1));
+            lines[addition].inline_change =
+                char_range_to_byte_range(right, right_range, usize::MAX)
+                    .map(|(start, end)| (start + 1, end + 1));
+        }
+    }
+}
+
+fn side_by_side_virtual_lines(source: &str, render: &DiffRender) -> Vec<VirtualDiffLine> {
+    let source_lines = source.lines().collect::<Vec<_>>();
+    let display_offset = source_lines
+        .iter()
+        .position(|line| line.starts_with("@@ "))
+        .unwrap_or(0);
+    let lines = render
+        .text
+        .lines()
+        .zip(&render.lines)
+        .map(|(text, display_line)| {
+            let old_source_line = display_line
+                .old_source_line
+                .map(|line| display_offset + line);
+            let new_source_line = display_line
+                .new_source_line
+                .map(|line| display_offset + line);
+            let old_style = old_source_line.and_then(|index| {
+                source_lines.get(index).and_then(|line| {
+                    (line.starts_with('-') && !line.starts_with("--- "))
+                        .then_some(DiffLineStyle::Removal)
+                })
+            });
+            let new_style = new_source_line.and_then(|index| {
+                source_lines.get(index).and_then(|line| {
+                    (line.starts_with('+') && !line.starts_with("+++ "))
+                        .then_some(DiffLineStyle::Addition)
+                })
+            });
             VirtualDiffLine {
                 text: text.to_owned(),
-                gutter: gutters.get(index).cloned().unwrap_or_default(),
-                style,
-                source_line: source_line_offset + index,
+                gutter: String::new(),
+                style: text
+                    .starts_with("@@ ")
+                    .then_some(DiffLineStyle::Hunk)
+                    .or(old_style),
+                right_style: new_style,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: display_line.split_at,
+                old_source_line,
+                new_source_line,
             }
         })
-        .collect();
-    app.diff_display_lines = app
-        .virtual_diff_lines
-        .iter()
-        .map(|line| DiffDisplayLine {
-            old_source_line: Some(line.source_line),
-            new_source_line: Some(line.source_line),
-        })
-        .collect();
+        .collect::<Vec<_>>();
+    lines
+}
+
+unsafe fn set_virtual_side_by_side_diff_text(app: &mut App, source: &str, render: &DiffRender) {
+    app.full_diff_source = source.to_owned();
+    app.diff_source = source.to_owned();
+    app.virtual_diff_lines = side_by_side_virtual_lines(source, render);
+    unsafe { activate_virtual_diff(app) };
+}
+
+unsafe fn activate_virtual_diff(app: &mut App) {
+    // Virtual-mode commands read `virtual_diff_lines` directly. Keeping a second
+    // metadata vector here duplicated the full row model for no UI benefit.
+    app.diff_display_lines.clear();
     app.diff_gutter_lines.clear();
     app.virtual_diff_active = true;
+    app.virtual_diff_search_active = None;
+    set_text(app.virtual_diff, "Diff rows");
+    unsafe { hide_diff_hunk_tooltip(app) };
     let longest = app
         .virtual_diff_lines
         .iter()
-        .max_by_key(|line| line.text.chars().count())
-        .map(|line| line.text.as_str())
-        .unwrap_or("");
-    let longest_width = app
-        .fonts
-        .as_ref()
-        .map_or(1, |fonts| unsafe {
-            measure_text_width(app.virtual_diff, fonts.diff, longest)
-        });
-    let line_height = app
-        .fonts
-        .as_ref()
-        .map_or(20, |fonts| virtual_diff_row_height(fonts.diff_line) as usize);
+        .max_by_key(|line| diff_tab_columns(&line.text, 1, app.diff_tab_size))
+        .map(|line| expand_diff_tabs(&line.text, 1, app.diff_tab_size))
+        .unwrap_or_default();
+    let longest_width = app.fonts.as_ref().map_or(1, |fonts| unsafe {
+        measure_text_width(app.virtual_diff, fonts.diff, &longest)
+    });
+    let line_height = app.fonts.as_ref().map_or(20, |fonts| {
+        virtual_diff_row_height(fonts.diff_line) as usize
+    });
     unsafe {
-        SendMessageW(
-            app.virtual_diff,
-            LB_SETITEMHEIGHT,
-            0,
-            line_height as isize,
-        );
+        SendMessageW(app.virtual_diff, LB_SETITEMHEIGHT, 0, line_height as isize);
         SendMessageW(
             app.virtual_diff,
             LB_SETCOUNT,
@@ -19703,9 +20811,7 @@ unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
         SendMessageW(
             app.virtual_diff,
             LB_SETHORIZONTALEXTENT,
-            (longest_width
-                + virtual_diff_gutter_width(GetDpiForWindow(app.virtual_diff))
-                + 15)
+            (longest_width + virtual_diff_gutter_width(GetDpiForWindow(app.virtual_diff)) + 15)
                 .max(1) as usize,
             0,
         );
@@ -19719,6 +20825,7 @@ unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
             SendMessageW(app.virtual_diff, 0x0197, top, 0);
         }
         relayout(app);
+        InvalidateRect(control_by_id(app, ID_DIFF_MAP), null(), 1);
     }
     set_text(
         app.status_text,
@@ -19729,14 +20836,188 @@ unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
     );
 }
 
-fn should_style_large_diff_range(
-    side_by_side: bool,
-    format_count: usize,
-    style: DiffLineStyle,
-) -> bool {
-    side_by_side
-        || format_count <= 256
-        || matches!(style, DiffLineStyle::Hunk)
+fn should_style_large_diff_range(format_count: usize, style: DiffLineStyle) -> bool {
+    let limit = 1024;
+    format_count <= limit || matches!(style, DiffLineStyle::Hunk)
+}
+
+fn rtf_streaming_enabled(format_count: usize) -> bool {
+    match std::env::var("GIT_GUI_RUST_STREAM_RTF").ok().as_deref() {
+        Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        _ => format_count >= 64,
+    }
+}
+
+fn append_rtf_style(output: &mut Vec<u8>, style: Option<DiffLineStyle>, base_effects: u32) {
+    output.extend_from_slice(b"\\f0");
+    output.extend_from_slice(
+        if style == Some(DiffLineStyle::Hunk) || base_effects & CFE_BOLD != 0 {
+            b"\\b"
+        } else {
+            b"\\b0"
+        },
+    );
+    output.extend_from_slice(if base_effects & CFE_ITALIC != 0 {
+        b"\\i"
+    } else {
+        b"\\i0"
+    });
+    output.extend_from_slice(match style {
+        Some(DiffLineStyle::Hunk) => b"\\cf1\\highlight4 ",
+        Some(DiffLineStyle::Addition) => b"\\cf2\\highlight5 ",
+        Some(DiffLineStyle::Removal) => b"\\cf3\\highlight6 ",
+        None => b"\\cf0\\highlight0 ",
+    });
+}
+
+/// Builds the RTF color table from `DiffLineStyle::colors`: entries 1-3 are the hunk,
+/// addition, and removal foregrounds and 4-6 their backgrounds; 0 is the automatic color.
+fn append_rtf_color_table(output: &mut Vec<u8>, high_contrast: bool) {
+    output.extend_from_slice(b"{\\colortbl;");
+    let foregrounds = DiffLineStyle::ALL.map(|style| style.colors(high_contrast).0);
+    let backgrounds = DiffLineStyle::ALL.map(|style| style.colors(high_contrast).1);
+    for color in foregrounds.into_iter().chain(backgrounds) {
+        output.extend_from_slice(
+            format!(
+                "\\red{}\\green{}\\blue{};",
+                color & 0xff,
+                (color >> 8) & 0xff,
+                (color >> 16) & 0xff
+            )
+            .as_bytes(),
+        );
+    }
+    output.push(b'}');
+}
+
+fn append_rtf_text(output: &mut Vec<u8>, text: &str) {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => output.extend_from_slice(br"\\"),
+            '{' => output.extend_from_slice(br"\{"),
+            '}' => output.extend_from_slice(br"\}"),
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                output.extend_from_slice(b"\\par\r\n");
+            }
+            '\n' => output.extend_from_slice(b"\\par\r\n"),
+            '\t' => output.extend_from_slice(b"\\tab "),
+            character if character.is_ascii_graphic() || character == ' ' => {
+                output.push(character as u8)
+            }
+            character => {
+                let mut units = [0u16; 2];
+                let units = character.encode_utf16(&mut units);
+                for unit in units {
+                    let signed = i16::from_ne_bytes(unit.to_ne_bytes());
+                    output.extend_from_slice(format!("\\u{signed}?").as_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn diff_render_rtf(
+    render: &DiffRender,
+    font_name: &str,
+    font_size_half_points: i32,
+    base_effects: u32,
+    high_contrast: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let mut ranges = render
+        .formats
+        .iter()
+        .copied()
+        .filter(|(start, end, _)| start < end)
+        .collect::<Vec<_>>();
+    ranges.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping Rich Edit format ranges");
+        }
+    }
+
+    let mut output = Vec::with_capacity(render.text.len() + ranges.len() * 24 + 512);
+    output.extend_from_slice(b"{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0\\fnil\\fcharset0 ");
+    append_rtf_text(&mut output, font_name);
+    output.extend_from_slice(b";}}");
+    append_rtf_color_table(&mut output, high_contrast);
+    output
+        .extend_from_slice(format!("\\viewkind4\\uc1\\f0\\fs{font_size_half_points} ").as_bytes());
+
+    let mut range_index = 0;
+    let mut run = String::new();
+    let mut run_style = None;
+    let mut utf16_offset = 0usize;
+    for character in render.text.chars() {
+        while ranges
+            .get(range_index)
+            .is_some_and(|(_, end, _)| *end <= utf16_offset)
+        {
+            range_index += 1;
+        }
+        let style = ranges.get(range_index).and_then(|(start, end, style)| {
+            (*start <= utf16_offset && utf16_offset < *end).then_some(*style)
+        });
+        if style != run_style {
+            if !run.is_empty() {
+                append_rtf_style(&mut output, run_style, base_effects);
+                append_rtf_text(&mut output, &run);
+                run.clear();
+            }
+            run_style = style;
+        }
+        run.push(character);
+        utf16_offset += character.len_utf16();
+    }
+    if !run.is_empty() {
+        append_rtf_style(&mut output, run_style, base_effects);
+        append_rtf_text(&mut output, &run);
+    }
+    if ranges.last().is_some_and(|(_, end, _)| *end > utf16_offset) {
+        return Err("Rich Edit format range exceeds rendered text");
+    }
+    output.extend_from_slice(b"}");
+    Ok(output)
+}
+
+unsafe fn stream_diff_rtf(window: Handle, render: &DiffRender) -> Result<usize, String> {
+    let (font_name, font_size, base_effects) = unsafe { CharFormat2W::rich_edit_rtf_font(window) };
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let generated = diff_render_rtf(render, &font_name, font_size, base_effects, high_contrast)
+        .map_err(str::to_owned)?;
+    let data = generated.as_slice();
+    let mut state = RtfStreamState { data, offset: 0 };
+    let mut stream = EditStreamW {
+        cookie: &mut state as *mut _ as usize,
+        error: 0,
+        callback: Some(stream_rtf_chunk),
+    };
+    unsafe {
+        SendMessageW(window, EM_SETSEL, 0, -1);
+        SendMessageW(
+            window,
+            EM_STREAMIN,
+            SF_RTF | SFF_SELECTION,
+            &mut stream as *mut _ as isize,
+        );
+        SendMessageW(window, EM_SETSEL, 0, 0);
+    }
+    if stream.error != 0 {
+        return Err(format!("Rich Edit RTF stream error {}", stream.error));
+    }
+    if state.offset != data.len() {
+        return Err(format!(
+            "Rich Edit consumed {} of {} RTF bytes",
+            state.offset,
+            data.len()
+        ));
+    }
+    Ok(data.len())
 }
 
 unsafe fn set_diff_text(app: &mut App, text: &str) {
@@ -19753,14 +21034,66 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         relayout(app);
     }
     app.diff_source = diff_display_text(text);
+    let format_limit = if rtf_streaming_enabled(usize::MAX) {
+        4096
+    } else {
+        1024
+    };
+    if app.diff_side_by_side
+        && !diff_is_binary(&app.diff_source)
+        && guaranteed_side_by_side_virtual(&app.diff_source, format_limit)
+    {
+        app.virtual_diff_lines =
+            side_by_side_virtual_lines_direct(text, &app.diff_source, app.diff_tab_size);
+        unsafe { activate_virtual_diff(app) };
+        return;
+    }
     let render = if app.diff_side_by_side && !diff_is_binary(&app.diff_source) {
-        side_by_side_diff_render(&app.diff_source)
+        side_by_side_diff_render_with_tab_size(&app.diff_source, app.diff_tab_size)
     } else {
         unified_diff_render(&app.diff_source)
     };
-    let text = normalize_multiline_text(&render.text);
     let format_count = render.formats.len();
+    let rtf_requested = rtf_streaming_enabled(format_count);
+    if should_use_virtual_formatted_diff(format_count, rtf_requested) {
+        if app.diff_side_by_side {
+            unsafe { set_virtual_side_by_side_diff_text(app, text, &render) };
+        } else {
+            unsafe { set_virtual_diff_text(app, text) };
+        }
+        return;
+    }
+    let text = normalize_multiline_text(&render.text);
     let diff_view = app.diff_view;
+    let rtf_result = rtf_requested.then(|| {
+        with_redraw_suspended(
+            |enabled| unsafe {
+                SendMessageW(diff_view, WM_SETREDRAW, usize::from(enabled), 0);
+                if enabled {
+                    InvalidateRect(diff_view, null(), 1);
+                    UpdateWindow(diff_view);
+                }
+            },
+            || unsafe { stream_diff_rtf(diff_view, &render) },
+        )
+    });
+    match rtf_result {
+        Some(Ok(_bytes)) => {
+            app.diff_display_lines = render.lines;
+            app.diff_gutter_lines = if app.diff_side_by_side {
+                vec![String::new(); app.diff_display_lines.len()]
+            } else {
+                diff_line_numbers(&text)
+            };
+            let parent = unsafe { GetParent(app.diff_view) };
+            unsafe { InvalidateRect(GetDlgItem(parent, i32::from(ID_DIFF_MAP)), null(), 1) };
+            return;
+        }
+        Some(Err(error)) => {
+            eprintln!("{error}; falling back to Rich Edit character formatting");
+        }
+        None => {}
+    }
     with_redraw_suspended(
         |enabled| unsafe {
             SendMessageW(diff_view, WM_SETREDRAW, usize::from(enabled), 0);
@@ -19772,23 +21105,15 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         || {
             set_text(app.diff_view, &text);
             for (start, end, style) in render.formats {
-                if !should_style_large_diff_range(app.diff_side_by_side, format_count, style) {
+                if !should_style_large_diff_range(format_count, style) {
                     continue;
                 }
                 if start == end {
                     continue;
                 }
-                let format = match style {
-                    DiffLineStyle::Hunk => {
-                        CharFormat2W::for_color(0x0099_2f6b, 0x00f2_dee8, true)
-                    }
-                    DiffLineStyle::Addition => {
-                        CharFormat2W::for_color(0x0000_6400, 0x00e6_ffe6, false)
-                    }
-                    DiffLineStyle::Removal => {
-                        CharFormat2W::for_color(0x0000_00b4, 0x00e6_e6_ff, false)
-                    }
-                };
+                let (color, background) = style.colors(unsafe { high_contrast_enabled() });
+                let format =
+                    CharFormat2W::for_color(color, background, style == DiffLineStyle::Hunk);
                 unsafe {
                     SendMessageW(app.diff_view, EM_SETSEL, start, end as isize);
                     SendMessageW(
@@ -19824,6 +21149,19 @@ fn diff_change_positions(text: &str) -> Vec<usize> {
     hunks
 }
 
+fn nearest_diff_map_position(
+    positions: &[usize],
+    line_count: usize,
+    y: usize,
+    height: usize,
+) -> Option<usize> {
+    let target = y.saturating_mul(line_count.max(1)) / height.max(1);
+    positions
+        .iter()
+        .copied()
+        .min_by_key(|line| line.abs_diff(target))
+}
+
 unsafe fn draw_diff_map(window: Handle, app: &App) {
     let dc = unsafe { GetDC(window) };
     if dc.is_null() {
@@ -19836,15 +21174,36 @@ unsafe fn draw_diff_map(window: Handle, app: &App) {
         bottom: 0,
     };
     unsafe { GetClientRect(window, &mut rect) };
-    let background = unsafe { CreateSolidBrush(0x00f0_f0_f0) };
+    let high_contrast = unsafe { high_contrast_enabled() };
+    let background = if high_contrast {
+        unsafe { GetSysColorBrush(15) }
+    } else {
+        unsafe { CreateSolidBrush(0x00f0_f0_f0) }
+    };
     unsafe { FillRect(dc, &rect, background) };
-    if !background.is_null() {
+    if !high_contrast && !background.is_null() {
         unsafe { DeleteObject(background) };
     }
-    let text = get_text(app.diff_view);
-    let line_count = text.lines().count().max(1);
-    let marker = unsafe { CreateSolidBrush(0x0000_8bd1) };
-    for line in diff_change_positions(&text) {
+    let (line_count, positions) = if app.virtual_diff_active {
+        (
+            app.virtual_diff_lines.len().max(1),
+            app.virtual_diff_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.style == Some(DiffLineStyle::Hunk))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        let text = get_text(app.diff_view);
+        (text.lines().count().max(1), diff_change_positions(&text))
+    };
+    let marker = if high_contrast {
+        unsafe { GetSysColorBrush(13) }
+    } else {
+        unsafe { CreateSolidBrush(0x0000_8bd1) }
+    };
+    for line in positions {
         let y = rect.top + (line * (rect.bottom - rect.top).max(1) as usize / line_count) as i32;
         let item = Rect {
             left: rect.left + 1,
@@ -19854,7 +21213,7 @@ unsafe fn draw_diff_map(window: Handle, app: &App) {
         };
         unsafe { FillRect(dc, &item, marker) };
     }
-    if !marker.is_null() {
+    if !high_contrast && !marker.is_null() {
         unsafe { DeleteObject(marker) };
     }
     unsafe { ReleaseDC(window, dc) };
@@ -19871,17 +21230,35 @@ unsafe fn activate_diff_map_position(app: &App, y: i32) -> bool {
     if unsafe { GetClientRect(map, &mut rect) } == 0 {
         return false;
     }
-    let text = get_text(app.diff_view);
     let height = (rect.bottom - rect.top).max(1);
     let target = y.clamp(0, height.saturating_sub(1)) as usize;
-    let line_count = text.lines().count().max(1);
-    let target_line = target * line_count / height as usize;
-    let Some(line) = diff_change_positions(&text)
-        .into_iter()
-        .min_by_key(|line| line.abs_diff(target_line))
+    let (line_count, positions) = if app.virtual_diff_active {
+        (
+            app.virtual_diff_lines.len().max(1),
+            app.virtual_diff_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.style == Some(DiffLineStyle::Hunk))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        let text = get_text(app.diff_view);
+        (text.lines().count().max(1), diff_change_positions(&text))
+    };
+    let Some(line) = nearest_diff_map_position(&positions, line_count, target, height as usize)
     else {
         return false;
     };
+    if app.virtual_diff_active {
+        unsafe {
+            SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
+            SendMessageW(app.virtual_diff, LB_SETCURSEL, line, 0);
+            SendMessageW(app.virtual_diff, LB_SETSEL, 1, line as isize);
+            SendMessageW(app.virtual_diff, 0x0197, line.saturating_sub(2), 0);
+        }
+        return true;
+    }
     const EM_LINEINDEX: u32 = 0x00bb;
     let caret = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, line, 0) };
     unsafe { SendMessageW(app.diff_view, EM_SETSEL, caret as usize, caret) };
@@ -21342,6 +22719,83 @@ mod tests {
     }
 
     #[test]
+    fn diff_render_tracks_utf16_offsets_as_text_grows() {
+        let mut render = DiffRender {
+            text: String::new(),
+            utf16_len: 0,
+            formats: Vec::new(),
+            lines: Vec::new(),
+        };
+        render.append("ascii");
+        render.append_char('\u{1f980}');
+        let emoji_start = render.utf16_len - '\u{1f980}'.len_utf16();
+        render.append(" | more");
+        assert_eq!(emoji_start, 5);
+        assert_eq!(render.utf16_len, render.text.encode_utf16().count());
+    }
+
+    #[test]
+    fn rich_edit_rtf_stream_escapes_text_and_preserves_styles() {
+        let render = DiffRender {
+            text: "head \u{1f980} {x}\\\n".to_owned(),
+            utf16_len: "head \u{1f980} {x}\\\n".encode_utf16().count(),
+            formats: vec![(5, 7, DiffLineStyle::Addition)],
+            lines: Vec::new(),
+        };
+        let rtf = String::from_utf8(
+            diff_render_rtf(&render, "Consolas", 20, CFE_BOLD | CFE_ITALIC, false).unwrap(),
+        )
+        .unwrap();
+        assert!(rtf.starts_with("{\\rtf1\\ansi"));
+        assert!(rtf.contains("\\u-10178?\\u-8832?"));
+        assert!(rtf.contains("\\{x\\}"));
+        assert!(rtf.contains("\\\\"));
+        assert!(rtf.contains("\\cf2\\highlight5"));
+        assert!(rtf.contains("\\b\\i\\cf2\\highlight5"));
+        assert!(rtf.contains("\\cf0\\highlight0"));
+        // COLORREF is 0x00BBGGRR: removal text is dark red and the hunk tint is lavender.
+        assert!(rtf.contains(
+            "{\\colortbl;\\red107\\green47\\blue153;\\red0\\green100\\blue0;\\red180\\green0\\blue0;\\red232\\green222\\blue242;\\red230\\green255\\blue230;\\red255\\green230\\blue230;}"
+        ));
+        assert!(rtf.ends_with('}'));
+    }
+
+    #[test]
+    fn rich_edit_rtf_stream_rejects_invalid_ranges() {
+        let render = DiffRender {
+            text: "short".to_owned(),
+            utf16_len: 5,
+            formats: vec![(0, 99, DiffLineStyle::Removal)],
+            lines: Vec::new(),
+        };
+        assert_eq!(
+            diff_render_rtf(&render, "Consolas", 20, 0, false).unwrap_err(),
+            "Rich Edit format range exceeds rendered text"
+        );
+    }
+
+    #[test]
+    fn rich_edit_rtf_preserves_lone_and_paired_carriage_returns() {
+        let text = "one\rtwo\r\nthree\n";
+        let render = DiffRender {
+            text: text.to_owned(),
+            utf16_len: text.encode_utf16().count(),
+            formats: Vec::new(),
+            lines: Vec::new(),
+        };
+        let rtf =
+            String::from_utf8(diff_render_rtf(&render, "Consolas", 20, 0, false).unwrap()).unwrap();
+        assert_eq!(rtf.matches("\\par").count(), 3);
+    }
+
+    #[test]
+    fn edit_stream_has_windows_packed_layout() {
+        assert_eq!(std::mem::size_of::<EditStreamW>(), 20);
+        assert_eq!(std::mem::offset_of!(EditStreamW, error), 8);
+        assert_eq!(std::mem::offset_of!(EditStreamW, callback), 12);
+    }
+
+    #[test]
     fn diff_hunk_tooltip_explains_old_and_new_ranges() {
         assert_eq!(
             diff_hunk_tooltip("@@ -0,0 +1,50 @@"),
@@ -21362,34 +22816,18 @@ mod tests {
     }
 
     #[test]
-    fn large_unified_diffs_keep_hunk_highlighting_only() {
-        assert!(should_style_large_diff_range(
-            false,
-            100,
-            DiffLineStyle::Addition
-        ));
-        assert!(!should_style_large_diff_range(
-            false,
-            300,
-            DiffLineStyle::Removal
-        ));
-        assert!(should_style_large_diff_range(
-            false,
-            300,
-            DiffLineStyle::Hunk
-        ));
-        assert!(should_style_large_diff_range(
-            true,
-            300,
-            DiffLineStyle::Addition
-        ));
+    fn large_diffs_keep_full_highlighting_through_1024_ranges() {
+        assert!(should_style_large_diff_range(100, DiffLineStyle::Addition));
+        assert!(should_style_large_diff_range(300, DiffLineStyle::Removal));
+        assert!(should_style_large_diff_range(1024, DiffLineStyle::Addition));
+        assert!(!should_style_large_diff_range(1025, DiffLineStyle::Removal));
+        assert!(should_style_large_diff_range(1025, DiffLineStyle::Hunk));
     }
 
     #[test]
     fn large_unified_diff_renders_each_line_once() {
-        let diff = "@@ -1,300 +1,300 @@\n".to_owned()
-            + &"-old\n".repeat(300)
-            + &"+new\n".repeat(300);
+        let diff =
+            "@@ -1,300 +1,300 @@\n".to_owned() + &"-old\n".repeat(300) + &"+new\n".repeat(300);
         let render = unified_diff_render(&diff);
         assert_eq!(render.text.lines().count(), 601);
         assert_eq!(
@@ -21411,6 +22849,37 @@ mod tests {
     }
 
     #[test]
+    fn selected_source_lines_resolve_to_changes_in_one_pass() {
+        let source = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n@@ -9 +9 @@\n-gone\n";
+        assert_eq!(
+            diff_changes_at_source_lines(source, [8, 1, 5, 4, 6, 5, 99]),
+            [
+                (0, "-old".to_owned()),
+                (1, "+new".to_owned()),
+                (2, "-gone".to_owned()),
+            ]
+        );
+        assert!(diff_changes_at_source_lines(source, [0, 1, 2, 3, 4, 7]).is_empty());
+    }
+
+    #[test]
+    fn diff_tabs_expand_to_tcl_stops_for_display_and_side_by_side_alignment() {
+        assert_eq!(expand_diff_tabs("\tx", 0, 8), "        x");
+        assert_eq!(expand_diff_tabs("ab\tx", 0, 8), "ab      x");
+        assert_eq!(expand_diff_tabs("+\tx", 1, 8), "+        x");
+        assert_eq!(expand_diff_tabs("ab\tx", 0, 4), "ab  x");
+        assert_eq!(diff_tab_columns("+\tx", 1, 8), 10);
+        assert_eq!(diff_tab_columns("plain", 1, 8), 5);
+        let render =
+            side_by_side_diff_render_with_tab_size("@@ -1,2 +1,2 @@\n-\told\n+\tnew\n \tsame\n", 8);
+        let rows = render.text.lines().skip(1).collect::<Vec<_>>();
+        assert!(rows.iter().all(|row| !row.contains('\t')));
+        let separators = rows.iter().map(|row| row.find(" │ ")).collect::<Vec<_>>();
+        assert!(separators.iter().all(|index| *index == separators[0]));
+        assert!(rows[0].contains("        old"));
+    }
+
+    #[test]
     fn virtual_diff_selection_maps_visible_rows_to_source_lines() {
         let lines = [10, 11, 12]
             .into_iter()
@@ -21418,11 +22887,98 @@ mod tests {
                 text: source_line.to_string(),
                 gutter: String::new(),
                 style: None,
-                source_line,
+                right_style: None,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: None,
+                old_source_line: Some(source_line),
+                new_source_line: Some(source_line),
             })
             .collect::<Vec<_>>();
-        assert_eq!(virtual_diff_selected_source_lines(&lines, &[0, 2]), [10, 12]);
+        assert_eq!(
+            virtual_diff_selected_source_lines(&lines, &[0, 2]),
+            [10, 12]
+        );
         assert!(virtual_diff_selected_source_lines(&lines, &[99]).is_empty());
+    }
+
+    #[test]
+    fn virtual_diff_accessibility_names_describe_kind_and_source() {
+        let line = VirtualDiffLine {
+            text: "old │ new".to_owned(),
+            gutter: "     4".to_owned(),
+            style: Some(DiffLineStyle::Removal),
+            right_style: Some(DiffLineStyle::Addition),
+            inline_change: Some((0, 3)),
+            right_inline_change: Some((6, 9)),
+            split_at: Some(4),
+            old_source_line: Some(9),
+            new_source_line: Some(12),
+        };
+        assert_eq!(
+            virtual_diff_accessible_text(&line),
+            "Replacement: source lines 10 and 13: old │ new"
+        );
+    }
+
+    #[test]
+    fn virtual_side_by_side_preserves_both_source_lines_and_styles() {
+        let source = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -10,1 +10,1 @@\n- job: old │ literal\n+ job: new │ literal\n";
+        let render = side_by_side_diff_render(&diff_display_text(source));
+        let lines = side_by_side_virtual_lines(source, &render);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].old_source_line, Some(4));
+        assert_eq!(lines[1].new_source_line, Some(5));
+        assert_eq!(lines[1].style, Some(DiffLineStyle::Removal));
+        assert_eq!(lines[1].right_style, Some(DiffLineStyle::Addition));
+        assert_eq!(lines[1].split_at, render.lines[1].split_at);
+        assert!(
+            lines[1]
+                .split_at
+                .is_some_and(|split_at| split_at < lines[1].text.len())
+        );
+        assert_ne!(
+            lines[1].split_at,
+            lines[1].text.find(" │ ").map(|index| index + " │ ".len())
+        );
+        assert_eq!(virtual_diff_selected_source_lines(&lines, &[1]), [4, 5]);
+        assert!(!should_use_virtual_formatted_diff(1024, false));
+        assert!(should_use_virtual_formatted_diff(1025, false));
+        assert!(!should_use_virtual_formatted_diff(4096, true));
+        assert!(should_use_virtual_formatted_diff(4097, true));
+    }
+
+    #[test]
+    fn direct_virtual_side_by_side_matches_rendered_rows_without_rich_edit_work() {
+        let changes = (0..300)
+            .map(|index| {
+                format!(
+                    "- old value {index}: with a tab\tat the end\n+ new value {index}: with a tab\tat the end\n"
+                )
+            })
+            .collect::<String>();
+        let source =
+            format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,300 +1,300 @@\n{changes}");
+        let display = diff_display_text(&source);
+        let render = side_by_side_diff_render_with_tab_size(&display, 4);
+        let through_render = side_by_side_virtual_lines(&source, &render);
+        let direct = side_by_side_virtual_lines_direct(&source, &display, 4);
+        assert_eq!(direct.len(), through_render.len());
+        for (direct, through_render) in direct.iter().zip(&through_render) {
+            assert_eq!(direct.text, through_render.text);
+            assert_eq!(direct.style, through_render.style);
+            assert_eq!(direct.right_style, through_render.right_style);
+            assert_eq!(direct.split_at, through_render.split_at);
+            assert_eq!(direct.old_source_line, through_render.old_source_line);
+            assert_eq!(direct.new_source_line, through_render.new_source_line);
+        }
+        assert_eq!(direct[1].inline_change, Some((8, 11)));
+        assert_eq!(
+            direct[1].right_inline_change,
+            direct[1].split_at.map(|split| (split + 8, split + 11))
+        );
+        assert!(guaranteed_side_by_side_virtual(&display, 128));
+        assert!(!guaranteed_side_by_side_virtual(&display, 300));
     }
 
     #[test]
@@ -21444,6 +23000,40 @@ mod tests {
     }
 
     #[test]
+    fn virtual_unified_diff_rows_match_text_styles_gutters_and_offsets() {
+        let source = concat!(
+            "diff --git a/a b/a\n",
+            "--- a/a\n",
+            "+++ b/a\n",
+            "@@ -10,3 +20,4 @@\n",
+            " keep\n",
+            "-same old\n",
+            "+same new\n",
+            "+extra\n",
+            "\\ No newline at end of file\n",
+        );
+        let rows = virtual_unified_diff_lines(source);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.gutter.as_str())
+                .collect::<Vec<_>>(),
+            diff_line_numbers(diff_display_slice(source))
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].style, Some(DiffLineStyle::Hunk));
+        assert_eq!(rows[2].style, Some(DiffLineStyle::Removal));
+        assert_eq!(rows[3].style, Some(DiffLineStyle::Addition));
+        assert_eq!(rows[2].inline_change, Some((6, 9)));
+        assert_eq!(rows[3].inline_change, Some((6, 9)));
+        assert_eq!(rows[4].inline_change, None);
+        assert_eq!(rows[1].old_source_line, Some(4));
+        assert_eq!(rows[5].new_source_line, Some(8));
+    }
+
+    #[test]
     fn virtual_diff_activation_and_search_are_case_insensitive() {
         assert!(!should_use_virtual_diff(true, 300 * 1024));
         assert!(!should_use_virtual_diff(false, 256 * 1024));
@@ -21455,10 +23045,29 @@ mod tests {
                 text: text.to_owned(),
                 gutter: String::new(),
                 style: None,
-                source_line,
+                right_style: None,
+                inline_change: None,
+                right_inline_change: None,
+                split_at: None,
+                old_source_line: Some(source_line),
+                new_source_line: Some(source_line),
             })
             .collect::<Vec<_>>();
         assert_eq!(virtual_diff_search_matches(&lines, "two"), [1, 2]);
+        assert_eq!(
+            virtual_diff_search_occurrences(&lines, "two"),
+            [(1, 0, 3), (2, 6, 9)]
+        );
+        assert_eq!(virtual_diff_line_match_ranges("ß and SS", "ss"), [7..9]);
+        assert_eq!(
+            nearest_diff_map_position(&[2, 50, 90], 100, 48, 100),
+            Some(50)
+        );
+        assert_eq!(
+            nearest_diff_map_position(&[2, 50, 90], 100, 1, 100),
+            Some(2)
+        );
+        assert!(nearest_diff_map_position(&[], 100, 50, 100).is_none());
     }
 
     #[test]
@@ -21471,8 +23080,7 @@ mod tests {
 
     #[test]
     fn full_diff_source_keeps_headers_for_partial_operations() {
-        let full =
-            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
+        let full = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
         assert_eq!(diff_display_text(full), "@@ -1 +1 @@\n-old\n+new\n");
         assert!(diff_hunk_patch(full, 0).unwrap().starts_with("diff --git"));
     }
@@ -21485,14 +23093,22 @@ mod tests {
                 matches
                     .iter()
                     .rposition(|(offset, _)| {
-                        if skip_current { *offset < caret } else { *offset <= caret }
+                        if skip_current {
+                            *offset < caret
+                        } else {
+                            *offset <= caret
+                        }
                     })
                     .unwrap_or(matches.len() - 1)
             } else {
                 matches
                     .iter()
                     .position(|(offset, _)| {
-                        if skip_current { *offset > caret } else { *offset >= caret }
+                        if skip_current {
+                            *offset > caret
+                        } else {
+                            *offset >= caret
+                        }
                     })
                     .unwrap_or(0)
             }
@@ -21519,21 +23135,20 @@ mod tests {
                 .formats
                 .iter()
                 .filter(|(_, _, style)| {
-                    matches!(
-                        style,
-                        DiffLineStyle::Removal | DiffLineStyle::Addition
-                    )
+                    matches!(style, DiffLineStyle::Removal | DiffLineStyle::Addition)
                 })
                 .count(),
             2
         );
         assert_eq!(
-            diff_change_at_source_line(
+            diff_changes_at_source_lines(
                 "@@ -10,3 +10,3 @@\n jobs:\n- job: FetchScripts\n+ job: FetchReports\n tail\n",
-                2,
+                [2],
             )
-            .map(|change| change.1),
-            Some("- job: FetchScripts".to_owned())
+            .into_iter()
+            .map(|change| change.1)
+            .collect::<Vec<_>>(),
+            ["- job: FetchScripts".to_owned()]
         );
     }
 
@@ -21571,28 +23186,28 @@ mod tests {
 
     #[test]
     fn rendered_diff_format_ranges_remain_lf_based_for_rich_edit() {
-        let render = side_by_side_diff_render(
-            "@@ -1,2 +1,2 @@\n job:\n-old\n+new value\n context\n",
-        );
+        let render =
+            side_by_side_diff_render("@@ -1,2 +1,2 @@\n job:\n-old\n+new value\n context\n");
         let second_line_start = render
             .text
             .split_inclusive('\n')
             .take(2)
             .map(|line| line.encode_utf16().count())
             .sum::<usize>();
-        assert!(render
-            .formats
-            .iter()
-            .any(|(start, _, style)| *style == DiffLineStyle::Removal && *start >= second_line_start));
+        assert!(render.formats.iter().any(
+            |(start, _, style)| *style == DiffLineStyle::Removal && *start >= second_line_start
+        ));
     }
 
     #[test]
     fn unified_diff_only_highlights_inserted_suffix() {
         let render = unified_diff_render("@@ -1 +1 @@\n- job:\n+ job: FetchScripts\n");
-        assert!(!render
-            .formats
-            .iter()
-            .any(|(_, _, style)| *style == DiffLineStyle::Removal));
+        assert!(
+            !render
+                .formats
+                .iter()
+                .any(|(_, _, style)| *style == DiffLineStyle::Removal)
+        );
         let addition = render
             .formats
             .iter()
@@ -21805,7 +23420,10 @@ mod tests {
             .find(|(id, _)| *id == ID_REPOSITORY_PATH)
             .unwrap()
             .1;
-        assert!(story[0].y > path.y, "narrow layout must keep a separate story row");
+        assert!(
+            story[0].y > path.y,
+            "narrow layout must keep a separate story row"
+        );
     }
 
     #[test]
@@ -22064,11 +23682,7 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(path.height, label_height);
-        for id in [
-            ID_DIFF_SIDE_BY_SIDE,
-            ID_DIFF_PREVIOUS,
-            ID_DIFF_NEXT,
-        ] {
+        for id in [ID_DIFF_SIDE_BY_SIDE, ID_DIFF_PREVIOUS, ID_DIFF_NEXT] {
             let button = layout
                 .rects
                 .iter()
