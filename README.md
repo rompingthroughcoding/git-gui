@@ -94,11 +94,12 @@ virtual rows are also named through Dynamic Annotation so Narrator reads the
 same description. Keyboard focus is painted explicitly on the current row, Alt+3
 focuses whichever diff view is active, and focus returns to the previous pane
 after switching windows.
-Ctrl+drag or Shift+Arrow/Home/End selects exact rendered text across virtual
-rows, including Unicode characters. Shift+click/drag extends an existing
-character selection, and Ctrl+C copies that substring (Ctrl+A selects every
-row); ordinary selection continues to select whole rows for partial staging
-and revert operations.
+Dragging without a modifier, Ctrl+drag, or Shift+Arrow/Home/End/Page Up/Page
+Down selects exact rendered text across virtual rows, including Unicode
+characters. Shift+click/drag extends an existing character selection, and
+Ctrl+Left/Right moves by words. A single click remains row selection for
+partial staging and revert operations. Ctrl+C copies the selected substring
+(Ctrl+A selects every row), and Shift+wheel scrolls horizontally.
 Rich Edit 5 RTF streaming is automatic for format-heavy ordinary diffs and
 preserves the configured diff font/effects. Set `GIT_GUI_RUST_STREAM_RTF=0` to
 force character formatting, or `1` to force RTF for any ordinary diff. The
@@ -109,7 +110,9 @@ same setting is available from the Commit menu. Auto retains the adaptive
 thresholds, RTF always uses Rich Edit streaming, and Virtual always uses the
 owner-drawn renderer. The choice is stored globally as `gui.diffrenderer`.
 `Copy All` copies the original unified patch while a side-by-side renderer is
-active.
+active. Switching renderers retains the current source-line anchor, and virtual
+row names announce whether a row is selected for staging or contains a text
+selection.
 The gold diff header matches Tcl with a live status description, `File:`, and a
 blue full-path link before the Previous/Next Change controls. Status
 descriptions are shared with the egui frontend. Left-click opens the selected

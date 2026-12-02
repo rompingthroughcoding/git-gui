@@ -95,6 +95,8 @@ const VK_F3: usize = 0x72;
 const VK_F5: usize = 0x74;
 const VK_F7: usize = 0x76;
 const VK_SHIFT: i32 = 0x10;
+const VK_PRIOR: usize = 0x21;
+const VK_NEXT: usize = 0x22;
 const VK_TAB: usize = 0x09;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETFONT: u32 = 0x0031;
@@ -1294,6 +1296,7 @@ struct App {
     virtual_diff_lines: Vec<VirtualDiffLine>,
     virtual_diff_search_active: Option<(usize, usize, usize)>,
     virtual_diff_text_selection: Option<VirtualTextSelection>,
+    virtual_diff_pending_mouse: Option<VirtualTextPosition>,
     diff_tooltip: Handle,
     diff_tooltip_line: Option<isize>,
     status_text: Handle,
@@ -3524,6 +3527,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         virtual_diff_lines: Vec::new(),
         virtual_diff_search_active: None,
         virtual_diff_text_selection: None,
+        virtual_diff_pending_mouse: None,
         diff_tooltip: null_mut(),
         diff_tooltip_line: None,
         status_text: null_mut(),
@@ -4250,9 +4254,13 @@ unsafe fn cycle_diff_renderer(app: &mut App) {
         return;
     }
     app.diff_renderer = renderer;
+    let anchor = unsafe { diff_renderer_anchor(app) };
     if !app.full_diff_source.is_empty() {
         let source = app.full_diff_source.clone();
         unsafe { set_diff_text(app, &source) };
+        if let Some(anchor) = anchor {
+            unsafe { restore_diff_renderer_anchor(app, anchor) };
+        }
     }
     persist_win32_session(app);
     unsafe { update_actions(app) };
@@ -4260,6 +4268,63 @@ unsafe fn cycle_diff_renderer(app: &mut App) {
         app.status_text,
         &format!("Diff renderer: {}.", app.diff_renderer.label()),
     );
+}
+
+unsafe fn diff_renderer_anchor(app: &App) -> Option<usize> {
+    if app.virtual_diff_active {
+        let row = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        return app
+            .virtual_diff_lines
+            .get(row)
+            .and_then(|line| line.new_source_line.or(line.old_source_line));
+    }
+    const EM_GETSEL: u32 = 0x00b0;
+    const EM_LINEFROMCHAR: u32 = 0x00c9;
+    let mut start = 0u32;
+    unsafe {
+        SendMessageW(
+            app.diff_view,
+            EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            0,
+        )
+    };
+    let row =
+        unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, start as usize, 0) }.max(0) as usize;
+    app.diff_display_lines
+        .get(row)
+        .and_then(|line| line.new_source_line.or(line.old_source_line))
+}
+
+unsafe fn restore_diff_renderer_anchor(app: &App, source_line: usize) {
+    if app.virtual_diff_active {
+        let Some(row) = app.virtual_diff_lines.iter().position(|line| {
+            line.new_source_line == Some(source_line) || line.old_source_line == Some(source_line)
+        }) else {
+            return;
+        };
+        unsafe {
+            SendMessageW(app.virtual_diff, LB_SETCURSEL, row, 0);
+            virtual_diff_scroll_row_into_view(app.virtual_diff, row);
+            InvalidateRect(app.virtual_diff, null(), 1);
+        }
+        return;
+    }
+    const EM_LINEINDEX: u32 = 0x00bb;
+    const EM_SCROLLCARET: u32 = 0x00b7;
+    const EM_SETSEL: u32 = 0x00b1;
+    let Some(row) = app.diff_display_lines.iter().position(|line| {
+        line.new_source_line == Some(source_line) || line.old_source_line == Some(source_line)
+    }) else {
+        return;
+    };
+    let position = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, row, 0) };
+    if position >= 0 {
+        unsafe {
+            SendMessageW(app.diff_view, EM_SETSEL, position as usize, position);
+            SendMessageW(app.diff_view, EM_SCROLLCARET, 0, 0);
+        }
+    }
 }
 
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
@@ -8733,10 +8798,21 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     if message == WM_NCDESTROY {
         unsafe { clear_diff_accessibility(window) };
     }
+    if message == 0x020a && unsafe { GetKeyState(VK_SHIFT) } < 0 {
+        let delta = ((wparam >> 16) as u16 as i16) as i32;
+        let direction = if delta > 0 { 0 } else { 1 };
+        let steps = (delta.unsigned_abs() / 120).max(1) as i32;
+        unsafe {
+            for _ in 0..steps {
+                SendMessageW(window, 0x0114, direction, 0);
+            }
+        }
+        return 0;
+    }
     if message == WM_KEYDOWN
         && matches!(
             wparam,
-            VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END
+            VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
         )
         && unsafe { GetKeyState(VK_SHIFT) } < 0
         && !app.is_null()
@@ -8753,7 +8829,13 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
         let anchor = state
             .virtual_diff_text_selection
             .map_or(current, |selection| selection.anchor);
-        let caret = virtual_text_move(&state.virtual_diff_lines, current, wparam);
+        let caret = virtual_text_move_extended(
+            &state.virtual_diff_lines,
+            current,
+            wparam,
+            unsafe { GetKeyState(VK_CONTROL) } < 0,
+            unsafe { virtual_diff_visible_rows(window) },
+        );
         unsafe {
             SendMessageW(window, LB_SETSEL, 0, -1);
             SendMessageW(window, LB_SETCURSEL, caret.row, 0);
@@ -8763,6 +8845,38 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
         }
         state.virtual_diff_text_selection = Some(VirtualTextSelection {
             anchor,
+            caret,
+            dragging: false,
+        });
+        return 0;
+    }
+    if message == WM_KEYDOWN
+        && matches!(wparam, VK_LEFT | VK_RIGHT | VK_HOME | VK_END)
+        && unsafe { GetKeyState(VK_CONTROL) } < 0
+        && !app.is_null()
+        && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+    {
+        let current_row = unsafe { SendMessageW(window, LB_GETCURSEL, 0, 0) }.max(0) as usize;
+        let current = state.virtual_diff_text_selection.map_or(
+            VirtualTextPosition {
+                row: current_row,
+                byte: 0,
+            },
+            |selection| selection.caret,
+        );
+        let caret =
+            virtual_text_move_extended(&state.virtual_diff_lines, current, wparam, true, unsafe {
+                virtual_diff_visible_rows(window)
+            });
+        unsafe {
+            SendMessageW(window, LB_SETSEL, 0, -1);
+            SendMessageW(window, LB_SETCURSEL, caret.row, 0);
+            SendMessageW(window, LB_SETSEL, 1, caret.row as isize);
+            virtual_diff_scroll_row_into_view(window, caret.row);
+            InvalidateRect(window, null(), 1);
+        }
+        state.virtual_diff_text_selection = Some(VirtualTextSelection {
+            anchor: caret,
             caret,
             dragging: false,
         });
@@ -8781,7 +8895,8 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     }
     if message == WM_KEYDOWN && wparam == VK_ESCAPE && !app.is_null() {
         if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
-            && state.virtual_diff_text_selection.take().is_some()
+            && (state.virtual_diff_text_selection.take().is_some()
+                || state.virtual_diff_pending_mouse.take().is_some())
         {
             unsafe { InvalidateRect(window, null(), 1) };
             return 0;
@@ -8792,7 +8907,11 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
         && let Ok(state) = (unsafe { &*app }).try_borrow()
         && let Some(line) = state.virtual_diff_lines.get(wparam)
     {
-        let text = virtual_diff_accessible_text(line);
+        let row_selected = unsafe { SendMessageW(window, LB_GETSEL, wparam, 0) } > 0;
+        let text_selected = state
+            .virtual_diff_text_selection
+            .is_some_and(|selection| virtual_text_selection_contains_row(selection, wparam));
+        let text = virtual_diff_accessible_text_with_selection(line, row_selected, text_selected);
         let wide = wide(&text);
         if message == LB_GETTEXTLEN {
             return wide.len().saturating_sub(1) as isize;
@@ -8838,6 +8957,42 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                         caret: position,
                         dragging: true,
                     });
+                    state.virtual_diff_pending_mouse = None;
+                    return 0;
+                }
+            } else if message == WM_LBUTTONDOWN
+                && !control_down
+                && !shift_down
+                && let Some(position) =
+                    unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
+            {
+                unsafe {
+                    SetFocus(window);
+                    SetCapture(window);
+                }
+                state.virtual_diff_pending_mouse = Some(position);
+                state.virtual_diff_text_selection = None;
+                return 0;
+            } else if message == WM_MOUSEMOVE
+                && state.virtual_diff_pending_mouse.is_some()
+                && !dragging
+            {
+                if let Some(position) =
+                    unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
+                    && let Some(anchor) = state.virtual_diff_pending_mouse
+                    && anchor != position
+                {
+                    state.virtual_diff_pending_mouse = None;
+                    unsafe {
+                        SendMessageW(window, LB_SETSEL, 0, -1);
+                        SendMessageW(window, LB_SETCURSEL, position.row, 0);
+                        InvalidateRect(window, null(), 1);
+                    }
+                    state.virtual_diff_text_selection = Some(VirtualTextSelection {
+                        anchor,
+                        caret: position,
+                        dragging: true,
+                    });
                     return 0;
                 }
             } else if message == WM_MOUSEMOVE && dragging {
@@ -8861,12 +9016,25 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                     selection.caret = position;
                     selection.dragging = false;
                 }
+                state.virtual_diff_pending_mouse = None;
                 unsafe {
                     ReleaseCapture();
                     InvalidateRect(window, null(), 1);
                 }
                 return 0;
+            } else if message == WM_LBUTTONUP
+                && let Some(position) = state.virtual_diff_pending_mouse.take()
+            {
+                unsafe {
+                    ReleaseCapture();
+                    SendMessageW(window, LB_SETSEL, 0, -1);
+                    SendMessageW(window, LB_SETCURSEL, position.row, 0);
+                    SendMessageW(window, LB_SETSEL, 1, position.row as isize);
+                    InvalidateRect(window, null(), 1);
+                }
+                return 0;
             } else if message == WM_LBUTTONDOWN && state.virtual_diff_text_selection.is_some() {
+                state.virtual_diff_pending_mouse = None;
                 state.virtual_diff_text_selection = None;
                 unsafe { InvalidateRect(window, null(), 1) };
             }
@@ -8964,8 +9132,7 @@ unsafe fn virtual_text_position_at(app: &App, (x, y): (i32, i32)) -> Option<Virt
     })
 }
 
-unsafe fn virtual_diff_scroll_row_into_view(window: Handle, row: usize) {
-    let top = unsafe { SendMessageW(window, LB_GETTOPINDEX, 0, 0) }.max(0) as usize;
+unsafe fn virtual_diff_visible_rows(window: Handle) -> usize {
     let item_height = unsafe { SendMessageW(window, LB_GETITEMHEIGHT, 0, 0) }.max(1) as i32;
     let mut client = Rect {
         left: 0,
@@ -8974,9 +9141,15 @@ unsafe fn virtual_diff_scroll_row_into_view(window: Handle, row: usize) {
         bottom: 0,
     };
     if unsafe { GetClientRect(window, &mut client) } == 0 {
-        return;
+        1
+    } else {
+        ((client.bottom - client.top) / item_height).max(1) as usize
     }
-    let visible_rows = ((client.bottom - client.top) / item_height).max(1) as usize;
+}
+
+unsafe fn virtual_diff_scroll_row_into_view(window: Handle, row: usize) {
+    let top = unsafe { SendMessageW(window, LB_GETTOPINDEX, 0, 0) }.max(0) as usize;
+    let visible_rows = unsafe { virtual_diff_visible_rows(window) };
     let next_top = if row < top {
         row
     } else if row >= top.saturating_add(visible_rows) {
@@ -8987,10 +9160,21 @@ unsafe fn virtual_diff_scroll_row_into_view(window: Handle, row: usize) {
     unsafe { SendMessageW(window, LB_SETTOPINDEX, next_top, 0) };
 }
 
+#[cfg(test)]
 fn virtual_text_move(
     lines: &[VirtualDiffLine],
     position: VirtualTextPosition,
     key: usize,
+) -> VirtualTextPosition {
+    virtual_text_move_extended(lines, position, key, false, 1)
+}
+
+fn virtual_text_move_extended(
+    lines: &[VirtualDiffLine],
+    position: VirtualTextPosition,
+    key: usize,
+    control: bool,
+    visible_rows: usize,
 ) -> VirtualTextPosition {
     let Some(line) = lines.get(position.row) else {
         return VirtualTextPosition { row: 0, byte: 0 };
@@ -9010,6 +9194,34 @@ fn virtual_text_move(
     };
     match key {
         VK_LEFT => {
+            if control {
+                let mut target = byte;
+                while target > 0
+                    && line.text[..target]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace)
+                {
+                    target -= line.text[..target]
+                        .chars()
+                        .next_back()
+                        .map_or(0, char::len_utf8);
+                }
+                while target > 0
+                    && line.text[..target]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|character| character.is_alphanumeric() || character == '_')
+                {
+                    target -= line.text[..target]
+                        .chars()
+                        .next_back()
+                        .map_or(0, char::len_utf8);
+                }
+                if target != byte {
+                    return same_row(target);
+                }
+            }
             if byte > 0 {
                 return same_row(
                     line.text[..byte]
@@ -9025,6 +9237,22 @@ fn virtual_text_move(
                 .map_or(position, |(row, byte)| VirtualTextPosition { row, byte })
         }
         VK_RIGHT => {
+            if control {
+                let mut target = byte;
+                while let Some(character) = line.text[target..].chars().next()
+                    && (character.is_alphanumeric() || character == '_')
+                {
+                    target += character.len_utf8();
+                }
+                while let Some(character) = line.text[target..].chars().next()
+                    && character.is_whitespace()
+                {
+                    target += character.len_utf8();
+                }
+                if target != byte {
+                    return same_row(target);
+                }
+            }
             if byte < line.text.len() {
                 let next = line.text[byte..]
                     .chars()
@@ -9069,11 +9297,57 @@ fn virtual_text_move(
         }
         VK_HOME => same_row(0),
         VK_END => same_row(line.text.len()),
+        VK_PRIOR => virtual_text_position_at_row(
+            lines,
+            position.row.saturating_sub(visible_rows),
+            byte,
+            line,
+        ),
+        VK_NEXT => virtual_text_position_at_row(
+            lines,
+            position.row.saturating_add(visible_rows),
+            byte,
+            line,
+        ),
         _ => position,
     }
 }
 
+fn virtual_text_position_at_row(
+    lines: &[VirtualDiffLine],
+    row: usize,
+    byte: usize,
+    current_line: &VirtualDiffLine,
+) -> VirtualTextPosition {
+    let column = current_line.text[..byte.min(current_line.text.len())]
+        .chars()
+        .count();
+    lines.get(row).map_or_else(
+        || VirtualTextPosition {
+            row: lines.len().saturating_sub(1),
+            byte: lines.last().map_or(0, |line| line.text.len()),
+        },
+        |line| VirtualTextPosition {
+            row,
+            byte: line
+                .text
+                .char_indices()
+                .nth(column)
+                .map_or(line.text.len(), |(index, _)| index),
+        },
+    )
+}
+
+#[cfg(test)]
 fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
+    virtual_diff_accessible_text_with_selection(line, false, false)
+}
+
+fn virtual_diff_accessible_text_with_selection(
+    line: &VirtualDiffLine,
+    row_selected: bool,
+    text_selected: bool,
+) -> String {
     let kind = match (line.style, line.right_style) {
         (Some(DiffLineStyle::Hunk), _) => "Hunk",
         (Some(DiffLineStyle::Removal), Some(DiffLineStyle::Addition)) => "Replacement",
@@ -9081,7 +9355,7 @@ fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
         (_, Some(DiffLineStyle::Addition)) => "Added",
         _ => "Context",
     };
-    match (line.old_source_line, line.new_source_line) {
+    let mut text = match (line.old_source_line, line.new_source_line) {
         (Some(old), Some(new)) if old != new => {
             format!(
                 "{kind}: source lines {} and {}: {}",
@@ -9093,7 +9367,19 @@ fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
         (Some(old), _) => format!("{kind}: source line {}: {}", old + 1, line.text),
         (_, Some(new)) => format!("{kind}: source line {}: {}", new + 1, line.text),
         _ => format!("{kind}: {}", line.text),
+    };
+    if text_selected {
+        text.push_str(" Text selection.");
+    } else if row_selected {
+        text.push_str(" Selected for staging.");
     }
+    text
+}
+
+fn virtual_text_selection_contains_row(selection: VirtualTextSelection, row: usize) -> bool {
+    selection.anchor != selection.caret
+        && row >= selection.anchor.row.min(selection.caret.row)
+        && row <= selection.anchor.row.max(selection.caret.row)
 }
 
 /// COM `GUID` layout.
@@ -9357,14 +9643,24 @@ unsafe fn diff_accessible_name(control: Handle, child: u32) -> Option<String> {
         return None;
     }
     let state = unsafe { &*app }.try_borrow().ok()?;
-    virtual_diff_row_name(
-        &state.virtual_diff_lines,
-        state.virtual_diff_active && state.virtual_diff == control,
-        child,
-    )
+    let index = usize::try_from(child).ok()?.checked_sub(1)?;
+    if !state.virtual_diff_active || state.virtual_diff != control {
+        return None;
+    }
+    let line = state.virtual_diff_lines.get(index)?;
+    let row_selected = unsafe { SendMessageW(control, LB_GETSEL, index, 0) } > 0;
+    let text_selected = state
+        .virtual_diff_text_selection
+        .is_some_and(|selection| virtual_text_selection_contains_row(selection, index));
+    Some(virtual_diff_accessible_text_with_selection(
+        line,
+        row_selected,
+        text_selected,
+    ))
 }
 
 /// The name of virtual diff row `child`; MSAA numbers list items from 1.
+#[cfg(test)]
 fn virtual_diff_row_name(lines: &[VirtualDiffLine], active: bool, child: u32) -> Option<String> {
     let index = usize::try_from(child).ok()?.checked_sub(1)?;
     active
@@ -12327,15 +12623,51 @@ unsafe fn copy_virtual_diff_selection(app: &App) {
         )
     }
     .max(0) as usize;
-    let text = rows[..copied.min(count)]
-        .iter()
-        .filter_map(|row| app.virtual_diff_lines.get(*row as usize))
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = if app.diff_side_by_side {
+        diff_lines_at_source_lines(
+            &app.full_diff_source,
+            rows[..copied.min(count)]
+                .iter()
+                .filter_map(|row| app.virtual_diff_lines.get(*row as usize))
+                .flat_map(|line| {
+                    [line.old_source_line, line.new_source_line]
+                        .into_iter()
+                        .flatten()
+                }),
+        )
+        .join("\n")
+    } else {
+        rows[..copied.min(count)]
+            .iter()
+            .filter_map(|row| app.virtual_diff_lines.get(*row as usize))
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     if let Err(error) = unsafe { copy_unicode_text(GetParent(app.staged_list), &text) } {
         set_text(app.status_text, &error.to_string());
     }
+}
+
+fn diff_lines_at_source_lines(
+    text: &str,
+    source_lines: impl IntoIterator<Item = usize>,
+) -> Vec<String> {
+    let mut wanted = source_lines.into_iter().collect::<Vec<_>>();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut wanted = wanted.into_iter().peekable();
+    let mut selected = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let Some(&next) = wanted.peek() else {
+            break;
+        };
+        if line_index == next {
+            selected.push(line.to_owned());
+            wanted.next();
+        }
+    }
+    selected
 }
 
 fn virtual_text_selection_copy(
@@ -21562,6 +21894,7 @@ fn set_diff_message(app: &mut App, text: &str) {
     app.virtual_diff_active = false;
     app.virtual_diff_lines.clear();
     app.virtual_diff_text_selection = None;
+    app.virtual_diff_pending_mouse = None;
     unsafe {
         SendMessageW(app.virtual_diff, LB_SETCOUNT, 0, 0);
         ShowWindow(app.virtual_diff, 0);
@@ -21815,6 +22148,7 @@ unsafe fn activate_virtual_diff(app: &mut App) {
     app.virtual_diff_active = true;
     app.virtual_diff_search_active = None;
     app.virtual_diff_text_selection = None;
+    app.virtual_diff_pending_mouse = None;
     set_text(app.virtual_diff, "Diff rows");
     unsafe { hide_diff_hunk_tooltip(app) };
     let longest = app
@@ -23936,6 +24270,10 @@ mod tests {
             ]
         );
         assert!(diff_changes_at_source_lines(source, [0, 1, 2, 3, 4, 7]).is_empty());
+        assert_eq!(
+            diff_lines_at_source_lines(source, [8, 4, 5, 4, 3, 99]),
+            ["@@ -1,3 +1,3 @@", " ctx", "-old", "-gone"]
+        );
     }
 
     #[test]
@@ -23999,6 +24337,14 @@ mod tests {
         assert_eq!(
             virtual_diff_row_name(&lines, true, 1).as_deref(),
             Some("Replacement: source lines 10 and 13: old │ new")
+        );
+        assert_eq!(
+            virtual_diff_accessible_text_with_selection(&lines[0], false, true),
+            "Replacement: source lines 10 and 13: old │ new Text selection."
+        );
+        assert_eq!(
+            virtual_diff_accessible_text_with_selection(&lines[0], true, false),
+            "Replacement: source lines 10 and 13: old │ new Selected for staging."
         );
         assert_eq!(virtual_diff_row_name(&lines, true, 0), None);
         assert_eq!(virtual_diff_row_name(&lines, true, 2), None);
@@ -24125,6 +24471,36 @@ mod tests {
         assert_eq!(
             virtual_text_move(&lines, VirtualTextPosition { row: 1, byte: 4 }, VK_END),
             VirtualTextPosition { row: 1, byte: 6 }
+        );
+        assert_eq!(
+            virtual_text_move_extended(
+                &lines,
+                VirtualTextPosition { row: 1, byte: 6 },
+                VK_LEFT,
+                true,
+                2
+            ),
+            VirtualTextPosition { row: 1, byte: 0 }
+        );
+        assert_eq!(
+            virtual_text_move_extended(
+                &lines,
+                VirtualTextPosition { row: 1, byte: 0 },
+                VK_RIGHT,
+                true,
+                2
+            ),
+            VirtualTextPosition { row: 1, byte: 6 }
+        );
+        assert_eq!(
+            virtual_text_move_extended(
+                &lines,
+                VirtualTextPosition { row: 0, byte: 0 },
+                VK_NEXT,
+                false,
+                2
+            ),
+            VirtualTextPosition { row: 2, byte: 0 }
         );
     }
 
