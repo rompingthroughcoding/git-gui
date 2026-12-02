@@ -89,11 +89,15 @@ ranges and paint only those spans, matching Rich Edit's inline word highlighting
 while unpaired additions/removals continue to use full-row styling.
 Virtual `LBS_NODATA` rows provide list item text on demand to UI Automation and
 MSAA, including hunk/change type and source line numbers, without duplicating
-native list strings. Keyboard focus is painted explicitly on the current row.
+native list strings. Both diff views are named "Diff" for screen readers, and
+virtual rows are also named through Dynamic Annotation so Narrator reads the
+same description. Keyboard focus is painted explicitly on the current row, Alt+3
+focuses whichever diff view is active, and focus returns to the previous pane
+after switching windows.
 Ctrl+drag or Shift+Arrow/Home/End selects exact rendered text across virtual
-rows, including Unicode characters, and Ctrl+C copies that substring; ordinary
-selection continues to select whole rows for partial staging and revert
-operations.
+rows, including Unicode characters, and Ctrl+C copies that substring (Ctrl+A
+selects every row); ordinary selection continues to select whole rows for
+partial staging and revert operations.
 Rich Edit 5 RTF streaming is automatic for format-heavy ordinary diffs and
 preserves the configured diff font/effects. Set `GIT_GUI_RUST_STREAM_RTF=0` to
 force character formatting, or `1` to force RTF for any ordinary diff. The

@@ -55,9 +55,11 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_DRAWITEM: u32 = 0x002b;
 const WM_COMMAND: u32 = 0x0111;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_NCDESTROY: u32 = 0x0082;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MBUTTONDBLCLK: u32 = 0x0209;
 const WM_CONTEXTMENU: u32 = 0x007b;
@@ -1254,6 +1256,8 @@ struct App {
     commit_message_columns: u8,
     amend_check: Handle,
     window_was_focused: bool,
+    /// Child control that had keyboard focus when the window was deactivated.
+    saved_focus: Handle,
     window_focused: Option<bool>,
     worker: Option<Receiver<WorkerResult>>,
     worker_token: Option<CancellationToken>,
@@ -3201,6 +3205,19 @@ unsafe extern "system" {
 #[link(name = "ole32")]
 unsafe extern "system" {
     fn CoTaskMemFree(memory: Handle);
+    fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+    fn CoCreateInstance(
+        class: *const Guid,
+        outer: *mut c_void,
+        context: u32,
+        interface: *const Guid,
+        object: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    fn SysAllocStringLen(text: *const u16, length: u32) -> *mut u16;
 }
 
 #[link(name = "gdi32")]
@@ -3417,6 +3434,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         commit_message_columns: 75,
         amend_check: null_mut(),
         window_was_focused: false,
+        saved_focus: null_mut(),
         window_focused: None,
         worker: None,
         worker_token: None,
@@ -3522,7 +3540,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
             class_extra: 0,
             window_extra: 0,
             instance,
-            icon: LoadIconW(instance, 1usize as *const u16),
+            icon: LoadIconW(instance, std::ptr::without_provenance(1)),
             cursor: null_mut(),
             background: GetSysColorBrush(15),
             menu_name: null(),
@@ -3626,6 +3644,21 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                 return Err(io::Error::last_os_error());
             }
             let message = message.assume_init_ref();
+            // Alt+digit arrives as WM_SYSKEYDOWN, never as WM_KEYDOWN.
+            if let Some(target) = alt_focus_shortcut(message.message, message.wparam) {
+                let root = root_window(message.window);
+                let app = if root.is_null() {
+                    null_mut()
+                } else {
+                    GetWindowLongPtrW(root, GWLP_USERDATA) as *mut RefCell<App>
+                };
+                if !app.is_null()
+                    && let Ok(mut state) = (&*app).try_borrow_mut()
+                {
+                    focus_main_control(&mut state, target);
+                    continue;
+                }
+            }
             if message.message == WM_KEYDOWN {
                 let root = root_window(message.window);
                 if !root.is_null() {
@@ -3644,12 +3677,6 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                         if message.wparam == VK_F7 {
                             search_diff(&mut state, GetKeyState(VK_SHIFT) < 0);
                             continue;
-                        }
-                        if GetKeyState(0x12) < 0 {
-                            if let Some(target) = win32_focus_target(message.wparam) {
-                                focus_main_control(&mut state, target);
-                                continue;
-                            }
                         }
                         if GetKeyState(VK_CONTROL) >= 0
                             && matches!(message.wparam, VK_SPACE | VK_RETURN)
@@ -3673,7 +3700,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
             if IsDialogMessageW(root_window(message.window), message) != 0 {
                 continue;
             }
-            if message.message == WM_KEYDOWN {
+            if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 TranslateMessage(message);
             }
             DispatchMessageW(message);
@@ -3699,6 +3726,8 @@ fn win32_shortcut_command(key: usize, control: bool, shift: bool) -> Option<u16>
         (0x50, true, true) => Some(ID_CHOOSE_REPOSITORIES),
         (0x54, true, false) => Some(ID_STAGE),
         (0x55, true, false) => Some(ID_UNSTAGE),
+        (0x41, true, false) => Some(ID_EDIT_SELECT_ALL),
+        (0x43, true, false) => Some(ID_EDIT_COPY),
         (0x5a, true, false) => Some(ID_EDIT_UNDO),
         (0x59, true, false) => Some(ID_EDIT_REDO),
         (0xbd, true, false) => Some(ID_DIFF_CONTEXT_LESS),
@@ -3741,6 +3770,13 @@ fn win32_focus_target(key: usize) -> Option<MainFocusTarget> {
     }
 }
 
+/// Alt+1..4 pane focus. Windows delivers Alt chords as `WM_SYSKEYDOWN`.
+fn alt_focus_shortcut(message: u32, key: usize) -> Option<MainFocusTarget> {
+    (message == WM_SYSKEYDOWN)
+        .then(|| win32_focus_target(key))
+        .flatten()
+}
+
 fn modal_message_is_escape(message: &Message) -> bool {
     message.message == WM_KEYDOWN && message.wparam == VK_ESCAPE
 }
@@ -3749,12 +3785,18 @@ unsafe fn focus_main_control(app: &App, target: MainFocusTarget) {
     let control = match target {
         MainFocusTarget::Unstaged => app.unstaged_list,
         MainFocusTarget::Staged => app.staged_list,
-        MainFocusTarget::Diff => app.diff_view,
+        MainFocusTarget::Diff => {
+            active_diff_control(app.diff_view, app.virtual_diff, app.virtual_diff_active)
+        }
         MainFocusTarget::Commit => app.commit_message,
     };
     if !control.is_null() {
         unsafe { SetFocus(control) };
     }
+}
+
+fn active_diff_control(diff: Handle, virtual_diff: Handle, virtual_active: bool) -> Handle {
+    if virtual_active { virtual_diff } else { diff }
 }
 
 fn partial_action_labels(
@@ -3816,7 +3858,9 @@ unsafe fn handle_shortcut(app: &mut App, command: u16) {
             unsafe { SendMessageW(app.amend_check, BM_SETCHECK, usize::from(!checked), 0) };
             unsafe { toggle_amend(app) };
         }
-        ID_EDIT_UNDO | ID_EDIT_REDO => unsafe { edit_focused_control(command) },
+        ID_EDIT_UNDO | ID_EDIT_REDO | ID_EDIT_COPY | ID_EDIT_SELECT_ALL => unsafe {
+            edit_focused_control(app, command)
+        },
         _ => {}
     }
 }
@@ -6483,8 +6527,28 @@ unsafe extern "system" fn window_proc(
             let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                 return 0;
             };
+            // Like DefDlgProc: DefWindowProc would focus the frame itself on
+            // reactivation, so Alt+Tab back would lose the focused list or diff.
+            let restore = if focused {
+                let saved = std::mem::replace(&mut state.saved_focus, null_mut());
+                (!saved.is_null()
+                    && unsafe { IsChild(window, saved) } != 0
+                    && unsafe { IsWindowVisible(saved) } != 0)
+                    .then_some(saved)
+            } else {
+                let current = unsafe { GetFocus() };
+                if unsafe { IsChild(window, current) } != 0 {
+                    state.saved_focus = current;
+                }
+                None
+            };
             if observe_window_focus(&mut state, focused) {
                 unsafe { refresh(&mut state) };
+            }
+            if let Some(control) = restore {
+                drop(state);
+                unsafe { SetFocus(control) };
+                return 0;
             }
         }
         WM_SIZE => {
@@ -6855,7 +6919,7 @@ unsafe extern "system" fn window_proc(
                         return 0;
                     }
                     ID_EDIT_UNDO | ID_EDIT_REDO | ID_EDIT_CUT..=ID_EDIT_SELECT_ALL => {
-                        unsafe { edit_focused_control(id) };
+                        unsafe { edit_focused_control(&mut state, id) };
                         return 0;
                     }
                     ID_RESCAN_ALL => {
@@ -7944,6 +8008,7 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
             usize::from(ID_VIRTUAL_DIFF),
             0,
         );
+        register_diff_accessibility(app.diff_view, app.virtual_diff);
     }
     app.diff_tooltip = unsafe {
         CreateWindowExW(
@@ -8476,6 +8541,7 @@ unsafe extern "system" fn diff_view_subclass_proc(
     let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
     let parent = unsafe { GetParent(window) };
     match message {
+        WM_NCDESTROY => unsafe { clear_diff_accessibility(window) },
         WM_SETTEXT => {
             let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
             if !app.is_null()
@@ -8541,6 +8607,9 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     const TME_LEAVE: u32 = 0x0000_0002;
     let parent = unsafe { GetParent(window) };
     let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
+    if message == WM_NCDESTROY {
+        unsafe { clear_diff_accessibility(window) };
+    }
     if message == WM_KEYDOWN
         && matches!(
             wparam,
@@ -8890,6 +8959,283 @@ fn virtual_diff_accessible_text(line: &VirtualDiffLine) -> String {
         (_, Some(new)) => format!("{kind}: source line {}: {}", new + 1, line.text),
         _ => format!("{kind}: {}", line.text),
     }
+}
+
+/// COM `GUID` layout.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const IID_IUNKNOWN: Guid = Guid {
+    data1: 0,
+    data2: 0,
+    data3: 0,
+    data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+const IID_IACC_PROP_SERVER: Guid = Guid {
+    data1: 0x76c0_dbbb,
+    data2: 0x15e0,
+    data3: 0x4e7b,
+    data4: [0xb6, 0x1b, 0x20, 0xee, 0xea, 0x20, 0x01, 0xe0],
+};
+const IID_IACC_PROP_SERVICES: Guid = Guid {
+    data1: 0x6e26_e776,
+    data2: 0x04f0,
+    data3: 0x495d,
+    data4: [0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69],
+};
+const CLSID_ACC_PROP_SERVICES: Guid = Guid {
+    data1: 0xb5f8_350b,
+    data2: 0x0548,
+    data3: 0x48b1,
+    data4: [0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7],
+};
+const PROPID_ACC_NAME: Guid = Guid {
+    data1: 0x608d_3df8,
+    data2: 0x8128,
+    data3: 0x4aa7,
+    data4: [0xa4, 0x28, 0xf5, 0x5e, 0x49, 0x26, 0x72, 0x91],
+};
+const OBJID_CLIENT: u32 = 0xffff_fffc;
+const CHILDID_SELF: u32 = 0;
+
+/// `IAccPropServices` vtable; only the slots used here are typed.
+#[repr(C)]
+struct AccPropServicesVtbl {
+    _unknown_and_unused: [usize; 8],
+    set_hwnd_prop_server: unsafe extern "system" fn(
+        *mut c_void,
+        Handle,
+        u32,
+        u32,
+        *const Guid,
+        i32,
+        *mut c_void,
+        i32,
+    ) -> i32,
+    clear_hwnd_props:
+        unsafe extern "system" fn(*mut c_void, Handle, u32, u32, *const Guid, i32) -> i32,
+    _compose_hwnd_identity_string: usize,
+    decompose_hwnd_identity_string: unsafe extern "system" fn(
+        *mut c_void,
+        *const u8,
+        u32,
+        *mut Handle,
+        *mut u32,
+        *mut u32,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct AccPropServerVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_prop_value:
+        unsafe extern "system" fn(*mut c_void, *const u8, u32, Guid, *mut Variant, *mut i32) -> i32,
+}
+
+/// A process-lifetime `IAccPropServer`, so reference counting is unnecessary.
+#[repr(C)]
+struct AccPropServer {
+    vtbl: &'static AccPropServerVtbl,
+}
+
+/// Leading `VARIANT` fields; callers own the full structure.
+#[repr(C)]
+struct Variant {
+    vt: u16,
+    _reserved: [u16; 3],
+    value: *mut c_void,
+}
+
+static DIFF_NAME_SERVER: AccPropServer = AccPropServer {
+    vtbl: &AccPropServerVtbl {
+        query_interface: acc_prop_server_query_interface,
+        add_ref: acc_prop_server_add_ref,
+        release: acc_prop_server_add_ref,
+        get_prop_value: diff_get_prop_value,
+    },
+};
+
+thread_local! {
+    static ACC_PROP_SERVICES: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(null_mut()) };
+}
+
+/// The UI thread's `IAccPropServices`, created on first use and kept for the process.
+unsafe fn acc_prop_services() -> Option<(*mut c_void, &'static AccPropServicesVtbl)> {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    let services = ACC_PROP_SERVICES.with(|cell| {
+        if cell.get().is_null() {
+            unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
+            let mut services = null_mut();
+            if unsafe {
+                CoCreateInstance(
+                    &CLSID_ACC_PROP_SERVICES,
+                    null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IACC_PROP_SERVICES,
+                    &mut services,
+                )
+            } >= 0
+            {
+                cell.set(services);
+            }
+        }
+        cell.get()
+    });
+    (!services.is_null()).then(|| {
+        (services, unsafe {
+            &**services.cast::<*const AccPropServicesVtbl>()
+        })
+    })
+}
+
+/// Names the diff controls and every virtual diff row for UI Automation and MSAA
+/// through Dynamic Annotation. Rows are described on demand, so large diffs keep no
+/// per-row accessibility strings. Without it, screen readers announce the neighbouring
+/// "Recent Commits" label and nameless virtual rows.
+unsafe fn register_diff_accessibility(diff_view: Handle, virtual_diff: Handle) {
+    const ANNO_THIS: i32 = 0;
+    const ANNO_CONTAINER: i32 = 1;
+    let Some((services, vtbl)) = (unsafe { acc_prop_services() }) else {
+        return;
+    };
+    let server = (&raw const DIFF_NAME_SERVER).cast_mut().cast();
+    for (control, scope) in [(diff_view, ANNO_THIS), (virtual_diff, ANNO_CONTAINER)] {
+        unsafe {
+            (vtbl.set_hwnd_prop_server)(
+                services,
+                control,
+                OBJID_CLIENT,
+                CHILDID_SELF,
+                &PROPID_ACC_NAME,
+                1,
+                server,
+                scope,
+            )
+        };
+    }
+}
+
+unsafe fn clear_diff_accessibility(control: Handle) {
+    if let Some((services, vtbl)) = unsafe { acc_prop_services() } {
+        unsafe {
+            (vtbl.clear_hwnd_props)(
+                services,
+                control,
+                OBJID_CLIENT,
+                CHILDID_SELF,
+                &PROPID_ACC_NAME,
+                1,
+            )
+        };
+    }
+}
+
+unsafe extern "system" fn acc_prop_server_query_interface(
+    this: *mut c_void,
+    iid: *const Guid,
+    object: *mut *mut c_void,
+) -> i32 {
+    const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    if object.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    let iid = unsafe { *iid };
+    let supported = iid == IID_IUNKNOWN || iid == IID_IACC_PROP_SERVER;
+    unsafe { *object = if supported { this } else { null_mut() } };
+    if supported { 0 } else { E_NOINTERFACE }
+}
+
+unsafe extern "system" fn acc_prop_server_add_ref(_this: *mut c_void) -> u32 {
+    1
+}
+
+unsafe extern "system" fn diff_get_prop_value(
+    _this: *mut c_void,
+    identity: *const u8,
+    identity_length: u32,
+    property: Guid,
+    value: *mut Variant,
+    has_property: *mut i32,
+) -> i32 {
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
+    const VT_BSTR: u16 = 8;
+    if value.is_null() || has_property.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *has_property = 0 };
+    if property != PROPID_ACC_NAME {
+        return 0;
+    }
+    let Some((services, vtbl)) = (unsafe { acc_prop_services() }) else {
+        return 0;
+    };
+    let (mut control, mut object, mut child) = (null_mut(), 0, 0);
+    if unsafe {
+        (vtbl.decompose_hwnd_identity_string)(
+            services,
+            identity,
+            identity_length,
+            &mut control,
+            &mut object,
+            &mut child,
+        )
+    } < 0
+        || object != OBJID_CLIENT
+    {
+        return 0;
+    }
+    let Some(name) = (unsafe { diff_accessible_name(control, child) }) else {
+        return 0;
+    };
+    let name = name.encode_utf16().collect::<Vec<_>>();
+    let text = unsafe { SysAllocStringLen(name.as_ptr(), name.len() as u32) };
+    if text.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    unsafe {
+        (*value).vt = VT_BSTR;
+        (*value).value = text.cast();
+        *has_property = 1;
+    }
+    0
+}
+
+/// The accessible name of a diff control (`child == 0`) or one of its virtual rows.
+/// Returns `None` while the app is busy so the default name is used instead.
+unsafe fn diff_accessible_name(control: Handle, child: u32) -> Option<String> {
+    if child == CHILDID_SELF {
+        return Some("Diff".to_owned());
+    }
+    let app = unsafe { GetWindowLongPtrW(GetParent(control), GWLP_USERDATA) } as *mut RefCell<App>;
+    if app.is_null() {
+        return None;
+    }
+    let state = unsafe { &*app }.try_borrow().ok()?;
+    virtual_diff_row_name(
+        &state.virtual_diff_lines,
+        state.virtual_diff_active && state.virtual_diff == control,
+        child,
+    )
+}
+
+/// The name of virtual diff row `child`; MSAA numbers list items from 1.
+fn virtual_diff_row_name(lines: &[VirtualDiffLine], active: bool, child: u32) -> Option<String> {
+    let index = usize::try_from(child).ok()?.checked_sub(1)?;
+    active
+        .then(|| lines.get(index))
+        .flatten()
+        .map(virtual_diff_accessible_text)
 }
 
 unsafe extern "system" fn diff_map_subclass_proc(
@@ -11712,7 +12058,9 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
 }
 
 /// Runs Edit menu commands against the focused text control, as Tcl's Edit menu does.
-unsafe fn edit_focused_control(id: u16) {
+/// Callers already hold the `App` borrow, so the virtual diff is handled with that
+/// borrow rather than by re-borrowing the window's `RefCell`.
+unsafe fn edit_focused_control(app: &mut App, id: u16) {
     const EM_SETSEL: u32 = 0x00b1;
     const EM_UNDO: u32 = 0x00c7;
     const EM_REDO: u32 = 0x00c8;
@@ -11724,23 +12072,17 @@ unsafe fn edit_focused_control(id: u16) {
     if focus.is_null() {
         return;
     }
-    if focus == unsafe { GetDlgItem(GetParent(focus), i32::from(ID_VIRTUAL_DIFF)) } {
-        let parent = unsafe { GetParent(focus) };
-        let app = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut RefCell<App>;
-        if !app.is_null()
-            && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
-        {
-            match id {
-                ID_EDIT_COPY => unsafe { copy_virtual_diff_selection(&state) },
-                ID_EDIT_SELECT_ALL => unsafe {
-                    state.virtual_diff_text_selection = None;
-                    SendMessageW(state.virtual_diff, LB_SETSEL, 1, -1);
-                    InvalidateRect(state.virtual_diff, null(), 1);
-                },
-                _ => return,
-            }
-            return;
+    if app.virtual_diff_active && focus == app.virtual_diff {
+        match id {
+            ID_EDIT_COPY => unsafe { copy_virtual_diff_selection(app) },
+            ID_EDIT_SELECT_ALL => unsafe {
+                app.virtual_diff_text_selection = None;
+                SendMessageW(app.virtual_diff, LB_SETSEL, 1, -1);
+                InvalidateRect(app.virtual_diff, null(), 1);
+            },
+            _ => {}
         }
+        return;
     }
     let (message, wparam, lparam) = match id {
         ID_EDIT_UNDO => (EM_UNDO, 0, 0),
@@ -22246,6 +22588,8 @@ unsafe extern "system" {
     fn ReleaseDC(window: Handle, dc: Handle) -> i32;
     fn IsWindowEnabled(window: Handle) -> i32;
     fn GetFocus() -> Handle;
+    fn IsChild(parent: Handle, window: Handle) -> i32;
+    fn IsWindowVisible(window: Handle) -> i32;
     fn CreateMenu() -> Handle;
     fn CreatePopupMenu() -> Handle;
     fn DestroyMenu(menu: Handle) -> i32;
@@ -22420,6 +22764,14 @@ mod tests {
             Some(ID_PREVIOUS_REPOSITORY)
         );
         assert_eq!(
+            win32_shortcut_command(0x41, true, false),
+            Some(ID_EDIT_SELECT_ALL)
+        );
+        assert_eq!(
+            win32_shortcut_command(0x43, true, false),
+            Some(ID_EDIT_COPY)
+        );
+        assert_eq!(
             win32_shortcut_command(0x59, true, false),
             Some(ID_EDIT_REDO)
         );
@@ -22457,6 +22809,11 @@ mod tests {
         assert_eq!(win32_focus_target(0x33), Some(MainFocusTarget::Diff));
         assert_eq!(win32_focus_target(0x34), Some(MainFocusTarget::Commit));
         assert_eq!(win32_focus_target(0x35), None);
+        assert_eq!(
+            alt_focus_shortcut(WM_SYSKEYDOWN, 0x33),
+            Some(MainFocusTarget::Diff)
+        );
+        assert_eq!(alt_focus_shortcut(WM_KEYDOWN, 0x33), None);
         assert!(modal_message_is_escape(&Message {
             window: null_mut(),
             message: WM_KEYDOWN,
@@ -23388,6 +23745,14 @@ mod tests {
             virtual_diff_accessible_text(&line),
             "Replacement: source lines 10 and 13: old │ new"
         );
+        let lines = [line];
+        assert_eq!(
+            virtual_diff_row_name(&lines, true, 1).as_deref(),
+            Some("Replacement: source lines 10 and 13: old │ new")
+        );
+        assert_eq!(virtual_diff_row_name(&lines, true, 0), None);
+        assert_eq!(virtual_diff_row_name(&lines, true, 2), None);
+        assert_eq!(virtual_diff_row_name(&lines, false, 1), None);
     }
 
     #[test]
@@ -24060,6 +24425,14 @@ mod tests {
         assert!(branch_value.x + branch_value.width <= story.x);
         assert!(path.x + path.width < branch_label.x);
         assert!(branch_label.x + branch_label.width <= branch_value.x);
+    }
+
+    #[test]
+    fn diff_focus_tracks_the_active_renderer() {
+        let rich: Handle = std::ptr::without_provenance_mut(1);
+        let virtual_list: Handle = std::ptr::without_provenance_mut(2);
+        assert_eq!(active_diff_control(rich, virtual_list, false), rich);
+        assert_eq!(active_diff_control(rich, virtual_list, true), virtual_list);
     }
 
     #[test]
