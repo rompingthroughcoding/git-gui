@@ -1297,6 +1297,8 @@ struct App {
     virtual_diff_search_active: Option<(usize, usize, usize)>,
     virtual_diff_text_selection: Option<VirtualTextSelection>,
     virtual_diff_pending_mouse: Option<VirtualTextPosition>,
+    virtual_diff_drag_point: Option<(i32, i32)>,
+    virtual_diff_last_double_click: Option<(i32, VirtualTextPosition)>,
     diff_tooltip: Handle,
     diff_tooltip_line: Option<isize>,
     status_text: Handle,
@@ -3265,6 +3267,10 @@ unsafe extern "system" {
     fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
+    fn SetTimer(window: Handle, id: usize, interval: u32, callback: *const c_void) -> usize;
+    fn KillTimer(window: Handle, id: usize) -> i32;
+    fn GetMessageTime() -> i32;
+    fn GetDoubleClickTime() -> u32;
     fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
     fn GetScrollPos(window: Handle, bar: i32) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
@@ -3528,6 +3534,8 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         virtual_diff_search_active: None,
         virtual_diff_text_selection: None,
         virtual_diff_pending_mouse: None,
+        virtual_diff_drag_point: None,
+        virtual_diff_last_double_click: None,
         diff_tooltip: null_mut(),
         diff_tooltip_line: None,
         status_text: null_mut(),
@@ -4254,12 +4262,12 @@ unsafe fn cycle_diff_renderer(app: &mut App) {
         return;
     }
     app.diff_renderer = renderer;
-    let anchor = unsafe { diff_renderer_anchor(app) };
+    let selection = unsafe { diff_renderer_selection(app) };
     if !app.full_diff_source.is_empty() {
         let source = app.full_diff_source.clone();
         unsafe { set_diff_text(app, &source) };
-        if let Some(anchor) = anchor {
-            unsafe { restore_diff_renderer_anchor(app, anchor) };
+        if let Some(selection) = selection {
+            unsafe { restore_diff_renderer_selection(app, selection) };
         }
     }
     persist_win32_session(app);
@@ -4270,61 +4278,152 @@ unsafe fn cycle_diff_renderer(app: &mut App) {
     );
 }
 
-unsafe fn diff_renderer_anchor(app: &App) -> Option<usize> {
+unsafe fn diff_renderer_selection(app: &App) -> Option<DiffRendererSelection> {
     if app.virtual_diff_active {
         let row = unsafe { SendMessageW(app.virtual_diff, LB_GETCURSEL, 0, 0) }.max(0) as usize;
-        return app
-            .virtual_diff_lines
-            .get(row)
-            .and_then(|line| line.new_source_line.or(line.old_source_line));
+        let caret = app
+            .virtual_diff_text_selection
+            .map_or(VirtualTextPosition { row, byte: 0 }, |selection| {
+                selection.caret
+            });
+        let anchor = app
+            .virtual_diff_text_selection
+            .map_or(caret, |selection| selection.anchor);
+        return Some(DiffRendererSelection {
+            anchor: diff_renderer_position(&app.virtual_diff_lines, anchor)?,
+            caret: diff_renderer_position(&app.virtual_diff_lines, caret)?,
+        });
     }
     const EM_GETSEL: u32 = 0x00b0;
-    const EM_LINEFROMCHAR: u32 = 0x00c9;
-    let mut start = 0u32;
+    let (mut start, mut end) = (0u32, 0u32);
     unsafe {
         SendMessageW(
             app.diff_view,
             EM_GETSEL,
             (&mut start as *mut u32) as usize,
-            0,
+            (&mut end as *mut u32) as isize,
         )
     };
-    let row =
-        unsafe { SendMessageW(app.diff_view, EM_LINEFROMCHAR, start as usize, 0) }.max(0) as usize;
-    app.diff_display_lines
-        .get(row)
-        .and_then(|line| line.new_source_line.or(line.old_source_line))
+    Some(DiffRendererSelection {
+        anchor: unsafe { rich_edit_renderer_position(app.diff_view, start as usize) },
+        caret: unsafe { rich_edit_renderer_position(app.diff_view, end as usize) },
+    })
 }
 
-unsafe fn restore_diff_renderer_anchor(app: &App, source_line: usize) {
+fn diff_renderer_position(
+    lines: &[VirtualDiffLine],
+    position: VirtualTextPosition,
+) -> Option<DiffRendererPosition> {
+    let line = lines.get(position.row)?;
+    Some(DiffRendererPosition {
+        row: position.row,
+        character: line.text[..position.byte.min(line.text.len())]
+            .chars()
+            .count(),
+    })
+}
+
+unsafe fn rich_edit_renderer_position(control: Handle, position: usize) -> DiffRendererPosition {
+    const EM_GETLINE: u32 = 0x00c4;
+    const EM_LINEFROMCHAR: u32 = 0x00c9;
+    const EM_LINEINDEX: u32 = 0x00bb;
+    const EM_LINELENGTH: u32 = 0x00c1;
+    let row = unsafe { SendMessageW(control, EM_LINEFROMCHAR, position, 0) }.max(0) as usize;
+    let line_start = unsafe { SendMessageW(control, EM_LINEINDEX, row, 0) }.max(0) as usize;
+    let length = unsafe { SendMessageW(control, EM_LINELENGTH, line_start, 0) }.max(0) as usize;
+    let mut buffer = vec![0u16; length.saturating_add(1).max(1)];
+    buffer[0] = buffer.len() as u16;
+    let copied = unsafe { SendMessageW(control, EM_GETLINE, row, buffer.as_mut_ptr() as isize) }
+        .max(0) as usize;
+    let line = String::from_utf16_lossy(&buffer[..copied.min(buffer.len())]);
+    let byte = utf16_to_byte_offset(&line, position.saturating_sub(line_start));
+    DiffRendererPosition {
+        row,
+        character: line[..byte].chars().count(),
+    }
+}
+
+unsafe fn restore_diff_renderer_selection(app: &mut App, selection: DiffRendererSelection) {
     if app.virtual_diff_active {
-        let Some(row) = app.virtual_diff_lines.iter().position(|line| {
-            line.new_source_line == Some(source_line) || line.old_source_line == Some(source_line)
-        }) else {
+        let Some(anchor) =
+            virtual_diff_renderer_position(&app.virtual_diff_lines, selection.anchor)
+        else {
             return;
         };
+        let Some(caret) = virtual_diff_renderer_position(&app.virtual_diff_lines, selection.caret)
+        else {
+            return;
+        };
+        app.virtual_diff_text_selection
+            .replace(VirtualTextSelection {
+                anchor,
+                caret,
+                dragging: false,
+            });
         unsafe {
-            SendMessageW(app.virtual_diff, LB_SETCURSEL, row, 0);
-            virtual_diff_scroll_row_into_view(app.virtual_diff, row);
+            SendMessageW(app.virtual_diff, LB_SETSEL, 0, -1);
+            SendMessageW(app.virtual_diff, LB_SETCURSEL, caret.row, 0);
+            SendMessageW(app.virtual_diff, LB_SETSEL, 1, caret.row as isize);
+            virtual_diff_scroll_row_into_view(app.virtual_diff, caret.row);
             InvalidateRect(app.virtual_diff, null(), 1);
         }
         return;
     }
-    const EM_LINEINDEX: u32 = 0x00bb;
     const EM_SCROLLCARET: u32 = 0x00b7;
     const EM_SETSEL: u32 = 0x00b1;
-    let Some(row) = app.diff_display_lines.iter().position(|line| {
-        line.new_source_line == Some(source_line) || line.old_source_line == Some(source_line)
-    }) else {
+    let anchor = unsafe { rich_edit_renderer_offset(app.diff_view, selection.anchor) };
+    let caret = unsafe { rich_edit_renderer_offset(app.diff_view, selection.caret) };
+    if anchor < 0 || caret < 0 {
         return;
-    };
-    let position = unsafe { SendMessageW(app.diff_view, EM_LINEINDEX, row, 0) };
-    if position >= 0 {
-        unsafe {
-            SendMessageW(app.diff_view, EM_SETSEL, position as usize, position);
-            SendMessageW(app.diff_view, EM_SCROLLCARET, 0, 0);
-        }
     }
+    unsafe {
+        SendMessageW(app.diff_view, EM_SETSEL, anchor as usize, caret as isize);
+        SendMessageW(app.diff_view, EM_SCROLLCARET, 0, 0);
+    }
+}
+
+fn virtual_diff_renderer_position(
+    lines: &[VirtualDiffLine],
+    position: DiffRendererPosition,
+) -> Option<VirtualTextPosition> {
+    let line = lines.get(position.row)?;
+    Some(VirtualTextPosition {
+        row: position.row,
+        byte: line
+            .text
+            .char_indices()
+            .nth(position.character)
+            .map_or(line.text.len(), |(index, _)| index),
+    })
+}
+
+unsafe fn rich_edit_renderer_offset(control: Handle, position: DiffRendererPosition) -> isize {
+    const EM_GETLINE: u32 = 0x00c4;
+    const EM_LINEINDEX: u32 = 0x00bb;
+    const EM_LINELENGTH: u32 = 0x00c1;
+    let line_start = unsafe { SendMessageW(control, EM_LINEINDEX, position.row, 0) };
+    if line_start < 0 {
+        return line_start;
+    }
+    let length =
+        unsafe { SendMessageW(control, EM_LINELENGTH, line_start as usize, 0) }.max(0) as usize;
+    let mut buffer = vec![0u16; length.saturating_add(1).max(1)];
+    buffer[0] = buffer.len() as u16;
+    let copied = unsafe {
+        SendMessageW(
+            control,
+            EM_GETLINE,
+            position.row,
+            buffer.as_mut_ptr() as isize,
+        )
+    }
+    .max(0) as usize;
+    let utf16 = String::from_utf16_lossy(&buffer[..copied.min(buffer.len())])
+        .chars()
+        .take(position.character)
+        .map(char::len_utf16)
+        .sum::<usize>();
+    line_start + utf16 as isize
 }
 
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
@@ -8798,6 +8897,91 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
     if message == WM_NCDESTROY {
         unsafe { clear_diff_accessibility(window) };
     }
+    if message == 0x0113
+        && !app.is_null()
+        && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+    {
+        let Some((x, y)) = state.virtual_diff_drag_point else {
+            return 0;
+        };
+        let point = Point { x, y };
+        let item_height = unsafe { SendMessageW(window, LB_GETITEMHEIGHT, 0, 0) }.max(1) as i32;
+        let mut client = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe { GetClientRect(window, &mut client) };
+        let scroll = if point.y < item_height {
+            -1
+        } else if point.y >= client.bottom - item_height {
+            1
+        } else {
+            0
+        };
+        if scroll != 0 {
+            let top = unsafe { SendMessageW(window, LB_GETTOPINDEX, 0, 0) }.max(0) as usize;
+            let next = if scroll < 0 {
+                top.saturating_sub(1)
+            } else {
+                top.saturating_add(1)
+            };
+            unsafe { SendMessageW(window, LB_SETTOPINDEX, next, 0) };
+            if let Some(caret) = unsafe {
+                virtual_text_position_at(&state, (point.x, point.y.clamp(0, client.bottom)))
+            } && let Some(selection) = state.virtual_diff_text_selection.as_mut()
+            {
+                selection.caret = caret;
+                unsafe { InvalidateRect(window, null(), 1) };
+            }
+        }
+        return 0;
+    }
+    if message == 0x0203
+        && !app.is_null()
+        && let Ok(mut state) = (unsafe { &*app }).try_borrow_mut()
+        && let Some(position) = unsafe { virtual_text_position_at(&state, mouse_position(lparam)) }
+        && let Some(line) = state.virtual_diff_lines.get(position.row)
+    {
+        let now = unsafe { GetMessageTime() };
+        let repeat =
+            state
+                .virtual_diff_last_double_click
+                .is_some_and(|(previous, previous_position)| {
+                    now.wrapping_sub(previous).unsigned_abs() <= unsafe { GetDoubleClickTime() }
+                        && previous_position.row == position.row
+                        && previous_position.byte.abs_diff(position.byte) <= line.text.len().min(2)
+                });
+        let (start, end) = if repeat {
+            (0, line.text.len())
+        } else {
+            virtual_text_word_range(&line.text, position.byte)
+        };
+        unsafe {
+            SetFocus(window);
+            SendMessageW(window, LB_SETSEL, 0, -1);
+            SendMessageW(window, LB_SETCURSEL, position.row, 0);
+            SendMessageW(window, LB_SETSEL, 1, position.row as isize);
+            InvalidateRect(window, null(), 1);
+        }
+        state.virtual_diff_text_selection = Some(VirtualTextSelection {
+            anchor: VirtualTextPosition {
+                row: position.row,
+                byte: start,
+            },
+            caret: VirtualTextPosition {
+                row: position.row,
+                byte: end,
+            },
+            dragging: false,
+        });
+        state.virtual_diff_last_double_click = Some((now, position));
+        state.virtual_diff_pending_mouse = None;
+        state.virtual_diff_drag_point = None;
+        unsafe { KillTimer(window, 1) };
+        return 0;
+    }
     if message == 0x020a && unsafe { GetKeyState(VK_SHIFT) } < 0 {
         let delta = ((wparam >> 16) as u16 as i16) as i32;
         let direction = if delta > 0 { 0 } else { 1 };
@@ -8950,8 +9134,10 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                         SendMessageW(window, LB_SETSEL, 0, -1);
                         SendMessageW(window, LB_SETCURSEL, position.row, 0);
                         SetCapture(window);
+                        SetTimer(window, 1, 40, null());
                         InvalidateRect(window, null(), 1);
                     }
+                    state.virtual_diff_drag_point = Some(mouse_position(lparam));
                     state.virtual_diff_text_selection = Some(VirtualTextSelection {
                         anchor,
                         caret: position,
@@ -8969,7 +9155,9 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                 unsafe {
                     SetFocus(window);
                     SetCapture(window);
+                    SetTimer(window, 1, 40, null());
                 }
+                state.virtual_diff_drag_point = Some(mouse_position(lparam));
                 state.virtual_diff_pending_mouse = Some(position);
                 state.virtual_diff_text_selection = None;
                 return 0;
@@ -8977,6 +9165,7 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                 && state.virtual_diff_pending_mouse.is_some()
                 && !dragging
             {
+                state.virtual_diff_drag_point = Some(mouse_position(lparam));
                 if let Some(position) =
                     unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
                     && let Some(anchor) = state.virtual_diff_pending_mouse
@@ -8996,6 +9185,7 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                     return 0;
                 }
             } else if message == WM_MOUSEMOVE && dragging {
+                state.virtual_diff_drag_point = Some(mouse_position(lparam));
                 if let Some(position) =
                     unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
                     && state
@@ -9017,7 +9207,9 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                     selection.dragging = false;
                 }
                 state.virtual_diff_pending_mouse = None;
+                state.virtual_diff_drag_point = None;
                 unsafe {
+                    KillTimer(window, 1);
                     ReleaseCapture();
                     InvalidateRect(window, null(), 1);
                 }
@@ -9025,7 +9217,9 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
             } else if message == WM_LBUTTONUP
                 && let Some(position) = state.virtual_diff_pending_mouse.take()
             {
+                state.virtual_diff_drag_point = None;
                 unsafe {
+                    KillTimer(window, 1);
                     ReleaseCapture();
                     SendMessageW(window, LB_SETSEL, 0, -1);
                     SendMessageW(window, LB_SETCURSEL, position.row, 0);
@@ -9035,6 +9229,8 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                 return 0;
             } else if message == WM_LBUTTONDOWN && state.virtual_diff_text_selection.is_some() {
                 state.virtual_diff_pending_mouse = None;
+                state.virtual_diff_drag_point = None;
+                unsafe { KillTimer(window, 1) };
                 state.virtual_diff_text_selection = None;
                 unsafe { InvalidateRect(window, null(), 1) };
             }
@@ -9295,8 +9491,23 @@ fn virtual_text_move_extended(
                         .map_or(line.text.len(), |(index, _)| index),
                 })
         }
-        VK_HOME => same_row(0),
-        VK_END => same_row(line.text.len()),
+        VK_HOME => {
+            if control {
+                VirtualTextPosition { row: 0, byte: 0 }
+            } else {
+                same_row(0)
+            }
+        }
+        VK_END => {
+            if control {
+                lines.last().map_or(position, |last| VirtualTextPosition {
+                    row: lines.len().saturating_sub(1),
+                    byte: last.text.len(),
+                })
+            } else {
+                same_row(line.text.len())
+            }
+        }
         VK_PRIOR => virtual_text_position_at_row(
             lines,
             position.row.saturating_sub(visible_rows),
@@ -9380,6 +9591,58 @@ fn virtual_text_selection_contains_row(selection: VirtualTextSelection, row: usi
     selection.anchor != selection.caret
         && row >= selection.anchor.row.min(selection.caret.row)
         && row <= selection.anchor.row.max(selection.caret.row)
+}
+
+fn virtual_text_word_range(text: &str, byte: usize) -> (usize, usize) {
+    let mut caret = byte.min(text.len());
+    if !text.is_char_boundary(caret) {
+        caret = text[..caret]
+            .char_indices()
+            .last()
+            .map_or(0, |(index, _)| index);
+    }
+    let class = |character: char| {
+        if character.is_alphanumeric() || character == '_' {
+            0
+        } else if character.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let character = text[caret..]
+        .chars()
+        .next()
+        .or_else(|| text[..caret].chars().next_back());
+    let Some(character) = character else {
+        return (0, 0);
+    };
+    let wanted = class(character);
+    let mut start = if caret == text.len() { caret } else { caret };
+    while start > 0 {
+        let previous = text[..start]
+            .chars()
+            .next_back()
+            .map(|character| (class(character), character.len_utf8()));
+        let Some((previous_class, length)) = previous else {
+            break;
+        };
+        if previous_class != wanted {
+            break;
+        }
+        start -= length;
+    }
+    let mut end = caret;
+    if caret == text.len() {
+        return (start, end);
+    }
+    while let Some(character) = text[end..].chars().next() {
+        if class(character) != wanted {
+            break;
+        }
+        end += character.len_utf8();
+    }
+    (start, end)
 }
 
 /// COM `GUID` layout.
@@ -19555,6 +19818,18 @@ struct VirtualTextSelection {
     dragging: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DiffRendererPosition {
+    row: usize,
+    character: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DiffRendererSelection {
+    anchor: DiffRendererPosition,
+    caret: DiffRendererPosition,
+}
+
 struct DiffRender {
     text: String,
     utf16_len: usize,
@@ -21895,6 +22170,8 @@ fn set_diff_message(app: &mut App, text: &str) {
     app.virtual_diff_lines.clear();
     app.virtual_diff_text_selection = None;
     app.virtual_diff_pending_mouse = None;
+    app.virtual_diff_drag_point = None;
+    app.virtual_diff_last_double_click = None;
     unsafe {
         SendMessageW(app.virtual_diff, LB_SETCOUNT, 0, 0);
         ShowWindow(app.virtual_diff, 0);
@@ -22149,6 +22426,8 @@ unsafe fn activate_virtual_diff(app: &mut App) {
     app.virtual_diff_search_active = None;
     app.virtual_diff_text_selection = None;
     app.virtual_diff_pending_mouse = None;
+    app.virtual_diff_drag_point = None;
+    app.virtual_diff_last_double_click = None;
     set_text(app.virtual_diff, "Diff rows");
     unsafe { hide_diff_hunk_tooltip(app) };
     let longest = app
@@ -24501,6 +24780,35 @@ mod tests {
                 2
             ),
             VirtualTextPosition { row: 2, byte: 0 }
+        );
+        assert_eq!(
+            virtual_text_move_extended(
+                &lines,
+                VirtualTextPosition { row: 1, byte: 3 },
+                VK_HOME,
+                true,
+                2
+            ),
+            VirtualTextPosition { row: 0, byte: 0 }
+        );
+        assert_eq!(
+            virtual_text_move_extended(
+                &lines,
+                VirtualTextPosition { row: 1, byte: 3 },
+                VK_END,
+                true,
+                2
+            ),
+            VirtualTextPosition { row: 2, byte: 0 }
+        );
+        assert_eq!(virtual_text_word_range("alpha_beta + gamma", 4), (0, 10));
+        assert_eq!(virtual_text_word_range("alpha_beta + gamma", 11), (11, 12));
+        assert_eq!(virtual_text_word_range("alpha_beta + gamma", 13), (13, 18));
+        let converted =
+            diff_renderer_position(&lines, VirtualTextPosition { row: 0, byte: 1 }).unwrap();
+        assert_eq!(
+            virtual_diff_renderer_position(&lines, converted),
+            Some(VirtualTextPosition { row: 0, byte: 1 })
         );
     }
 
