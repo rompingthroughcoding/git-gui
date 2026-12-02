@@ -21406,6 +21406,17 @@ fn set_diff_message(app: &mut App, text: &str) {
         ShowWindow(control_by_id(app, ID_DIFF_GUTTER), SW_SHOW);
     }
     set_text(app.diff_view, text);
+    replace_stale_large_diff_status(app, text);
+}
+
+fn is_large_diff_loaded_status(text: &str) -> bool {
+    text.starts_with("Large diff loaded with ")
+}
+
+fn replace_stale_large_diff_status(app: &App, replacement: &str) {
+    if is_large_diff_loaded_status(&get_text(app.status_text)) {
+        set_text(app.status_text, replacement);
+    }
 }
 
 fn should_use_virtual_diff(side_by_side: bool, text_len: usize) -> bool {
@@ -21881,6 +21892,7 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         unsafe { set_virtual_diff_text(app, text) };
         return;
     }
+    replace_stale_large_diff_status(app, "Diff loaded.");
     app.virtual_diff_restore = None;
     app.virtual_diff_active = false;
     app.virtual_diff_lines.clear();
@@ -24039,6 +24051,10 @@ mod tests {
         assert!(!should_use_virtual_diff(true, 300 * 1024));
         assert!(!should_use_virtual_diff(false, 256 * 1024));
         assert!(should_use_virtual_diff(false, 256 * 1024 + 1));
+        assert!(is_large_diff_loaded_status(
+            "Large diff loaded with 30001 virtual rows. Select rows for copy or partial staging."
+        ));
+        assert!(!is_large_diff_loaded_status("Diff loaded."));
         let lines = ["one", "Two", "three TWO"]
             .into_iter()
             .enumerate()
