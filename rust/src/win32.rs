@@ -134,6 +134,8 @@ const SFF_SELECTION: usize = 0x8000;
 const SCF_SELECTION: usize = 0x0001;
 const CFM_BOLD: u32 = 0x0000_0001;
 const CFE_BOLD: u32 = 0x0000_0001;
+/// Character colour follows the system window text colour, so themes stay legible.
+const CFE_AUTOCOLOR: u32 = 0x4000_0000;
 const CFE_ITALIC: u32 = 0x0000_0002;
 const CFM_COLOR: u32 = 0x4000_0000;
 const CFM_BACKCOLOR: u32 = 0x0400_0000;
@@ -8789,18 +8791,20 @@ unsafe fn virtual_text_position_at(app: &App, (x, y): (i32, i32)) -> Option<Virt
     let line = app.virtual_diff_lines.get(row)?;
     const SB_HORZ: i32 = 0;
     let horizontal = unsafe { GetScrollPos(app.virtual_diff, SB_HORZ) };
-    let text_x = if app.diff_side_by_side {
-        5 - horizontal
-    } else {
-        virtual_diff_gutter_width(unsafe { GetDpiForWindow(app.virtual_diff) }) - horizontal
-    };
-    let target = (x - text_x).max(0);
     let dc = unsafe { GetDC(app.virtual_diff) };
     if dc.is_null() {
         return Some(VirtualTextPosition { row, byte: 0 });
     }
     let font = app.fonts.as_ref().map_or(null_mut(), |fonts| fonts.diff);
     let previous = (!font.is_null()).then(|| unsafe { SelectObject(dc, font) });
+    let text_x = if app.diff_side_by_side {
+        5 - horizontal
+    } else {
+        let gutter =
+            unsafe { virtual_diff_gutter_width_for_dc(dc, GetDpiForWindow(app.virtual_diff)) };
+        gutter - horizontal
+    };
+    let target = (x - text_x).max(0);
     let tabs = unsafe { VirtualDiffTabs::for_dc(dc, text_x, app.diff_tab_size) };
     let mut closest = (0usize, i32::MAX);
     for byte in line
@@ -20643,10 +20647,12 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
         SetBkMode(draw.dc, TRANSPARENT);
         SetTextColor(
             draw.dc,
-            if high_contrast && !selected {
-                GetSysColor(COLOR_GRAYTEXT)
-            } else {
+            if !high_contrast {
                 0x0088_8888
+            } else if selected {
+                foreground
+            } else {
+                GetSysColor(COLOR_GRAYTEXT)
             },
         );
     }
@@ -20665,7 +20671,7 @@ unsafe fn draw_virtual_diff_item(app: &App, draw: &DrawItemStruct) {
         + if app.diff_side_by_side {
             5
         } else {
-            virtual_diff_gutter_width(unsafe { GetDpiForWindow(draw.item_window) })
+            unsafe { virtual_diff_gutter_width_for_dc(draw.dc, GetDpiForWindow(draw.item_window)) }
         };
     let tabs = unsafe { VirtualDiffTabs::for_dc(draw.dc, text_x, app.diff_tab_size) };
     let text_selection = virtual_text_selection_for_row(
@@ -21214,6 +21220,16 @@ fn commit_comment_ranges(message: &str, prefix: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Commit-message comment colour; high contrast uses the theme's disabled-text colour.
+fn commit_comment_color(high_contrast: bool) -> u32 {
+    const COLOR_GRAYTEXT: i32 = 17;
+    if high_contrast {
+        unsafe { GetSysColor(COLOR_GRAYTEXT) }
+    } else {
+        0x0080_8080
+    }
+}
+
 unsafe fn style_commit_message(app: &App) {
     let text_length = unsafe { GetWindowTextLengthW(app.commit_message) } as usize;
     if text_length == 0 {
@@ -21230,7 +21246,8 @@ unsafe fn style_commit_message(app: &App) {
         );
         SendMessageW(app.commit_message, EM_SETSEL, 0, text_length as isize);
     }
-    let normal = CharFormat2W::for_color(0x0000_0000, 0, false);
+    let mut normal = CharFormat2W::for_color(0, 0, false);
+    normal.effects |= CFE_AUTOCOLOR;
     unsafe {
         SendMessageW(
             app.commit_message,
@@ -21239,7 +21256,11 @@ unsafe fn style_commit_message(app: &App) {
             &normal as *const CharFormat2W as isize,
         );
     }
-    let comment = CharFormat2W::for_color(0x0080_8080, 0, false);
+    let comment = CharFormat2W::for_color(
+        commit_comment_color(unsafe { high_contrast_enabled() }),
+        0,
+        false,
+    );
     for (start, end) in commit_comment_ranges(&get_text(app.commit_message), &app.comment_prefix) {
         unsafe {
             SendMessageW(app.commit_message, EM_SETSEL, start, end as isize);
@@ -21399,8 +21420,26 @@ fn virtual_diff_row_height(diff_line_height: i32) -> i32 {
     diff_line_height.max(18)
 }
 
-fn virtual_diff_gutter_width(dpi: u32) -> i32 {
-    dpi_scale(105, dpi)
+/// Width reserved for the `old new` line-number gutter of unified virtual rows. The
+/// label is drawn 5 px in, so larger diff fonts widen the gutter instead of overlapping
+/// the `+`/`-` prefix.
+fn virtual_diff_gutter_width(dpi: u32, label_width: i32) -> i32 {
+    dpi_scale(105, dpi).max(label_width + dpi_scale(15, dpi))
+}
+
+/// Gutter width for the font currently selected into `dc`.
+unsafe fn virtual_diff_gutter_width_for_dc(dc: Handle, dpi: u32) -> i32 {
+    let label = wide("00000 00000");
+    let mut size = Point { x: 0, y: 0 };
+    unsafe {
+        GetTextExtentPoint32W(
+            dc,
+            label.as_ptr(),
+            label.len().saturating_sub(1) as i32,
+            &mut size,
+        )
+    };
+    virtual_diff_gutter_width(dpi, size.x)
 }
 
 unsafe fn set_virtual_diff_text(app: &mut App, source: &str) {
@@ -21608,6 +21647,9 @@ unsafe fn activate_virtual_diff(app: &mut App) {
     let longest_width = app.fonts.as_ref().map_or(1, |fonts| unsafe {
         measure_text_width(app.virtual_diff, fonts.diff, &longest)
     });
+    let gutter_label_width = app.fonts.as_ref().map_or(0, |fonts| unsafe {
+        measure_text_width(app.virtual_diff, fonts.diff, "00000 00000")
+    });
     let line_height = app.fonts.as_ref().map_or(20, |fonts| {
         virtual_diff_row_height(fonts.diff_line) as usize
     });
@@ -21622,7 +21664,9 @@ unsafe fn activate_virtual_diff(app: &mut App) {
         SendMessageW(
             app.virtual_diff,
             LB_SETHORIZONTALEXTENT,
-            (longest_width + virtual_diff_gutter_width(GetDpiForWindow(app.virtual_diff)) + 15)
+            (longest_width
+                + virtual_diff_gutter_width(GetDpiForWindow(app.virtual_diff), gutter_label_width)
+                + 15)
                 .max(1) as usize,
             0,
         );
@@ -24031,8 +24075,9 @@ mod tests {
     fn virtual_diff_metrics_scale_with_dpi_and_font() {
         assert_eq!(virtual_diff_row_height(14), 18);
         assert_eq!(virtual_diff_row_height(31), 31);
-        assert_eq!(virtual_diff_gutter_width(96), 105);
-        assert_eq!(virtual_diff_gutter_width(192), 210);
+        assert_eq!(virtual_diff_gutter_width(96, 80), 105);
+        assert_eq!(virtual_diff_gutter_width(192, 160), 210);
+        assert_eq!(virtual_diff_gutter_width(96, 130), 145);
     }
 
     #[test]
