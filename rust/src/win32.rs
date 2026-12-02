@@ -3,8 +3,8 @@ use git_gui_rust_core::{
     GuiBehaviorOptions, GuiFont, GuiPaneGeometry, GuiTool, GuiToolConfigScope, GuiWindowGeometry,
     LastCommitMetadata, MergeResult, Repository, RepositorySnapshot, RevertUndo, SpellCheckIssue,
     StoryDetails, TreeFile, UpstreamStatus, WorktreeInfo, append_signoff, background_command,
-    diff_hunk_patch, fetch_story_details, file_status_description, read_default_ado_organization,
-    replace_spelling_issue, story_id_from_branch,
+    diff_hunk_patch, fetch_story_details, file_status_description, git_config_output,
+    read_default_ado_organization, replace_spelling_issue, story_id_from_branch,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -303,6 +303,7 @@ const ID_DIFF_CONTEXT_LESS: u16 = 345;
 const ID_DIFF_CONTEXT_MORE: u16 = 346;
 const ID_DIFF_WHOLE_FILE: u16 = 347;
 const ID_DIFF_SIDE_BY_SIDE: u16 = 414;
+const ID_DIFF_RENDERER: u16 = 416;
 const CHOOSER_BROWSE: u16 = 415;
 const ID_ONLINE_DOCUMENTATION: u16 = 348;
 const ID_STORY_DETAILS: u16 = 392;
@@ -727,6 +728,47 @@ fn is_supported_win32_session_version(version: u32) -> bool {
     matches!(version, 1 | 2 | 3 | 4)
 }
 
+fn parse_diff_renderer(value: &str) -> io::Result<DiffRenderer> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(DiffRenderer::Auto),
+        "rtf" => Ok(DiffRenderer::Rtf),
+        "virtual" => Ok(DiffRenderer::Virtual),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gui.diffrenderer must be auto, rtf, or virtual",
+        )),
+    }
+}
+
+fn read_global_diff_renderer() -> io::Result<Option<DiffRenderer>> {
+    let output = git_config_output(None, &["--global", "--get", "gui.diffrenderer"])?;
+    if output.status.success() {
+        parse_diff_renderer(&String::from_utf8_lossy(&output.stdout)).map(Some)
+    } else if output.status.code() == Some(1) {
+        Ok(None)
+    } else {
+        Err(io::Error::other(format!(
+            "Could not read gui.diffrenderer: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+fn write_global_diff_renderer(renderer: DiffRenderer) -> io::Result<()> {
+    let output = git_config_output(
+        None,
+        &["--global", "gui.diffrenderer", renderer.config_value()],
+    )?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Could not save gui.diffrenderer: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
 fn recent_repository_command_index(command: u16) -> Option<usize> {
     (RECENT_REPOSITORY_COMMAND_BASE
         ..RECENT_REPOSITORY_COMMAND_BASE + RECENT_REPOSITORY_COMMAND_COUNT as u16)
@@ -810,6 +852,7 @@ fn persist_win32_session(app: &App) {
             .to_owned(),
         ),
         diff_side_by_side: app.diff_side_by_side,
+        diff_renderer: app.diff_renderer,
     };
     if let Err(error) = write_win32_session(path, &session) {
         set_text(app.status_text, &format!("Could not save session: {error}"));
@@ -1280,6 +1323,7 @@ struct App {
     full_diff_source: String,
     diff_display_lines: Vec<DiffDisplayLine>,
     diff_side_by_side: bool,
+    diff_renderer: DiffRenderer,
     /// Gutter label for each line of the diff view, rebuilt whenever its text changes.
     diff_gutter_lines: Vec<String>,
     story_receiver: Option<Receiver<StoryWorkerResult>>,
@@ -1320,6 +1364,43 @@ struct Win32SavedSession {
     tab_grouping: Option<String>,
     #[serde(default)]
     diff_side_by_side: bool,
+    #[serde(default)]
+    diff_renderer: DiffRenderer,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DiffRenderer {
+    #[default]
+    Auto,
+    Rtf,
+    Virtual,
+}
+
+impl DiffRenderer {
+    fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Rtf,
+            Self::Rtf => Self::Virtual,
+            Self::Virtual => Self::Auto,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Rtf => "RTF",
+            Self::Virtual => "Virtual",
+        }
+    }
+
+    fn config_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rtf => "rtf",
+            Self::Virtual => "virtual",
+        }
+    }
 }
 
 struct DiagnosticPrompt {
@@ -3324,6 +3405,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
     let mut saved_tab_grouping = None;
     let mut saved_collapsed_repositories = Vec::new();
     let mut saved_diff_side_by_side = false;
+    let mut saved_diff_renderer = DiffRenderer::Auto;
     let mut session_warning = None;
     let mut restored_paths = Vec::new();
     if !options.citool && restore_tabs_enabled().unwrap_or(true) {
@@ -3338,6 +3420,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                 saved_tab_grouping = session.tab_grouping;
                 saved_collapsed_repositories = session.collapsed_repositories;
                 saved_diff_side_by_side = session.diff_side_by_side;
+                saved_diff_renderer = session.diff_renderer;
                 restored_paths = session
                     .repositories
                     .into_iter()
@@ -3350,6 +3433,18 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
                     "Could not restore Win32 session; opened the current repository instead: {error}"
                 ));
             }
+        }
+    }
+    match read_global_diff_renderer() {
+        Ok(Some(renderer)) => saved_diff_renderer = renderer,
+        Ok(None) => {}
+        Err(error) => {
+            session_warning = session_warning.or_else(|| {
+                Some(format!(
+                    "Could not load the diff renderer setting: {error}; using {}.",
+                    saved_diff_renderer.label()
+                ))
+            });
         }
     }
     let requested_paths = if options.repository_paths.is_empty() {
@@ -3457,6 +3552,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         full_diff_source: String::new(),
         diff_display_lines: Vec::new(),
         diff_side_by_side: saved_diff_side_by_side,
+        diff_renderer: saved_diff_renderer,
         diff_gutter_lines: Vec::new(),
         story_receiver: None,
         story_generation: 0,
@@ -4145,6 +4241,25 @@ unsafe fn toggle_diff_side_by_side(app: &mut App) {
     }
     persist_win32_session(app);
     unsafe { update_actions(app) };
+}
+
+unsafe fn cycle_diff_renderer(app: &mut App) {
+    let renderer = app.diff_renderer.next();
+    if let Err(error) = write_global_diff_renderer(renderer) {
+        set_text(app.status_text, &error.to_string());
+        return;
+    }
+    app.diff_renderer = renderer;
+    if !app.full_diff_source.is_empty() {
+        let source = app.full_diff_source.clone();
+        unsafe { set_diff_text(app, &source) };
+    }
+    persist_win32_session(app);
+    unsafe { update_actions(app) };
+    set_text(
+        app.status_text,
+        &format!("Diff renderer: {}.", app.diff_renderer.label()),
+    );
 }
 
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
@@ -6418,6 +6533,7 @@ fn main_control_command_is_routed(id: u16, notification: u16) -> bool {
         | ID_DIFF_CONTEXT_MORE
         | ID_DIFF_WHOLE_FILE
         | ID_DIFF_SIDE_BY_SIDE
+        | ID_DIFF_RENDERER
         | ID_ONLINE_DOCUMENTATION
         | ID_EDIT_CUT
         | ID_EDIT_COPY
@@ -6465,6 +6581,7 @@ fn main_menu_command_has_direct_handler(id: u16) -> bool {
             | ID_DIFF_CONTEXT_MORE
             | ID_DIFF_WHOLE_FILE
             | ID_DIFF_SIDE_BY_SIDE
+            | ID_DIFF_RENDERER
             | ID_ONLINE_DOCUMENTATION
             | ID_AMEND_CHECK
             | ID_CHECK_SPELLING
@@ -7058,7 +7175,7 @@ unsafe extern "system" fn window_proc(
             let draw = unsafe { &*(lparam as *const DrawItemStruct) };
             if matches!(
                 draw.control_id as u16,
-                ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE
+                ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE | ID_DIFF_RENDERER
             ) {
                 unsafe { draw_diff_header_button(draw) };
                 return 1;
@@ -8058,8 +8175,12 @@ unsafe fn create_controls(window: Handle, app: &mut App, instance: Handle) {
         (ID_DIFF_NEXT, "Next Change", 810, 100),
         (ID_DIFF_PREVIOUS, "Previous Change", 704, 100),
         (ID_DIFF_SIDE_BY_SIDE, "Side by Side", 598, 100),
+        (ID_DIFF_RENDERER, "Renderer: Auto", 492, 100),
     ] {
-        let class = if matches!(id, ID_DIFF_NEXT | ID_DIFF_PREVIOUS | ID_DIFF_SIDE_BY_SIDE) {
+        let class = if matches!(
+            id,
+            ID_DIFF_NEXT | ID_DIFF_PREVIOUS | ID_DIFF_SIDE_BY_SIDE | ID_DIFF_RENDERER
+        ) {
             "BUTTON"
         } else {
             "STATIC"
@@ -8688,13 +8809,23 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
         let mut state = (unsafe { &*app }).try_borrow_mut().ok();
         if let Some(state) = state.as_mut() {
             let control_down = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let shift_down = unsafe { GetKeyState(VK_SHIFT) } < 0;
             let dragging = state
                 .virtual_diff_text_selection
                 .is_some_and(|selection| selection.dragging);
-            if message == WM_LBUTTONDOWN && control_down {
+            if message == WM_LBUTTONDOWN
+                && (control_down || (shift_down && state.virtual_diff_text_selection.is_some()))
+            {
                 if let Some(position) =
                     unsafe { virtual_text_position_at(state, mouse_position(lparam)) }
                 {
+                    let anchor = if control_down {
+                        position
+                    } else {
+                        state
+                            .virtual_diff_text_selection
+                            .map_or(position, |selection| selection.anchor)
+                    };
                     unsafe {
                         SetFocus(window);
                         SendMessageW(window, LB_SETSEL, 0, -1);
@@ -8703,7 +8834,7 @@ unsafe extern "system" fn virtual_diff_subclass_proc(
                         InvalidateRect(window, null(), 1);
                     }
                     state.virtual_diff_text_selection = Some(VirtualTextSelection {
-                        anchor: position,
+                        anchor,
                         caret: position,
                         dragging: true,
                     });
@@ -10500,7 +10631,7 @@ fn main_layout(
     };
     let diff_header_top = history_top + history_height + if history_visible { m.gap } else { 0 };
     let diff_top = diff_header_top + m.label;
-    let button_region_width = m.scale(326);
+    let button_region_width = m.scale(434);
     let file_width = m.scale(44);
     let minimum_path_width = m.scale(80);
     let status_width =
@@ -10515,10 +10646,14 @@ fn main_layout(
             path_width,
         ),
         (ID_DIFF_SIDE_BY_SIDE, right - m.scale(326), m.scale(100)),
+        (ID_DIFF_RENDERER, right - m.scale(434), m.scale(100)),
         (ID_DIFF_PREVIOUS, right - m.scale(218), m.scale(100)),
         (ID_DIFF_NEXT, right - m.scale(110), m.scale(100)),
     ] {
-        let (y, height) = if matches!(id, ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE) {
+        let (y, height) = if matches!(
+            id,
+            ID_DIFF_PREVIOUS | ID_DIFF_NEXT | ID_DIFF_SIDE_BY_SIDE | ID_DIFF_RENDERER
+        ) {
             (diff_header_top + 2, (m.label - 4).max(1))
         } else {
             (diff_header_top, m.label)
@@ -11267,6 +11402,7 @@ fn main_menu_items() -> [(&'static str, &'static [(&'static str, u16)]); 9] {
                 ("Show &More Context\tCtrl+=", ID_DIFF_CONTEXT_MORE),
                 ("Always Show Entire &File", ID_DIFF_WHOLE_FILE),
                 ("&Side-by-Side Diff", ID_DIFF_SIDE_BY_SIDE),
+                ("Diff &Renderer", ID_DIFF_RENDERER),
                 ("Ne&xt Change\tF3", ID_DIFF_NEXT),
                 ("&Previous Change\tShift+F3", ID_DIFF_PREVIOUS),
                 ("&Find Text...\tCtrl+F", ID_DIFF_SEARCH_COMMAND),
@@ -11733,6 +11869,10 @@ unsafe fn show_context_menu(window: Handle, app: &mut App, kind: ContextMenuKind
             append("Show More Context", ID_DIFF_CONTEXT_MORE);
             append("Always Show Entire File", ID_DIFF_WHOLE_FILE);
             append("Side-by-Side Diff", ID_DIFF_SIDE_BY_SIDE);
+            append(
+                &format!("Diff Renderer: {}", app.diff_renderer.label()),
+                ID_DIFF_RENDERER,
+            );
             separator();
             append("Refresh", ID_REFRESH);
             append("Copy\tCtrl+C", ID_EDIT_COPY);
@@ -11908,6 +12048,7 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                     | ID_DIFF_CONTEXT_MORE
                     | ID_DIFF_WHOLE_FILE
                     | ID_DIFF_SIDE_BY_SIDE
+                    | ID_DIFF_RENDERER
                     | ID_DIFF_SEARCH_COMMAND
                     | ID_OPEN_SUBMODULE
                     | ID_TOGGLE_SUBMODULE
@@ -11941,6 +12082,7 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
                     }
                     ID_DIFF_WHOLE_FILE => app.worker.is_none() && app.selected_file.is_some(),
                     ID_DIFF_SIDE_BY_SIDE => app.worker.is_none() && !app.diff_source.is_empty(),
+                    ID_DIFF_RENDERER => app.worker.is_none() && app.diff_receiver.is_none(),
                     ID_DIFF_SEARCH_COMMAND => app.selected_file.is_some(),
                     ID_STORY_ASSIGNMENT
                     | ID_GROUP_BY_STORY
@@ -12058,6 +12200,11 @@ unsafe fn sync_menu_popup(app: &App, menu: Handle) {
             unsafe { ModifyMenuW(menu, u32::from(id), 0, usize::from(id), label.as_ptr()) };
             unsafe { EnableMenuItem(menu, u32::from(id), if enabled { 0 } else { MF_GRAYED }) };
         }
+        if id == ID_DIFF_RENDERER {
+            let label = wide(&format!("Diff Renderer: {}", app.diff_renderer.label()));
+            unsafe { ModifyMenuW(menu, u32::from(id), 0, usize::from(id), label.as_ptr()) };
+            unsafe { EnableMenuItem(menu, u32::from(id), if enabled { 0 } else { MF_GRAYED }) };
+        }
     }
 }
 
@@ -12121,6 +12268,14 @@ unsafe fn edit_control(window: Handle, id: u16) {
 }
 
 unsafe fn copy_diff_all(app: &App) {
+    if app.diff_side_by_side && !app.full_diff_source.is_empty() {
+        if let Err(error) =
+            unsafe { copy_unicode_text(GetParent(app.staged_list), &app.full_diff_source) }
+        {
+            set_text(app.status_text, &error.to_string());
+        }
+        return;
+    }
     if app.virtual_diff_active {
         let text = app
             .virtual_diff_lines
@@ -12446,6 +12601,7 @@ unsafe fn handle_command(app: &mut App, wparam: usize) {
         (ID_DIFF_CONTEXT_MORE, BN_CLICKED) => unsafe { change_diff_context(app, true) },
         (ID_DIFF_WHOLE_FILE, BN_CLICKED) => unsafe { toggle_diff_whole_file(app) },
         (ID_DIFF_SIDE_BY_SIDE, BN_CLICKED) => unsafe { toggle_diff_side_by_side(app) },
+        (ID_DIFF_RENDERER, BN_CLICKED) => unsafe { cycle_diff_renderer(app) },
         (ID_BROWSE_FILES, BN_CLICKED) => unsafe { show_file_browser(app) },
         (ID_OPEN_REPOSITORY, BN_CLICKED) => unsafe {
             open_repository(GetParent(app.staged_list), app)
@@ -18078,6 +18234,7 @@ unsafe fn update_actions(app: &App) {
             ID_DIFF_SIDE_BY_SIDE,
             file_selection && !worker_running && !app.diff_source.is_empty(),
         ),
+        (ID_DIFF_RENDERER, !worker_running),
         (ID_USE_OURS, unmerged_selection && !worker_running),
         (ID_USE_THEIRS, unmerged_selection && !worker_running),
         (ID_MARK_RESOLVED, unmerged_selection && !worker_running),
@@ -18123,6 +18280,12 @@ unsafe fn update_actions(app: &App) {
         );
         InvalidateRect(side_by_side, null(), 1);
     }
+    let renderer = unsafe { control_by_id(app, ID_DIFF_RENDERER) };
+    set_text(
+        renderer,
+        &format!("Renderer: {}", app.diff_renderer.label()),
+    );
+    unsafe { InvalidateRect(renderer, null(), 1) };
     let (hunk_label, line_label, revert_line_label) =
         partial_action_labels(staged_selection, selected_change_count);
     set_text(unsafe { control_by_id(app, ID_STAGE_HUNK) }, hunk_label);
@@ -21419,12 +21582,17 @@ fn replace_stale_large_diff_status(app: &App, replacement: &str) {
     }
 }
 
-fn should_use_virtual_diff(side_by_side: bool, text_len: usize) -> bool {
-    !side_by_side && text_len > 256 * 1024
+fn should_use_virtual_diff(renderer: DiffRenderer, side_by_side: bool, text_len: usize) -> bool {
+    renderer == DiffRenderer::Virtual
+        || (renderer == DiffRenderer::Auto && !side_by_side && text_len > 256 * 1024)
 }
 
-fn should_use_virtual_formatted_diff(format_count: usize, rtf_streaming: bool) -> bool {
-    format_count > if rtf_streaming { 4096 } else { 1024 }
+fn should_use_virtual_formatted_diff(
+    renderer: DiffRenderer,
+    format_count: usize,
+    rtf_streaming: bool,
+) -> bool {
+    renderer != DiffRenderer::Rtf && format_count > if rtf_streaming { 4096 } else { 1024 }
 }
 
 fn virtual_diff_row_height(diff_line_height: i32) -> i32 {
@@ -21707,7 +21875,13 @@ fn should_style_large_diff_range(format_count: usize, style: DiffLineStyle) -> b
     format_count <= limit || matches!(style, DiffLineStyle::Hunk)
 }
 
-fn rtf_streaming_enabled(format_count: usize) -> bool {
+fn rtf_streaming_enabled(renderer: DiffRenderer, format_count: usize) -> bool {
+    if renderer == DiffRenderer::Rtf {
+        return true;
+    }
+    if renderer == DiffRenderer::Virtual {
+        return false;
+    }
     match std::env::var("GIT_GUI_RUST_STREAM_RTF").ok().as_deref() {
         Some("0" | "false") => false,
         Some("1" | "true") => true,
@@ -21888,7 +22062,14 @@ unsafe fn stream_diff_rtf(window: Handle, render: &DiffRender) -> Result<usize, 
 
 unsafe fn set_diff_text(app: &mut App, text: &str) {
     app.full_diff_source = text.to_owned();
-    if should_use_virtual_diff(app.diff_side_by_side, text.len()) {
+    if should_use_virtual_diff(app.diff_renderer, app.diff_side_by_side, text.len()) {
+        if app.diff_side_by_side && !diff_is_binary(text) {
+            app.diff_source = diff_display_text(text);
+            app.virtual_diff_lines =
+                side_by_side_virtual_lines_direct(text, &app.diff_source, app.diff_tab_size);
+            unsafe { activate_virtual_diff(app) };
+            return;
+        }
         unsafe { set_virtual_diff_text(app, text) };
         return;
     }
@@ -21901,12 +22082,13 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         relayout(app);
     }
     app.diff_source = diff_display_text(text);
-    let format_limit = if rtf_streaming_enabled(usize::MAX) {
+    let format_limit = if rtf_streaming_enabled(app.diff_renderer, usize::MAX) {
         4096
     } else {
         1024
     };
-    if app.diff_side_by_side
+    if app.diff_renderer == DiffRenderer::Auto
+        && app.diff_side_by_side
         && !diff_is_binary(&app.diff_source)
         && guaranteed_side_by_side_virtual(&app.diff_source, format_limit)
     {
@@ -21921,8 +22103,8 @@ unsafe fn set_diff_text(app: &mut App, text: &str) {
         unified_diff_render(&app.diff_source)
     };
     let format_count = render.formats.len();
-    let rtf_requested = rtf_streaming_enabled(format_count);
-    if should_use_virtual_formatted_diff(format_count, rtf_requested) {
+    let rtf_requested = rtf_streaming_enabled(app.diff_renderer, format_count);
+    if should_use_virtual_formatted_diff(app.diff_renderer, format_count, rtf_requested) {
         if app.diff_side_by_side {
             unsafe { set_virtual_side_by_side_diff_text(app, text, &render) };
         } else {
@@ -22980,6 +23162,12 @@ mod tests {
 
     #[test]
     fn win32_session_reads_supported_versions_and_restores_tab_state() {
+        assert_eq!(parse_diff_renderer("rtf").unwrap(), DiffRenderer::Rtf);
+        assert_eq!(
+            parse_diff_renderer("virtual").unwrap(),
+            DiffRenderer::Virtual
+        );
+        assert!(parse_diff_renderer("native").is_err());
         assert!(is_supported_win32_session_version(1));
         assert!(is_supported_win32_session_version(2));
         assert!(is_supported_win32_session_version(3));
@@ -23032,6 +23220,12 @@ mod tests {
         )
         .unwrap();
         assert!(side_by_side.diff_side_by_side);
+        assert_eq!(side_by_side.diff_renderer, DiffRenderer::Auto);
+        let forced_rtf: Win32SavedSession = serde_json::from_str(
+            r#"{"version":4,"repositories":["C:\\repo"],"active_repository":"C:\\repo","diff_renderer":"rtf"}"#,
+        )
+        .unwrap();
+        assert_eq!(forced_rtf.diff_renderer, DiffRenderer::Rtf);
     }
 
     #[test]
@@ -23955,10 +24149,31 @@ mod tests {
             lines[1].text.find(" │ ").map(|index| index + " │ ".len())
         );
         assert_eq!(virtual_diff_selected_source_lines(&lines, &[1]), [4, 5]);
-        assert!(!should_use_virtual_formatted_diff(1024, false));
-        assert!(should_use_virtual_formatted_diff(1025, false));
-        assert!(!should_use_virtual_formatted_diff(4096, true));
-        assert!(should_use_virtual_formatted_diff(4097, true));
+        assert!(!should_use_virtual_formatted_diff(
+            DiffRenderer::Auto,
+            1024,
+            false
+        ));
+        assert!(should_use_virtual_formatted_diff(
+            DiffRenderer::Auto,
+            1025,
+            false
+        ));
+        assert!(!should_use_virtual_formatted_diff(
+            DiffRenderer::Auto,
+            4096,
+            true
+        ));
+        assert!(should_use_virtual_formatted_diff(
+            DiffRenderer::Auto,
+            4097,
+            true
+        ));
+        assert!(!should_use_virtual_formatted_diff(
+            DiffRenderer::Rtf,
+            10_000,
+            true
+        ));
     }
 
     #[test]
@@ -24048,9 +24263,30 @@ mod tests {
 
     #[test]
     fn virtual_diff_activation_and_search_are_case_insensitive() {
-        assert!(!should_use_virtual_diff(true, 300 * 1024));
-        assert!(!should_use_virtual_diff(false, 256 * 1024));
-        assert!(should_use_virtual_diff(false, 256 * 1024 + 1));
+        assert!(!should_use_virtual_diff(
+            DiffRenderer::Auto,
+            true,
+            300 * 1024
+        ));
+        assert!(!should_use_virtual_diff(
+            DiffRenderer::Auto,
+            false,
+            256 * 1024
+        ));
+        assert!(should_use_virtual_diff(
+            DiffRenderer::Auto,
+            false,
+            256 * 1024 + 1
+        ));
+        assert!(should_use_virtual_diff(DiffRenderer::Virtual, true, 1));
+        assert!(!should_use_virtual_diff(
+            DiffRenderer::Rtf,
+            false,
+            300 * 1024
+        ));
+        assert_eq!(DiffRenderer::Auto.next(), DiffRenderer::Rtf);
+        assert_eq!(DiffRenderer::Rtf.next(), DiffRenderer::Virtual);
+        assert_eq!(DiffRenderer::Virtual.next(), DiffRenderer::Auto);
         assert!(is_large_diff_loaded_status(
             "Large diff loaded with 30001 virtual rows. Select rows for copy or partial staging."
         ));
@@ -24708,7 +24944,12 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(path.height, label_height);
-        for id in [ID_DIFF_SIDE_BY_SIDE, ID_DIFF_PREVIOUS, ID_DIFF_NEXT] {
+        for id in [
+            ID_DIFF_RENDERER,
+            ID_DIFF_SIDE_BY_SIDE,
+            ID_DIFF_PREVIOUS,
+            ID_DIFF_NEXT,
+        ] {
             let button = layout
                 .rects
                 .iter()
