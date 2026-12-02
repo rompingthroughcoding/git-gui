@@ -299,6 +299,9 @@ const ID_CLONE_REPOSITORY: u16 = 356;
 const ID_CHOOSE_REPOSITORIES: u16 = 370;
 const RECENT_REPOSITORY_COMMAND_BASE: u16 = 500;
 const RECENT_REPOSITORY_COMMAND_COUNT: usize = 100;
+/// Popup-local IDs for the tab context menu's worktree list (returned via TPM_RETURNCMD).
+const WORKTREE_MENU_COMMAND_BASE: u16 = 0xc000;
+const WORKTREE_MENU_COMMAND_COUNT: usize = 256;
 const ID_EDIT_REDO: u16 = 343;
 const ID_RESCAN_ALL: u16 = 344;
 const ID_DIFF_CONTEXT_LESS: u16 = 345;
@@ -2246,7 +2249,15 @@ unsafe fn show_worktrees(app: &mut App) {
                 return;
             }
         };
-    match app.repository.open_worktree(&selected) {
+    unsafe { open_worktree_tab(app, &selected) };
+}
+
+unsafe fn open_worktree_tab(app: &mut App, selected: &std::path::Path) {
+    if app.worker.is_some() || app.repository_receiver.is_some() {
+        set_text(app.status_text, "Wait for the current Git operation.");
+        return;
+    }
+    match app.repository.open_worktree(selected) {
         Ok(repository) => {
             let root = repository.root().to_string_lossy().into_owned();
             app.recent_repositories
@@ -7041,18 +7052,47 @@ unsafe extern "system" fn window_proc(
         WM_CONTEXTMENU => {
             let control = wparam as Handle;
             if control == unsafe { GetDlgItem(window, i32::from(ID_REPOSITORY_TABS)) } {
+                const TCM_GETITEMRECT: u32 = 0x130a;
+                const TCM_GETCURSEL: u32 = 0x130b;
                 let mut point = Point {
                     x: lparam as u16 as i16 as i32,
                     y: ((lparam as u64 >> 16) as u16 as i16) as i32,
                 };
-                if point.x == -1 || point.y == -1 {
-                    unsafe { GetCursorPos(&mut point) };
-                }
-                let screen = point;
-                unsafe { ScreenToClient(control, &mut point) };
-                if let Some(display_index) =
+                // Shift+F10 / the Menu key report (-1, -1): target the selected tab.
+                let keyboard = point.x == -1 && point.y == -1;
+                let mut screen = point;
+                let hit = if keyboard {
+                    let selected = unsafe { SendMessageW(control, TCM_GETCURSEL, 0, 0) };
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if selected >= 0
+                        && unsafe {
+                            SendMessageW(
+                                control,
+                                TCM_GETITEMRECT,
+                                selected as usize,
+                                &mut rect as *mut Rect as isize,
+                            )
+                        } != 0
+                    {
+                        screen = Point {
+                            x: rect.left,
+                            y: rect.bottom,
+                        };
+                        unsafe { ClientToScreen(control, &mut screen) };
+                        Some(selected as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    unsafe { ScreenToClient(control, &mut point) };
                     unsafe { repository_tab_index_at(control, point.x, point.y) }
-                {
+                };
+                if let Some(display_index) = hit {
                     let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() else {
                         return 0;
                     };
@@ -12272,6 +12312,8 @@ unsafe fn show_repository_tab_menu(window: Handle, app: &mut App, x: i32, y: i32
             )
         };
     }
+    let busy = app.worker.is_some() || app.repository_receiver.is_some();
+    let worktree_paths = unsafe { append_worktree_submenu(&app.repository, busy, menu) };
     let selected = unsafe {
         TrackPopupMenu(
             menu,
@@ -12284,9 +12326,108 @@ unsafe fn show_repository_tab_menu(window: Handle, app: &mut App, x: i32, y: i32
         )
     };
     unsafe { DestroyMenu(menu) };
-    if selected > 0 {
+    if let Some(index) = u16::try_from(selected)
+        .ok()
+        .and_then(worktree_menu_command_index)
+    {
+        if let Some(path) = worktree_paths.get(index)
+            && path.as_path() != app.repository.root()
+        {
+            unsafe { open_worktree_tab(app, path) };
+        }
+    } else if selected == u32::from(ID_WORKTREES) {
+        unsafe { show_worktrees(app) };
+    } else if selected > 0 {
         unsafe { handle_command(app, selected as usize) };
     }
+}
+
+fn worktree_menu_command_index(command: u16) -> Option<usize> {
+    (WORKTREE_MENU_COMMAND_BASE..WORKTREE_MENU_COMMAND_BASE + WORKTREE_MENU_COMMAND_COUNT as u16)
+        .contains(&command)
+        .then(|| usize::from(command - WORKTREE_MENU_COMMAND_BASE))
+}
+
+/// Formats a worktree as a menu item: `&` is doubled so paths are not read as
+/// mnemonics, and the branch/status follows a tab so it is right-aligned.
+fn worktree_menu_label(worktree: &WorktreeInfo) -> String {
+    let branch = worktree.branch.as_deref().unwrap_or(if worktree.bare {
+        "bare"
+    } else if worktree.detached {
+        "detached HEAD"
+    } else {
+        "unknown"
+    });
+    let mut label = format!("{}\t{branch}", worktree.path.display());
+    if worktree.locked {
+        label.push_str(" (locked)");
+    }
+    if worktree.prunable {
+        label.push_str(" (prunable)");
+    }
+    label.replace('&', "&&")
+}
+
+/// Appends a "Worktrees" submenu listing the active repository's worktrees and
+/// returns the paths indexed by their popup command offset.
+unsafe fn append_worktree_submenu(
+    repository: &Repository,
+    busy: bool,
+    menu: Handle,
+) -> Vec<PathBuf> {
+    const MF_GRAYED: u32 = 0x0001;
+    const MF_CHECKED: u32 = 0x0008;
+    const MF_POPUP: u32 = 0x0010;
+    const MF_SEPARATOR: u32 = 0x0800;
+    let mut paths = Vec::new();
+    let submenu = unsafe { CreatePopupMenu() };
+    if submenu.is_null() {
+        return paths;
+    }
+    let append = |flags: u32, id: usize, label: &str| {
+        let text = wide(label);
+        unsafe { AppendMenuW(submenu, flags, id, text.as_ptr()) };
+    };
+    match repository.worktrees() {
+        Ok(worktrees) if worktrees.is_empty() => append(MF_GRAYED, 0, "No worktrees"),
+        Ok(worktrees) => {
+            for worktree in worktrees.into_iter().take(WORKTREE_MENU_COMMAND_COUNT) {
+                let current = worktree.path == repository.root();
+                let openable = !worktree.bare && !worktree.prunable && worktree.path.is_dir();
+                let mut flags = 0;
+                if current {
+                    flags |= MF_CHECKED;
+                }
+                if !current && (busy || !openable) {
+                    flags |= MF_GRAYED;
+                }
+                append(
+                    flags,
+                    usize::from(WORKTREE_MENU_COMMAND_BASE) + paths.len(),
+                    &worktree_menu_label(&worktree),
+                );
+                paths.push(worktree.path);
+            }
+        }
+        Err(error) => append(
+            MF_GRAYED,
+            0,
+            &format!("Worktrees unavailable: {error}").replace('&', "&&"),
+        ),
+    }
+    append(MF_SEPARATOR, 0, "");
+    append(
+        if busy { MF_GRAYED } else { 0 },
+        usize::from(ID_WORKTREES),
+        "Manage Worktrees...",
+    );
+    let separator = wide("");
+    let label = wide("&Worktrees");
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, separator.as_ptr());
+        AppendMenuW(menu, MF_POPUP, submenu as usize, label.as_ptr());
+    }
+    paths
 }
 
 unsafe fn show_tab_controls_menu(app: &mut App) {
@@ -23464,6 +23605,12 @@ unsafe extern "system" {
     fn CheckMenuItem(menu: Handle, id: u32, flags: u32) -> u32;
     fn GetMenuItemCount(menu: Handle) -> i32;
     fn GetMenuItemID(menu: Handle, position: i32) -> u32;
+    #[cfg(test)]
+    fn GetSubMenu(menu: Handle, position: i32) -> Handle;
+    #[cfg(test)]
+    fn GetMenuState(menu: Handle, id: u32, flags: u32) -> u32;
+    #[cfg(test)]
+    fn GetMenuStringW(menu: Handle, id: u32, text: *mut u16, max: i32, flags: u32) -> i32;
     fn SetWindowPos(
         window: Handle,
         insert_after: Handle,
@@ -23959,6 +24106,142 @@ mod tests {
                 true
             ),
             "Staged for commit"
+        );
+    }
+
+    #[test]
+    fn repository_tab_menu_lists_linked_worktrees_in_a_submenu() {
+        const MF_BYPOSITION: u32 = 0x0400;
+        const MF_GRAYED: u32 = 0x0001;
+        const MF_CHECKED: u32 = 0x0008;
+        let root = std::env::temp_dir().join(format!(
+            "git-gui-win32-worktree-menu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main = root.join("main");
+        let linked = root.join("linked & spaced");
+        fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str]| {
+            let output = background_command("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ]);
+        let repository = Repository::open(&main).unwrap();
+
+        let menu = unsafe { CreatePopupMenu() };
+        let paths = unsafe { append_worktree_submenu(&repository, false, menu) };
+        let label = |menu: Handle, position: i32| {
+            let mut buffer = [0u16; 512];
+            let length = unsafe {
+                GetMenuStringW(
+                    menu,
+                    position as u32,
+                    buffer.as_mut_ptr(),
+                    512,
+                    MF_BYPOSITION,
+                )
+            };
+            String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+        };
+        assert_eq!(unsafe { GetMenuItemCount(menu) }, 2);
+        assert_eq!(label(menu, 1), "&Worktrees");
+        let submenu = unsafe { GetSubMenu(menu, 1) };
+        assert!(!submenu.is_null());
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], repository.root());
+        let linked_root = paths[1].clone();
+        assert!(label(submenu, 1).contains("linked && spaced\tfeature"));
+        for (position, current) in [(0, true), (1, false)] {
+            assert_eq!(
+                unsafe { GetMenuItemID(submenu, position) },
+                u32::from(WORKTREE_MENU_COMMAND_BASE) + position as u32
+            );
+            let state = unsafe { GetMenuState(submenu, position as u32, MF_BYPOSITION) };
+            assert_eq!(state & MF_CHECKED != 0, current);
+            assert_eq!(state & MF_GRAYED, 0);
+        }
+        assert_eq!(label(submenu, 3), "Manage Worktrees...");
+        assert_eq!(
+            unsafe { GetMenuItemID(submenu, 3) },
+            u32::from(ID_WORKTREES)
+        );
+        unsafe { DestroyMenu(menu) };
+
+        let busy_menu = unsafe { CreatePopupMenu() };
+        unsafe { append_worktree_submenu(&repository, true, busy_menu) };
+        let submenu = unsafe { GetSubMenu(busy_menu, 1) };
+        let state = |position: u32| unsafe { GetMenuState(submenu, position, MF_BYPOSITION) };
+        assert_eq!(state(0) & MF_GRAYED, 0, "current worktree stays readable");
+        assert_ne!(state(1) & MF_GRAYED, 0);
+        assert_ne!(state(3) & MF_GRAYED, 0);
+        unsafe { DestroyMenu(busy_menu) };
+
+        git(&[
+            "worktree",
+            "remove",
+            "--force",
+            linked_root.to_str().unwrap(),
+        ]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_tab_menu_labels_escape_mnemonics_and_map_popup_commands() {
+        let worktree = WorktreeInfo {
+            path: PathBuf::from(r"C:\Repos\R&D"),
+            head: None,
+            branch: Some("t/1-a&b".to_owned()),
+            detached: false,
+            bare: false,
+            locked: true,
+            lock_reason: Some("usb".to_owned()),
+            prunable: true,
+            prunable_reason: None,
+        };
+        assert_eq!(
+            worktree_menu_label(&worktree),
+            "C:\\Repos\\R&&D\tt/1-a&&b (locked) (prunable)"
+        );
+        let detached = WorktreeInfo {
+            branch: None,
+            detached: true,
+            locked: false,
+            prunable: false,
+            ..worktree
+        };
+        assert_eq!(
+            worktree_menu_label(&detached),
+            "C:\\Repos\\R&&D\tdetached HEAD"
+        );
+        assert_eq!(
+            worktree_menu_command_index(WORKTREE_MENU_COMMAND_BASE + 3),
+            Some(3)
+        );
+        assert_eq!(worktree_menu_command_index(ID_WORKTREES), None);
+        assert_eq!(
+            worktree_menu_command_index(
+                WORKTREE_MENU_COMMAND_BASE + WORKTREE_MENU_COMMAND_COUNT as u16
+            ),
+            None
         );
     }
 

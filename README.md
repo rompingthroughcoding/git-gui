@@ -183,7 +183,12 @@ unrelated repositories. Its representative tabs can be collapsed and reopened
 from the tab context menu; the normal manual order and story mode state remain
 separate.
 
-Right-click a tab for **Worktrees...** or **Story assignment...**. A story
+Right-click a tab for **Worktrees** or **Story assignment...**. In Win32 the
+**Worktrees** submenu lists the repository's worktrees directly (path, then
+branch; the active one is checked). Choosing one opens it as a tab, or switches
+to it if it is already open. Bare, prunable, or missing worktrees are grayed out,
+and **Manage Worktrees...** opens the full dialog. Shift+F10 or the Menu key
+opens the same menu for the selected tab. A story
 assignment applies to that worktree, overriding branch detection; save a
 blank number to return to automatic detection. Detached HEAD tabs have no
 automatic story. Assignments are saved globally by worktree path
