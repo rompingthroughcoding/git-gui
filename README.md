@@ -344,8 +344,17 @@ New Tab** is an attached cascading submenu populated from the open roots and
 global `gui.recentrepo` entries, matching the original fork. Selecting a path
 reuses an existing tab case-insensitively or opens a new repository through the
 same asynchronous worker as Choose Repositories, so validation and opening
-cannot block the native UI. `Ctrl+Shift+O` opens a compact direct picker for
-the same list. The multi-select Choose Repositories dialog remains available
+cannot block the native UI. Use **Pin / Unpin Repositories...** at the top of
+that submenu to check multiple repositories, select a row and use **Move Up**
+or **Move Down** to order the checked entries, then save them together.
+Pinned entries appear with a checkmark instead of a text prefix. Click the
+checkmark area next to a recent repository to pin or unpin it directly without
+closing the menu; click the path to open it. The list is reordered the next
+time the menu opens.
+Pins persist in global `gui.pinnedrepo` entries, independently of the recent
+history limit, and up to 100 repositories can be pinned. `Ctrl+Shift+O` opens
+a compact direct picker for the same list. The multi-select Choose Repositories
+dialog remains available
 separately with `Ctrl+Shift+P`; its 820-by-600 default layout derives every
 control size from the current UI font and live client area, so labels, paths,
 buttons, path entry, **Browse...**, and scrollbars stay readable without

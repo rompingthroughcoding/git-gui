@@ -17,6 +17,13 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
+use windows_sys::Win32::UI::Controls::{
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_WIDTH, LVCOLUMNW,
+    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW,
+    LVM_DELETEITEM, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVNI_SELECTED,
+    LVS_EX_CHECKBOXES, LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SINGLESEL,
+};
 
 type Handle = *mut c_void;
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -67,6 +74,7 @@ const WM_DPICHANGED: u32 = 0x02e0;
 const WM_NOTIFY: u32 = 0x004e;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_INITMENUPOPUP: u32 = 0x0117;
+const WM_EXITMENULOOP: u32 = 0x0212;
 const WM_APP_RELAYOUT: u32 = 0x8001;
 const WM_APP_WORKER: u32 = 0x8000;
 const WM_APP_REFRESH: u32 = 0x8003;
@@ -77,6 +85,7 @@ const WM_APP_CLOSE_TAB: u32 = 0x8007;
 const WM_APP_REPAINT: u32 = 0x8008;
 const WM_APP_MOVE_TAB: u32 = 0x8009;
 const WM_APP_TAB_CENTRE: u32 = 0x800a;
+const WM_APP_PIN_RECENT: u32 = 0x800b;
 const EN_CHANGE: u16 = 0x0300;
 const VK_CONTROL: i32 = 0x11;
 const VK_RETURN: usize = 0x0d;
@@ -298,7 +307,14 @@ const ID_CREATE_REPOSITORY: u16 = 355;
 const ID_CLONE_REPOSITORY: u16 = 356;
 const ID_CHOOSE_REPOSITORIES: u16 = 370;
 const RECENT_REPOSITORY_COMMAND_BASE: u16 = 500;
-const RECENT_REPOSITORY_COMMAND_COUNT: usize = 100;
+const RECENT_REPOSITORY_COMMAND_COUNT: usize = 200;
+const ID_PIN_REPOSITORIES: u16 = 700;
+const PIN_LIST: u16 = 701;
+const PIN_SAVE: u16 = 702;
+const PIN_CANCEL: u16 = 703;
+const PIN_MOVE_UP: u16 = 704;
+const PIN_MOVE_DOWN: u16 = 705;
+const PINNED_REPOSITORY_LIMIT: usize = 100;
 /// Popup-local IDs for the tab context menu's worktree list (returned via TPM_RETURNCMD).
 const WORKTREE_MENU_COMMAND_BASE: u16 = 0xc000;
 const WORKTREE_MENU_COMMAND_COUNT: usize = 256;
@@ -1599,11 +1615,193 @@ fn merge_recent_repository_paths(
             paths.push(path.clone());
         }
     }
+    paths.into_iter().rev().take(limit).collect()
+}
+
+fn pinned_and_recent_repository_paths(
+    pinned: &[String],
+    open: &[String],
+    configured: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for path in pinned {
+        if !path.is_empty()
+            && !paths
+                .iter()
+                .any(|existing| same_recent_repository_path(existing, path))
+        {
+            paths.push(path.clone());
+        }
+    }
+    let recent = merge_recent_repository_paths(open, configured, usize::MAX);
+    paths.extend(
+        recent
+            .into_iter()
+            .filter(|path| {
+                !pinned
+                    .iter()
+                    .any(|pin| same_recent_repository_path(pin, path))
+            })
+            .take(limit.min(100)),
+    );
     paths
-        .into_iter()
-        .rev()
-        .take(limit.min(RECENT_REPOSITORY_COMMAND_COUNT))
-        .collect()
+}
+
+fn read_pinned_repository_paths() -> io::Result<Vec<String>> {
+    read_pinned_repository_paths_with(&|| background_command("git"))
+}
+
+fn read_pinned_repository_paths_with(
+    git: &impl Fn() -> std::process::Command,
+) -> io::Result<Vec<String>> {
+    let output = git()
+        .args([
+            "config",
+            "--global",
+            "--null",
+            "--get-all",
+            "gui.pinnedrepo",
+        ])
+        .output()?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(io::Error::other(format!(
+            "Could not read pinned repositories: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let paths = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|value| !value.is_empty())
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .collect::<Vec<_>>();
+    if paths.len() > PINNED_REPOSITORY_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "More than 100 gui.pinnedrepo entries are configured; remove extra entries to use Open Recent.",
+        ));
+    }
+    Ok(paths)
+}
+
+fn toggle_pinned_repository_with(
+    path: &str,
+    git: &impl Fn() -> std::process::Command,
+) -> io::Result<bool> {
+    let pinned = read_pinned_repository_paths_with(git)?;
+    let matches = pinned
+        .iter()
+        .filter(|existing| same_recent_repository_path(existing, path))
+        .collect::<Vec<_>>();
+    let pinning = matches.is_empty();
+    if pinning && pinned.len() >= PINNED_REPOSITORY_LIMIT {
+        return Err(io::Error::other("At most 100 repositories can be pinned."));
+    }
+    let mut values = Vec::new();
+    if pinning {
+        values.push(path);
+    } else {
+        for value in matches {
+            if !values.contains(&value.as_str()) {
+                values.push(value.as_str());
+            }
+        }
+    }
+    for value in values {
+        let mut command = git();
+        command.args(["config", "--global"]);
+        if pinning {
+            command.args(["--add", "gui.pinnedrepo", value]);
+        } else {
+            command.args(["--fixed-value", "--unset-all", "gui.pinnedrepo", value]);
+        }
+        let output = command.output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Could not update pinned repositories: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    Ok(pinning)
+}
+
+fn save_pinned_repositories_with(
+    original: &[String],
+    selected: &[String],
+    git: &impl Fn() -> std::process::Command,
+) -> io::Result<()> {
+    if selected.len() > PINNED_REPOSITORY_LIMIT {
+        return Err(io::Error::other("At most 100 repositories can be pinned."));
+    }
+    if read_pinned_repository_paths_with(git)? != original {
+        return Err(io::Error::other(
+            "Pinned repositories changed while the dialog was open. Reopen it and try again.",
+        ));
+    }
+    let removed = original.iter().filter(|path| {
+        !selected
+            .iter()
+            .any(|value| same_recent_repository_path(value, path))
+    });
+    let mut processed: Vec<&str> = Vec::new();
+    for path in removed {
+        if processed
+            .iter()
+            .any(|value| same_recent_repository_path(value, path))
+        {
+            continue;
+        }
+        if let Err(error) = toggle_pinned_repository_with(path, git) {
+            return Err(io::Error::other(format!(
+                "Could not save all pins; some changes may already have been saved: {error}"
+            )));
+        }
+        processed.push(path);
+    }
+    let mut remaining: Vec<&String> = Vec::new();
+    for path in original {
+        if selected
+            .iter()
+            .any(|value| same_recent_repository_path(value, path))
+            && !remaining
+                .iter()
+                .any(|value| same_recent_repository_path(value, path))
+        {
+            remaining.push(path);
+        }
+    }
+    let mut position = 0;
+    let mut prefix_len = 0;
+    for path in selected {
+        let Some(offset) = remaining[position..]
+            .iter()
+            .position(|value| same_recent_repository_path(value, path))
+        else {
+            break;
+        };
+        position += offset + 1;
+        prefix_len += 1;
+    }
+    for path in &selected[prefix_len..] {
+        let result = (|| {
+            if original
+                .iter()
+                .any(|value| same_recent_repository_path(value, path))
+            {
+                toggle_pinned_repository_with(path, git)?;
+            }
+            toggle_pinned_repository_with(path, git)?;
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(error) = result {
+            return Err(io::Error::other(format!(
+                "Could not save all pins; some changes may already have been saved: {error}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn run_repository_operation(operation: RepositoryPromptOperation) -> RepositoryWorkerResult {
@@ -2146,7 +2344,14 @@ unsafe fn open_recent_repository_dialog(window: Handle, app: &mut App) {
             return;
         }
     };
-    let paths = merge_recent_repository_paths(&open_paths, &configured, limit);
+    let pinned = match read_pinned_repository_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let paths = pinned_and_recent_repository_paths(&pinned, &open_paths, &configured, limit);
     if paths.is_empty() {
         set_text(app.status_text, "No recent repositories are available.");
         return;
@@ -2867,6 +3072,13 @@ struct RepositoryChooserPrompt {
     selected: Option<Vec<PathBuf>>,
 }
 
+struct PinRepositoriesPrompt {
+    list: Handle,
+    paths: Vec<String>,
+    done: bool,
+    selected: Option<Vec<String>>,
+}
+
 struct RefreshResult {
     generation: u64,
     repository_index: usize,
@@ -3205,6 +3417,17 @@ struct BrowserFile {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetDpiForWindow(window: Handle) -> u32;
+    fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
+    fn SetWindowsHookExW(
+        kind: i32,
+        procedure: Option<unsafe extern "system" fn(i32, usize, isize) -> isize>,
+        module: Handle,
+        thread: u32,
+    ) -> Handle;
+    fn UnhookWindowsHookEx(hook: Handle) -> i32;
+    fn CallNextHookEx(hook: Handle, code: i32, wparam: usize, lparam: isize) -> isize;
+    fn WindowFromPoint(point: Point) -> Handle;
+    fn GetMenuItemRect(window: Handle, menu: Handle, item: u32, rect: *mut Rect) -> i32;
     fn TabbedTextOutW(
         dc: Handle,
         x: i32,
@@ -3293,6 +3516,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryW(filename: *const u16) -> Handle;
+    fn GetCurrentThreadId() -> u32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
     fn GlobalLock(memory: Handle) -> *mut c_void;
     fn GlobalUnlock(memory: Handle) -> i32;
@@ -3684,6 +3908,7 @@ pub fn run(options: RunOptions) -> io::Result<bool> {
         register_repository_prompt_class(instance)?;
         register_spelling_prompt_class(instance)?;
         register_repository_chooser_prompt_class(instance)?;
+        register_pin_repositories_prompt_class(instance)?;
         register_worktree_prompt_class(instance)?;
         register_diagnostic_prompt_class(instance)?;
 
@@ -4905,6 +5130,489 @@ unsafe fn choose_repository_paths(
     Ok(prompt.borrow_mut().selected.take())
 }
 
+unsafe fn manage_pinned_repositories(parent: Handle, app: &mut App) {
+    let pinned = match read_pinned_repository_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    let mut paths = pinned_and_recent_repository_paths(&pinned, &[], &[], 0);
+    for path in &app.recent_repositories {
+        if !paths
+            .iter()
+            .any(|existing| same_recent_repository_path(existing, path))
+        {
+            paths.push(path.clone());
+        }
+    }
+    let selected = match unsafe { pin_repositories_dialog(parent, paths, &pinned) } {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return,
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            return;
+        }
+    };
+    match save_pinned_repositories_with(&pinned, &selected, &|| background_command("git")) {
+        Ok(()) => set_text(app.status_text, "Pinned repositories saved."),
+        Err(error) => {
+            set_text(app.status_text, &error.to_string());
+            let text = wide(&error.to_string());
+            unsafe {
+                MessageBoxW(
+                    parent,
+                    text.as_ptr(),
+                    wide("Pin repositories").as_ptr(),
+                    0x0010,
+                )
+            };
+        }
+    }
+}
+
+unsafe fn pin_repositories_dialog(
+    parent: Handle,
+    paths: Vec<String>,
+    pinned: &[String],
+) -> io::Result<Option<Vec<String>>> {
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES,
+    };
+    if unsafe { InitCommonControlsEx(&controls) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let prompt = Box::new(RefCell::new(PinRepositoriesPrompt {
+        list: null_mut(),
+        paths,
+        done: false,
+        selected: None,
+    }));
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            wide("GitGuiRustPinRepositoriesPrompt").as_ptr(),
+            wide("Pin / Unpin Repositories").as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            280,
+            120,
+            820,
+            600,
+            parent,
+            null_mut(),
+            instance,
+            (&*prompt as *const RefCell<PinRepositoriesPrompt>)
+                .cast_mut()
+                .cast(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let result = (|| -> io::Result<()> {
+        let mut state = prompt.borrow_mut();
+        unsafe {
+            create_control(
+                window,
+                "STATIC",
+                "Check repositories to pin; select a row and use Move Up / Move Down:",
+                WS_CHILD | WS_VISIBLE,
+                16,
+                12,
+                700,
+                24,
+                instance,
+                CHOOSER_RECENT_LABEL,
+            );
+        }
+        state.list = unsafe {
+            create_control(
+                window,
+                "SysListView32",
+                "",
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_HSCROLL
+                    | WS_VSCROLL
+                    | WS_TABSTOP
+                    | LVS_REPORT
+                    | LVS_NOCOLUMNHEADER
+                    | LVS_SINGLESEL,
+                16,
+                40,
+                760,
+                450,
+                instance,
+                PIN_LIST,
+            )
+        };
+        if state.list.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            SendMessageW(
+                state.list,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVS_EX_CHECKBOXES as usize,
+                LVS_EX_CHECKBOXES as isize,
+            );
+        }
+        let column = LVCOLUMNW {
+            mask: LVCF_WIDTH,
+            cx: 1600,
+            ..Default::default()
+        };
+        if unsafe {
+            SendMessageW(
+                state.list,
+                LVM_INSERTCOLUMNW,
+                0,
+                (&column as *const LVCOLUMNW) as isize,
+            )
+        } == -1
+        {
+            return Err(io::Error::other(
+                "Could not create the pinned repository list.",
+            ));
+        }
+        for (index, path) in state.paths.iter().enumerate() {
+            let mut label = wide(path);
+            let item = LVITEMW {
+                mask: LVIF_TEXT | LVIF_STATE,
+                iItem: index as i32,
+                pszText: label.as_mut_ptr(),
+                stateMask: LVIS_STATEIMAGEMASK,
+                state: if pinned
+                    .iter()
+                    .any(|pin| same_recent_repository_path(pin, path))
+                {
+                    2 << 12
+                } else {
+                    1 << 12
+                },
+                ..Default::default()
+            };
+            if unsafe {
+                SendMessageW(
+                    state.list,
+                    LVM_INSERTITEMW,
+                    0,
+                    (&item as *const LVITEMW) as isize,
+                )
+            } == -1
+            {
+                return Err(io::Error::other(
+                    "Could not populate the pinned repository list.",
+                ));
+            }
+        }
+        for (id, label, style) in [
+            (PIN_MOVE_UP, "Move Up", 0),
+            (PIN_MOVE_DOWN, "Move Down", 0),
+            (PIN_SAVE, "Save", 0x0001),
+            (PIN_CANCEL, "Cancel", 0),
+        ] {
+            let control = unsafe {
+                create_control(
+                    window,
+                    "BUTTON",
+                    label,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                    0,
+                    0,
+                    150,
+                    40,
+                    instance,
+                    id,
+                )
+            };
+            if control.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        unsafe { DestroyWindow(window) };
+        return Err(error);
+    }
+    unsafe { apply_modal_font(window) };
+    let mut client = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(window, &mut client) };
+    unsafe { layout_pin_repositories(window, &prompt.borrow(), client.right, client.bottom) };
+    unsafe { show_modal(parent, window) };
+    unsafe { SetFocus(prompt.borrow().list) };
+    let mut message = std::mem::MaybeUninit::<Message>::uninit();
+    loop {
+        if prompt.borrow().done {
+            break;
+        }
+        let result = unsafe { GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) };
+        if result <= 0 {
+            unsafe {
+                DestroyWindow(window);
+                EnableWindow(parent, 1);
+            }
+            if result == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            break;
+        }
+        let message = unsafe { message.assume_init_ref() };
+        if modal_message_is_escape(message) {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        } else if unsafe { IsDialogMessageW(window, message) } == 0 {
+            unsafe {
+                TranslateMessage(message);
+                DispatchMessageW(message);
+            }
+        }
+    }
+    unsafe { EnableWindow(parent, 1) };
+    Ok(prompt.borrow_mut().selected.take())
+}
+
+unsafe fn layout_pin_repositories(
+    window: Handle,
+    state: &PinRepositoriesPrompt,
+    width: i32,
+    height: i32,
+) {
+    if state.list.is_null() {
+        return;
+    }
+    let line = unsafe { window_ui_line_height(window) };
+    let margin = (line / 2).max(16);
+    let gap = (line / 3).max(8);
+    let button_height = line + 2 * gap;
+    let button_width = (line * 5).max(150);
+    let bottom = (height - gap - button_height).max(1);
+    let move_top = (bottom - gap - button_height).max(1);
+    let list_top = gap + line + 2 * gap;
+    unsafe {
+        MoveWindow(
+            GetDlgItem(window, i32::from(CHOOSER_RECENT_LABEL)),
+            margin,
+            gap,
+            (width - 2 * margin).max(1),
+            line + gap,
+            1,
+        );
+        MoveWindow(
+            state.list,
+            margin,
+            list_top,
+            (width - 2 * margin).max(1),
+            (move_top - gap - list_top).max(1),
+            1,
+        );
+        SendMessageW(
+            state.list,
+            LVM_SETCOLUMNWIDTH,
+            0,
+            (width - 2 * margin).max(1600) as isize,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(PIN_MOVE_UP)),
+            margin,
+            move_top,
+            button_width,
+            button_height,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(PIN_MOVE_DOWN)),
+            margin + button_width + gap,
+            move_top,
+            button_width,
+            button_height,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(PIN_CANCEL)),
+            (width - margin - button_width).max(margin),
+            bottom,
+            button_width,
+            button_height,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, i32::from(PIN_SAVE)),
+            (width - margin - 2 * button_width - gap).max(margin),
+            bottom,
+            button_width,
+            button_height,
+            1,
+        );
+    }
+}
+
+unsafe fn move_pin_repository(state: &mut PinRepositoriesPrompt, up: bool) -> io::Result<()> {
+    let index = unsafe {
+        SendMessageW(
+            state.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_SELECTED as isize,
+        )
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return Ok(());
+    };
+    let target = if up {
+        index.checked_sub(1)
+    } else {
+        index
+            .checked_add(1)
+            .filter(|target| *target < state.paths.len())
+    };
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let checked = unsafe {
+        SendMessageW(
+            state.list,
+            LVM_GETITEMSTATE,
+            index,
+            LVIS_STATEIMAGEMASK as isize,
+        )
+    } as u32;
+    let mut label = wide(&state.paths[index]);
+    let item = LVITEMW {
+        mask: LVIF_TEXT | LVIF_STATE,
+        iItem: target as i32,
+        pszText: label.as_mut_ptr(),
+        stateMask: LVIS_STATEIMAGEMASK | LVIS_SELECTED | LVIS_FOCUSED,
+        state: checked | LVIS_SELECTED | LVIS_FOCUSED,
+        ..Default::default()
+    };
+    if unsafe { SendMessageW(state.list, LVM_DELETEITEM, index, 0) } == 0 {
+        return Err(io::Error::other("Could not move the selected repository."));
+    }
+    if unsafe {
+        SendMessageW(
+            state.list,
+            LVM_INSERTITEMW,
+            0,
+            (&item as *const LVITEMW) as isize,
+        )
+    } == -1
+    {
+        return Err(io::Error::other(
+            "Could not move the selected repository; reopen the dialog.",
+        ));
+    }
+    state.paths.swap(index, target);
+    unsafe {
+        SendMessageW(state.list, LVM_ENSUREVISIBLE, target, 0);
+        SetFocus(state.list);
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn pin_repositories_prompt_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_CREATE {
+        let create = unsafe { &*(lparam as *const CreateStructW) };
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.create_params as isize) };
+        return 0;
+    }
+    let prompt =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<PinRepositoriesPrompt> };
+    if prompt.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    match message {
+        WM_SIZE => {
+            if let Ok(state) = unsafe { &*prompt }.try_borrow() {
+                unsafe {
+                    layout_pin_repositories(
+                        window,
+                        &state,
+                        lparam as u16 as i32,
+                        ((lparam as u64 >> 16) as u16) as i32,
+                    )
+                };
+            }
+        }
+        WM_COMMAND if matches!((wparam & 0xffff) as u16, PIN_MOVE_UP | PIN_MOVE_DOWN) => {
+            let Ok(mut state) = unsafe { &*prompt }.try_borrow_mut() else {
+                return 0;
+            };
+            if let Err(error) =
+                unsafe { move_pin_repository(&mut state, (wparam & 0xffff) as u16 == PIN_MOVE_UP) }
+            {
+                unsafe {
+                    MessageBoxW(
+                        window,
+                        wide(&error.to_string()).as_ptr(),
+                        wide("Pin repositories").as_ptr(),
+                        0x0010,
+                    )
+                };
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        WM_COMMAND if (wparam & 0xffff) as u16 == PIN_SAVE => {
+            let Ok(mut state) = unsafe { &*prompt }.try_borrow_mut() else {
+                return 0;
+            };
+            let selected: Vec<String> = state
+                .paths
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    (unsafe {
+                        SendMessageW(
+                            state.list,
+                            LVM_GETITEMSTATE,
+                            *index,
+                            LVIS_STATEIMAGEMASK as isize,
+                        )
+                    }) == (2 << 12)
+                })
+                .map(|(_, path)| path.clone())
+                .collect();
+            if selected.len() > PINNED_REPOSITORY_LIMIT {
+                unsafe {
+                    MessageBoxW(
+                        window,
+                        wide("At most 100 repositories can be pinned.").as_ptr(),
+                        wide("Pin repositories").as_ptr(),
+                        0x0010,
+                    )
+                };
+                return 0;
+            }
+            state.selected = Some(selected);
+            state.done = true;
+            unsafe { DestroyWindow(window) };
+        }
+        WM_CLOSE | WM_COMMAND if message == WM_CLOSE || (wparam & 0xffff) as u16 == PIN_CANCEL => {
+            if let Ok(mut state) = unsafe { &*prompt }.try_borrow_mut() {
+                state.done = true;
+                unsafe { DestroyWindow(window) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
+}
+
 unsafe fn root_window(mut window: Handle) -> Handle {
     loop {
         let parent = unsafe { GetParent(window) };
@@ -5160,6 +5868,26 @@ unsafe fn register_repository_chooser_prompt_class(instance: Handle) -> io::Resu
     let window_class = WindowClassW {
         style: 0x0001 | 0x0002,
         window_proc: Some(repository_chooser_prompt_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: unsafe { GetSysColorBrush(5) },
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe fn register_pin_repositories_prompt_class(instance: Handle) -> io::Result<()> {
+    let class_name = wide("GitGuiRustPinRepositoriesPrompt");
+    let window_class = WindowClassW {
+        style: 0x0001 | 0x0002,
+        window_proc: Some(pin_repositories_prompt_proc),
         class_extra: 0,
         window_extra: 0,
         instance,
@@ -7182,6 +7910,10 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
+            if id == ID_PIN_REPOSITORIES {
+                unsafe { manage_pinned_repositories(window, &mut state) };
+                return 0;
+            }
             if matches!(
                 id,
                 ID_OPEN_REPOSITORY
@@ -7457,11 +8189,50 @@ unsafe extern "system" fn window_proc(
                 if menu == state.recent_menu {
                     if let Err(error) = unsafe { rebuild_recent_repository_menu(&mut state) } {
                         set_text(state.status_text, &error.to_string());
+                    } else if let Err(error) = unsafe { install_recent_menu_hook(window, menu) } {
+                        set_text(
+                            state.status_text,
+                            &format!("Click-to-pin unavailable: {error}"),
+                        );
                     }
                 } else {
                     unsafe { sync_menu_popup(&state, menu) };
                 }
             }
+        }
+        WM_EXITMENULOOP => unsafe { remove_recent_menu_hook() },
+        WM_APP_PIN_RECENT => {
+            if let Ok(state) = (unsafe { &*app }).try_borrow() {
+                if let Some(path) = state.recent_repositories.get(wparam) {
+                    match unsafe {
+                        toggle_recent_menu_pin(state.recent_menu, wparam, path, &|| {
+                            background_command("git")
+                        })
+                    } {
+                        Ok(pinned) => set_text(
+                            state.status_text,
+                            if pinned {
+                                "Repository pinned."
+                            } else {
+                                "Repository unpinned."
+                            },
+                        ),
+                        Err(error) => {
+                            set_text(state.status_text, &error.to_string());
+                        }
+                    }
+                    let popup = lparam as Handle;
+                    if !popup.is_null() {
+                        unsafe { RedrawWindow(popup, null(), null_mut(), 0x0185) };
+                    }
+                } else {
+                    set_text(
+                        state.status_text,
+                        "Recent repository is no longer available.",
+                    );
+                }
+            }
+            return 0;
         }
         WM_APP_RELAYOUT => {
             if let Ok(mut state) = (unsafe { &*app }).try_borrow_mut() {
@@ -12217,8 +12988,112 @@ unsafe fn create_main_menu(window: Handle) -> (Handle, Handle) {
     (tools_popup, recent_popup)
 }
 
+thread_local! {
+    static RECENT_MENU_HOOK: std::cell::Cell<(Handle, Handle, Handle)> =
+        const { std::cell::Cell::new((null_mut(), null_mut(), null_mut())) };
+}
+
+fn recent_menu_check_hit(rect: Rect, point: Point, check_width: i32) -> bool {
+    point.x >= rect.left
+        && point.x < rect.left.saturating_add(check_width.max(0)).min(rect.right)
+        && point.y >= rect.top
+        && point.y < rect.bottom
+}
+
+unsafe extern "system" fn recent_menu_mouse_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    const MSGF_MENU: i32 = 2;
+    const SM_CXMENUCHECK: i32 = 71;
+    if code == MSGF_MENU && lparam != 0 {
+        let message = unsafe { &*(lparam as *const Message) };
+        if message.message == WM_LBUTTONUP {
+            let (_, owner, menu) = RECENT_MENU_HOOK.get();
+            if !owner.is_null() && !menu.is_null() {
+                for position in 0..unsafe { GetMenuItemCount(menu) } {
+                    let id = unsafe { GetMenuItemID(menu, position) };
+                    let index = u16::try_from(id)
+                        .ok()
+                        .and_then(recent_repository_command_index);
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let dpi = unsafe { GetDpiForWindow(owner) };
+                    let width = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) }
+                        + ((8 * dpi as i32 + 95) / 96);
+                    if let Some(index) = index {
+                        if unsafe { GetMenuItemRect(null_mut(), menu, position as u32, &mut rect) }
+                            != 0
+                            && recent_menu_check_hit(rect, message.point, width)
+                        {
+                            let popup = unsafe { WindowFromPoint(message.point) };
+                            unsafe {
+                                SendMessageW(owner, WM_APP_PIN_RECENT, index, popup as isize)
+                            };
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+unsafe fn toggle_recent_menu_pin(
+    menu: Handle,
+    index: usize,
+    path: &str,
+    git: &impl Fn() -> std::process::Command,
+) -> io::Result<bool> {
+    let pinned = toggle_pinned_repository_with(path, git)?;
+    let flags = if pinned { 0x0008 } else { 0 };
+    if unsafe {
+        CheckMenuItem(
+            menu,
+            u32::from(RECENT_REPOSITORY_COMMAND_BASE) + index as u32,
+            flags,
+        )
+    } == u32::MAX
+    {
+        return Err(io::Error::other(
+            "Pin was saved, but the menu checkmark could not be updated.",
+        ));
+    }
+    Ok(pinned)
+}
+
+unsafe fn install_recent_menu_hook(window: Handle, menu: Handle) -> io::Result<()> {
+    if !RECENT_MENU_HOOK.get().0.is_null() {
+        return Ok(());
+    }
+    let hook = unsafe {
+        SetWindowsHookExW(
+            -1,
+            Some(recent_menu_mouse_hook),
+            null_mut(),
+            GetCurrentThreadId(),
+        )
+    };
+    if hook.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    RECENT_MENU_HOOK.set((hook, window, menu));
+    Ok(())
+}
+
+unsafe fn remove_recent_menu_hook() {
+    let (hook, _, _) = RECENT_MENU_HOOK.replace((null_mut(), null_mut(), null_mut()));
+    if !hook.is_null() {
+        unsafe { UnhookWindowsHookEx(hook) };
+    }
+}
+
 unsafe fn rebuild_recent_repository_menu(app: &mut App) -> io::Result<()> {
     const MF_BYPOSITION: u32 = 0x0400;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const MF_CHECKED: u32 = 0x0008;
     if app.recent_menu.is_null() {
         return Ok(());
     }
@@ -12229,16 +13104,31 @@ unsafe fn rebuild_recent_repository_menu(app: &mut App) -> io::Result<()> {
         .collect::<Vec<_>>();
     let configured = read_recent_repository_paths()?;
     let limit = read_recent_repository_limit()?;
-    app.recent_repositories = merge_recent_repository_paths(&open_paths, &configured, limit);
+    let pinned = read_pinned_repository_paths()?;
+    app.recent_repositories =
+        pinned_and_recent_repository_paths(&pinned, &open_paths, &configured, limit);
     while unsafe { GetMenuItemCount(app.recent_menu) } > 0 {
         unsafe { DeleteMenu(app.recent_menu, 0, MF_BYPOSITION) };
     }
+    let label = wide("Pin / Unpin Repositories...");
+    unsafe {
+        AppendMenuW(
+            app.recent_menu,
+            0,
+            usize::from(ID_PIN_REPOSITORIES),
+            label.as_ptr(),
+        );
+        AppendMenuW(app.recent_menu, MF_SEPARATOR, 0, null());
+    }
     for (index, path) in app.recent_repositories.iter().enumerate() {
-        let label = wide(path);
+        let is_pinned = pinned
+            .iter()
+            .any(|pin| same_recent_repository_path(pin, path));
+        let label = wide(&path.replace('&', "&&"));
         unsafe {
             AppendMenuW(
                 app.recent_menu,
-                0,
+                if is_pinned { MF_CHECKED } else { 0 },
                 usize::from(RECENT_REPOSITORY_COMMAND_BASE) + index,
                 label.as_ptr(),
             )
@@ -24271,6 +25161,152 @@ mod tests {
             [r"C:\Repos\git-gui", r"c:\repos\git-gui-rust"]
         );
         assert!(merge_recent_repository_paths(&open, &configured, 0).is_empty());
+    }
+
+    #[test]
+    fn pinned_repositories_precede_recent_and_survive_the_recent_limit() {
+        let pinned = vec![r"C:\Repos\A".into(), r"c:/repos/a".into(), "old".into()];
+        let recent = vec!["other".into(), r"c:\repos\a".into(), "new".into()];
+        assert_eq!(
+            pinned_and_recent_repository_paths(&pinned, &[], &recent, 1),
+            [r"C:\Repos\A", "old", "new"]
+        );
+        assert_eq!(
+            pinned_and_recent_repository_paths(&pinned, &[], &recent, 0),
+            [r"C:\Repos\A", "old"]
+        );
+    }
+
+    #[test]
+    fn recent_menu_check_hit_distinguishes_check_gutter_from_path() {
+        let rect = Rect {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 230,
+        };
+        assert!(recent_menu_check_hit(rect, Point { x: 101, y: 210 }, 24));
+        assert!(recent_menu_check_hit(rect, Point { x: 123, y: 210 }, 24));
+        assert!(!recent_menu_check_hit(rect, Point { x: 124, y: 210 }, 24));
+        assert!(!recent_menu_check_hit(rect, Point { x: 100, y: 230 }, 24));
+        assert!(!recent_menu_check_hit(rect, Point { x: 99, y: 210 }, 24));
+        assert!(!recent_menu_check_hit(rect, Point { x: 100, y: 210 }, 0));
+    }
+
+    #[test]
+    fn recent_menu_pin_updates_checkmarks_without_rebuilding_items() {
+        let config = std::env::temp_dir().join(format!(
+            "git-gui-menu-pins-{}-{}.config",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let git = || {
+            let mut command = background_command("git");
+            command.env("GIT_CONFIG_GLOBAL", &config);
+            command
+        };
+        let menu = unsafe { CreatePopupMenu() };
+        assert!(!menu.is_null());
+        for (index, label) in ["first", "second"].iter().enumerate() {
+            assert_ne!(
+                unsafe {
+                    AppendMenuW(
+                        menu,
+                        0,
+                        usize::from(RECENT_REPOSITORY_COMMAND_BASE) + index,
+                        wide(label).as_ptr(),
+                    )
+                },
+                0
+            );
+        }
+        assert!(unsafe { toggle_recent_menu_pin(menu, 1, "second", &git) }.unwrap());
+        assert_eq!(
+            unsafe { GetMenuState(menu, u32::from(RECENT_REPOSITORY_COMMAND_BASE) + 1, 0) }
+                & 0x0008,
+            0x0008
+        );
+        assert!(unsafe { toggle_recent_menu_pin(menu, 0, "first", &git) }.unwrap());
+        assert!(!unsafe { toggle_recent_menu_pin(menu, 1, "second", &git) }.unwrap());
+        assert_eq!(
+            unsafe { GetMenuState(menu, u32::from(RECENT_REPOSITORY_COMMAND_BASE) + 1, 0) }
+                & 0x0008,
+            0
+        );
+        assert_eq!(unsafe { GetMenuItemCount(menu) }, 2);
+        assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), ["first"]);
+        unsafe { DestroyMenu(menu) };
+        fs::remove_file(config).unwrap();
+    }
+
+    #[test]
+    fn pinned_repositories_persist_and_unpin_case_insensitive_duplicates() {
+        let config = std::env::temp_dir().join(format!(
+            "git-gui-pins-{}-{}.config",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let git = || {
+            let mut command = background_command("git");
+            command.env("GIT_CONFIG_GLOBAL", &config);
+            command
+        };
+        let path = r"C:\Repos\R&D [1]";
+        assert!(toggle_pinned_repository_with(path, &git).unwrap());
+        assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), [path]);
+        for value in [r"c:/repos/r&d [1]", r"C:\Repos\R&D [10]", path] {
+            assert!(
+                git()
+                    .args(["config", "--global", "--add", "gui.pinnedrepo", value])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let original = read_pinned_repository_paths_with(&git).unwrap();
+        let selected = vec![
+            r"C:\Repos\R&D [10]".to_owned(),
+            "another".to_owned(),
+            "third".to_owned(),
+        ];
+        save_pinned_repositories_with(&original, &selected, &git).unwrap();
+        assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), selected);
+        assert!(save_pinned_repositories_with(&original, &[], &git).is_err());
+        assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), selected);
+        for desired in [
+            vec!["third", "another", r"C:\Repos\R&D [10]"],
+            vec!["another", "new", "third"],
+            vec!["third", "new", "another"],
+            vec![],
+        ] {
+            let current = read_pinned_repository_paths_with(&git).unwrap();
+            let desired = desired.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            save_pinned_repositories_with(&current, &desired, &git).unwrap();
+            assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), desired);
+        }
+        fs::write(
+            &config,
+            "[gui]\n\tpinnedrepo = A\n\tpinnedrepo = B\n\tpinnedrepo = A\n",
+        )
+        .unwrap();
+        let current = read_pinned_repository_paths_with(&git).unwrap();
+        let desired = vec!["B".to_owned(), "A".to_owned()];
+        save_pinned_repositories_with(&current, &desired, &git).unwrap();
+        assert_eq!(read_pinned_repository_paths_with(&git).unwrap(), desired);
+        let entries = (0..100)
+            .map(|index| format!("\tpinnedrepo = repository-{index}\n"))
+            .collect::<String>();
+        fs::write(&config, format!("[gui]\n{entries}")).unwrap();
+        assert!(toggle_pinned_repository_with("another", &git).is_err());
+        assert!(!toggle_pinned_repository_with("repository-0", &git).unwrap());
+        assert!(toggle_pinned_repository_with("another", &git).unwrap());
+        fs::remove_file(config).unwrap();
     }
 
     #[test]
