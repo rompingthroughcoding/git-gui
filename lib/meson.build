@@ -28,6 +28,7 @@ libfiles = [
   'option.tcl',
   'remote_add.tcl',
   'remote_branch_delete.tcl',
+  'remote_tags.tcl',
   'remote.tcl',
   'search.tcl',
   'shortcut.tcl',

@@ -45,7 +45,13 @@ just that group. A collapsed story shows its number and the number of hidden
 tabs; expanded story tabs also identify their repository. Tabs without a
 story remain individually visible at the end of the story view.
 
-Right-click a tab for **Worktrees...** or **Story assignment...**. A story
+Right-click a tab for **Worktrees** or **Story assignment...**, or select a
+tab and press Shift+F10 or the Menu key to open the same menu under that tab.
+The **Worktrees** submenu lists the main repository and each linked worktree
+with its branch and any locked/prunable state, checks the clicked tab's
+worktree, and opens the chosen one in a new tab or switches to the tab that
+already shows it. Bare, prunable and missing entries are disabled;
+**Manage Worktrees...** opens the full worktree list. A story
 assignment applies to that worktree, overriding branch detection; save a
 blank number to return to automatic detection. Detached HEAD tabs have no
 automatic story. Assignments are saved globally by worktree path
@@ -57,6 +63,21 @@ The repository path, current branch and story share a compact header row. Click 
 repository path to open that folder, or right-click it for **Open Folder** and
 **Copy Path**. Hover over either field to see its full value. For linked
 worktrees, the path is the main repository folder shown in the header.
+When the branch has an upstream, the header shows how many commits it is
+ahead (↑) or behind (↓), or that the upstream is gone; hovering over the
+branch explains the counts. They come from local remote-tracking branches
+and refresh on rescan and after fetch, prune or pull.
+
+### Recent and pinned repositories
+
+**Repository > Open Recent In New Tab** lists pinned repositories first, with
+a checkmark, followed by the most recent ones (up to `gui.maxrecentrepo`).
+Choosing an entry switches to its tab if it is already open. Use
+**Pin Current Repository** / **Unpin Current Repository** in that submenu,
+or **Pin / Unpin Repositories...** to check several repositories at once and
+order them with **Move Up** and **Move Down** before saving. Pins are stored
+in global `gui.pinnedrepo` entries, independently of the recent-history
+limit, and up to 100 repositories can be pinned.
 
 Switching modes preserves the active tab. Each mode remembers its tab order
 and collapsed groups for the current application session; switching back
@@ -72,7 +93,9 @@ to fetch updated information. Hover over the title to see its full text and
 what clicking it does. Tab labels remain short.
 
 Hover over the tab controls, story buttons, diff path or change map, and
-**Stage Changed** for a short explanation of their actions.
+**Stage Changed** for a short explanation of their actions. Hover over a
+diff hunk header (`@@ -10,4 +10,5 @@`) to see which original and updated
+lines it covers, in plain language.
 
 Lookups use the locally installed Azure CLI with its `azure-devops`
 extension and existing authentication. They use the default ADO
@@ -97,13 +120,37 @@ authentication, and organization errors do not prevent normal Git use.
 On Windows, a bundled Windows Script Host launcher supplies PowerShell's
 console handles when Git GUI runs under Wish without a console.
 
+## Remote operations
+
+**Remote > Pull (Fast-Forward Only)** runs `git pull --ff-only` for the
+current branch's configured upstream. It never merges or rebases: a branch
+that has diverged is left unchanged and the console reports why. Pull is
+unavailable on a detached HEAD, during a merge, in Amend mode, or when the
+branch has no upstream or the upstream is gone. The repository is rescanned
+afterwards.
+
+**Push...** offers **Force with lease** (`--force-with-lease`) next to the
+plain force option; only one can be selected. With a lease, Git overwrites
+a remote branch only if it still matches your last fetch, so commits pushed
+by someone else since then are not discarded. Git GUI does not fetch before
+a lease push, because that would make the lease meaningless.
+
+**Remote > Tags...** lists local tags, and **Load Remote Tags** lists the
+selected remote's tags. **Push Selected Local Tag...** and
+**Delete Selected Remote Tag...** both ask for confirmation naming the tag
+and remote. A push never replaces an existing remote tag, and deleting a
+remote tag keeps local tags and all branches. The remote list is cleared
+after either change; load it again to see the current tags.
+
 ### Tab grouping tests
 
 Run `tclsh t/tab-grouping.tcl` with Tk available and Git's runtime commands
 on `PATH` (on Windows, the same Git `usr/bin` and `ucrt64/bin` directories
 used by `run.bat`). The tests use temporary repositories and an isolated
 global Git configuration, including a full application startup and tab
-context-switching check. They require a graphical session.
+context-switching check that also covers the worktree submenu, pinned
+repositories, hunk-header explanations, upstream status, fast-forward pull,
+force-with-lease and remote tags. They require a graphical session.
 
 Run `tclsh t/story-details.tcl` for asynchronous metadata/UI tests with fake
 responses, and `powershell -NoProfile -File t/story-details.ps1` on Windows

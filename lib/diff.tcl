@@ -16,6 +16,7 @@ proc clear_diff {} {
 	global ui_diff ui_diff_ln current_diff_path current_diff_header
 	global ui_index ui_workdir
 
+	catch {diff_hunk_tooltip_hide}
 	$ui_diff conf -state normal
 	$ui_diff delete 0.0 end
 	$ui_diff conf -state disabled

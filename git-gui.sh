@@ -479,6 +479,7 @@ proc disable_option {option} {
 proc is_many_config {name} {
 	switch -glob -- $name {
 	gui.recentrepo -
+	gui.pinnedrepo -
 	gui.sessionrepo -
 	gui.tabstory -
 	remote.*.fetch -
@@ -662,9 +663,64 @@ proc load_current_branch {} {
 	if {$is_detached} {
 		set current_branch {HEAD}
 	}
+	load_upstream_status
 	if {[llength [info commands repo_tab_update_branch]]} {
 		repo_tab_update_branch $_gitworktree $current_branch
 	}
+}
+
+# Tracking state of the current branch from local remote-tracking refs (no
+# network access). upstream_info is {} without an upstream, otherwise a dict
+# of upstream, ahead, behind and gone; upstream_status is its short label.
+set upstream_info {}
+set upstream_status {}
+proc load_upstream_status {} {
+	global current_branch upstream_info upstream_status
+	set upstream_info {}
+	set upstream_status {}
+	if {$current_branch eq {}} return
+	if {[catch {git for-each-ref "--format=%(upstream:short)%09%(upstream:track)" \
+		"refs/heads/$current_branch"} out]} return
+	set out [lindex [split $out "\n"] 0]
+	lassign [split $out "\t"] upstream track
+	if {$upstream eq {}} return
+	set upstream_info [upstream_parse_track $upstream $track]
+	set upstream_status [upstream_status_label $upstream_info]
+}
+
+proc upstream_parse_track {upstream track} {
+	set ahead 0
+	set behind 0
+	regexp {ahead (\d+)} $track -> ahead
+	regexp {behind (\d+)} $track -> behind
+	return [dict create upstream $upstream ahead $ahead behind $behind \
+		gone [expr {$track eq {[gone]}}]]
+}
+
+proc upstream_status_label {info} {
+	if {$info eq {}} { return {} }
+	if {[dict get $info gone]} { return [mc "(upstream gone)"] }
+	set parts {}
+	if {[dict get $info ahead] > 0} { lappend parts "\u2191[dict get $info ahead]" }
+	if {[dict get $info behind] > 0} { lappend parts "\u2193[dict get $info behind]" }
+	return [join $parts " "]
+}
+
+proc upstream_status_description {info} {
+	if {$info eq {}} { return [mc "No upstream branch."] }
+	set upstream [dict get $info upstream]
+	if {[dict get $info gone]} {
+		return [mc "Upstream %s no longer exists on the remote." $upstream]
+	}
+	set ahead [dict get $info ahead]
+	set behind [dict get $info behind]
+	if {$ahead == 0 && $behind == 0} {
+		set text [mc "Up to date with %s." $upstream]
+	} else {
+		set text [mc "Upstream %s: %d commit(s) ahead, %d behind." $upstream $ahead $behind]
+	}
+	append text "\n" [mc "Counts are as of the last fetch."]
+	return $text
 }
 
 auto_load tk_optionMenu
@@ -3499,6 +3555,12 @@ if {[is_enabled transport]} {
 		-command do_push_anywhere \
 		-accelerator $M1T-P
 	.mbar.remote add command \
+		-label [mc "Pull (Fast-Forward Only)"] \
+		-command do_pull_ff
+	.mbar.remote add command \
+		-label [mc "Tags..."] \
+		-command remote_tags::dialog
+	.mbar.remote add command \
 		-label [mc "Delete Branch..."] \
 		-command remote_branch_delete::dialog
 }
@@ -3755,8 +3817,13 @@ proc build_branch_control {w} {
 		-textvariable current_branch \
 		-anchor w \
 		-justify left
+	ttk::label $w.track \
+		-textvariable upstream_status \
+		-foreground gray40 \
+		-anchor w
 	pack $w.l1 -side left
 	pack $w.cb -side left -fill x
+	pack $w.track -side left -padx {6 0}
 	pack $w -side top -fill x
 }
 # -- Main Window Layout
@@ -4373,9 +4440,12 @@ proc repo_header_tooltip {tab} {
 }
 
 proc repo_header_branch_tooltip {} {
-	global current_branch repo_tab_hover_timer
+	global current_branch repo_tab_hover_timer upstream_info
 	repo_tab_hide_tooltip
 	set text "[mc "Current Branch:"] $current_branch"
+	if {$current_branch ne {}} {
+		append text "\n" [upstream_status_description $upstream_info]
+	}
 	set repo_tab_hover_timer [after 600 [list repo_tab_present_tooltip $text]]
 }
 
@@ -4410,7 +4480,7 @@ proc build_repo_ui {w} {
 	set ui_vpane_files $ui_vpane.files
 
 build_branch_control $ui_w.branch
-foreach widget [list $w.branch $w.branch.l1 $w.branch.cb] {
+foreach widget [list $w.branch $w.branch.l1 $w.branch.cb $w.branch.track] {
 	bind $widget <Enter> repo_header_branch_tooltip
 	bind $widget <Leave> repo_tab_hide_tooltip
 }
@@ -4724,6 +4794,71 @@ proc diff_path_tooltip {} {
 	repo_tooltip_schedule [mc "Click to open the file; right-click for copy and open options."]
 }
 
+# Plain-language explanation of a unified (@@) or combined (@@@) hunk header.
+proc diff_hunk_explain {line} {
+	if {![regexp {^(@@+) } $line -> marks]} { return {} }
+	set rest [string range $line [expr {[string length $marks] + 1}] end]
+	set close [string first " $marks" $rest]
+	if {$close < 0} { return {} }
+	set ranges [string range $rest 0 [expr {$close - 1}]]
+	set context [string trim [string range $rest [expr {$close + [string length $marks] + 1}] end]]
+	set parents [expr {[string length $marks] - 1}]
+	set parsed {}
+	foreach range [split $ranges " "] {
+		if {![regexp {^([-+])(\d+)(?:,(\d+))?$} $range -> sign start count]} {
+			return {}
+		}
+		if {$count eq {}} { set count 1 }
+		lappend parsed $sign $start $count
+	}
+	if {[llength $parsed] != 3 * ($parents + 1)} { return {} }
+	set lines {}
+	set parent 0
+	foreach {sign start count} $parsed {
+		if {$sign eq "+"} {
+			set side [expr {$parents > 1 ? [mc "Merge result"] : [mc "Updated file"]}]
+		} elseif {$parents > 1} {
+			set side [mc "Parent %d" [incr parent]]
+		} else {
+			set side [mc "Original file"]
+		}
+		lappend lines [diff_hunk_range $side $sign $start $count]
+	}
+	if {$parents > 1} {
+		set lines [linsert $lines 0 [mc "Combined diff of %d parents against the merge result." $parents]]
+	}
+	if {$context ne {}} { lappend lines [mc "Context: %s" $context] }
+	return [join $lines "\n"]
+}
+
+proc diff_hunk_range {side sign start count} {
+	if {$count == 0} {
+		if {$sign eq "+"} {
+			if {$start == 0} { return [mc "%s: no lines (everything shown is removed)" $side] }
+			return [mc "%s: no lines; the removed lines followed line %d" $side $start]
+		}
+		if {$start == 0} { return [mc "%s: no lines; the added lines go at the start" $side] }
+		return [mc "%s: no lines; the added lines go after line %d" $side $start]
+	}
+	if {$count == 1} { return [mc "%s: line %d" $side $start] }
+	return [mc "%s: lines %d-%d (%d lines)" $side $start [expr {$start + $count - 1}] $count]
+}
+
+set diff_hunk_tooltip 0
+proc diff_hunk_tooltip {w x y} {
+	set line [$w get "@$x,$y linestart" "@$x,$y lineend"]
+	set text [diff_hunk_explain $line]
+	if {$text eq {}} return
+	repo_tooltip_schedule $text
+	set ::diff_hunk_tooltip 1
+}
+
+proc diff_hunk_tooltip_hide {} {
+	if {!$::diff_hunk_tooltip} return
+	set ::diff_hunk_tooltip 0
+	repo_tab_hide_tooltip
+}
+
 proc build_diff_header {w} {
 	global ui_diff_hdr max_status_desc diff_actions
 	set ui_diff_hdr $w.header
@@ -4906,6 +5041,8 @@ proc build_diff_body {w} {
 
 	$ui_diff tag conf d_cr -elide true
 	$ui_diff tag conf d_@ -font font_diffbold
+	$ui_diff tag bind d_@ <Enter> [list diff_hunk_tooltip $ui_diff %x %y]
+	$ui_diff tag bind d_@ <Leave> diff_hunk_tooltip_hide
 	$ui_diff tag conf d_+ -foreground {#00a000}
 	$ui_diff tag conf d_- -foreground red
 
@@ -5281,9 +5418,20 @@ bind .repotabs <<NotebookTabChanged>> on_repo_tab_changed
 bind .repotabs <Button-2> {close_repo_tab_at %x %y; break}
 
 proc repo_tab_list_worktrees {tab} {
-	global tab_path env
+	global tab_path
 	if {![info exists tab_path($tab)]} return
 	set path $tab_path($tab)
+	if {[catch {repo_tab_worktree_rows $path} rows]} {
+		error_popup [strcat [mc "Unable to list worktrees"] ":\n\n" $rows]
+		return
+	}
+	repo_tab_show_worktrees $path $rows
+}
+
+# Rows of {path head branch_state flags} from `git worktree list` for the
+# repository containing $path; the main repository is first.
+proc repo_tab_worktree_rows {path} {
+	global env
 	set restore_env [dict create]
 	foreach variable {GIT_DIR GIT_WORK_TREE} {
 		if {[info exists env($variable)]} {
@@ -5297,8 +5445,7 @@ proc repo_tab_list_worktrees {tab} {
 		dict for {variable value} $restore_env { set env($variable) $value }
 	}
 	if {$failed} {
-		error_popup [strcat [mc "Unable to list worktrees"] ":\n\n" $err]
-		return
+		return -code error $err
 	}
 	set rows {}
 	set worktree {}
@@ -5335,7 +5482,7 @@ proc repo_tab_list_worktrees {tab} {
 			prunable { lappend flags [mc "Prunable"] }
 		}
 	}
-	repo_tab_show_worktrees $path $rows
+	return $rows
 }
 
 proc repo_tab_copy_worktrees_selection {widget} {
@@ -5373,6 +5520,13 @@ proc repo_tab_open_worktree {widget rows} {
 	if {![string is integer -strict $row] || $row < 0 || $row >= [llength $rows]} return
 	if {"bare" in [lindex [lindex $rows $row] 3]} return
 	set path [lindex [lindex $rows $row] 0]
+	repo_open_or_select $path
+}
+
+# Select the tab already showing $path (case-insensitively on Windows), or open
+# it in a new tab.
+proc repo_open_or_select {path} {
+	global tab_path
 	if {![file isdirectory $path]} {
 		error_popup [mc "Worktree directory does not exist: %s" $path]
 		return
@@ -5587,13 +5741,105 @@ proc repo_tab_right_click {x y} {
 	if {[catch {.repotabs index @$x,$y} idx]} return
 	set tab [lindex [.repotabs tabs] $idx]
 	if {$tab eq {}} return
+	repo_tab_popup_menu $tab [expr {[winfo rootx .repotabs] + $x}] [expr {[winfo rooty .repotabs] + $y}]
+}
+
+proc repo_tab_popup_menu {tab X Y} {
 	set m .repo_tab_menu
 	if {[winfo exists $m]} { destroy $m }
 	menu $m -tearoff 0
-	$m add command -label [mc "Worktrees..."] -command [list repo_tab_list_worktrees $tab]
+	menu $m.worktrees -tearoff 0
+	repo_tab_fill_worktree_menu $m.worktrees $tab
+	$m add cascade -label [mc "Worktrees"] -menu $m.worktrees
 	$m add command -label [mc "Story assignment..."] -command [list repo_tab_assign_story $tab]
-	tk_popup $m [expr {[winfo rootx .repotabs] + $x}] [expr {[winfo rooty .repotabs] + $y}]
+	tk_popup $m $X $Y
 }
+
+# List the clicked tab's repository and worktrees; the clicked tab's worktree
+# is checked, and entries that cannot be opened are disabled.
+proc repo_tab_fill_worktree_menu {m tab} {
+	global tab_path repo_tab_menu_worktree
+	set repo_tab_menu_worktree {}
+	if {[info exists tab_path($tab)]} {
+		set current $tab_path($tab)
+		if {[catch {repo_tab_worktree_rows $current} rows]} {
+			$m add command -label [mc "Unable to list worktrees"] -state disabled
+		} else {
+			set index 0
+			foreach row $rows {
+				lassign $row path head branch_state flags
+				set value [file normalize $path]
+				if {$value eq $current ||
+					([is_Windows] && [string equal -nocase $value $current])} {
+					set repo_tab_menu_worktree $value
+				}
+				set states [lsearch -all -inline -not -exact $flags bare]
+				set label $branch_state
+				if {$label eq {}} { set label $head }
+				append label "  \u2014  " $path
+				if {$index == 0} { append label "  (" [mc "main"] ")" }
+				if {$states ne {}} { append label "  \[" [join $states {, }] "\]" }
+				set state normal
+				if {"bare" in $flags || [mc "Prunable"] in $flags || ![file isdirectory $path]} {
+					set state disabled
+				}
+				$m add radiobutton -label $label -state $state \
+					-variable repo_tab_menu_worktree -value $value \
+					-command [list repo_open_or_select $path]
+				incr index
+			}
+		}
+		$m add separator
+	}
+	$m add command -label [mc "Manage Worktrees..."] -command [list repo_tab_list_worktrees $tab]
+}
+
+# Shift+F10 or the Menu key on the tab strip opens the selected tab's menu
+# under that tab instead of at the mouse pointer.
+proc repo_tab_menu_key {} {
+	set tab [.repotabs select]
+	if {$tab eq {}} return
+	repo_tab_hide_tooltip
+	set bounds [repo_tab_bounds $tab]
+	if {$bounds eq {}} {
+		set X [winfo rootx .repotabs]
+		set Y [winfo rooty .repotabs]
+	} else {
+		lassign $bounds left bottom
+		set X [expr {[winfo rootx .repotabs] + $left}]
+		set Y [expr {[winfo rooty .repotabs] + $bottom}]
+	}
+	repo_tab_popup_menu $tab $X $Y
+}
+
+# {left bottom} of $tab's label in .repotabs coordinates. ttk::notebook has no
+# tab bounding-box query, so probe its hit testing.
+proc repo_tab_bounds {tab} {
+	set index [.repotabs index $tab]
+	set width [winfo width .repotabs]
+	set height [winfo height .repotabs]
+	set left {}
+	for {set y 2} {$y < 60 && $y < $height && $left eq {}} {incr y 4} {
+		for {set x 0} {$x < $width} {incr x 3} {
+			if {![catch {.repotabs index @$x,$y} hit] && $hit == $index} {
+				set left $x
+				set row $y
+				break
+			}
+		}
+	}
+	if {$left eq {}} { return {} }
+	set bottom $row
+	while {$bottom < $height && ![catch {.repotabs index @$left,$bottom} hit] && $hit == $index} {
+		incr bottom
+	}
+	return [list $left $bottom]
+}
+bind .repotabs <Shift-F10> {repo_tab_menu_key; break}
+foreach key {App Menu} {
+	catch {bind .repotabs <Key-$key> {repo_tab_menu_key; break}}
+}
+unset key
 bind .repotabs <Button-3> [list repo_tab_right_click %x %y]
 if {[is_MacOSX]} {
 	bind .repotabs <Control-Button-1> [list repo_tab_right_click %x %y]
@@ -5898,8 +6144,9 @@ proc do_open_repo_tab {} {
 }
 
 # Existing repositories from the global recent list (deduped, still present),
-# newest first and capped at gui.maxrecentrepo (Edit > Options).
-proc recent_repo_paths {} {
+# newest first and capped at gui.maxrecentrepo (Edit > Options). Paths in
+# $exclude (pinned repositories) are skipped and do not count toward the cap.
+proc recent_repo_paths {{exclude {}}} {
 	set r {}
 	catch {set r [get_config gui.recentrepo]}
 	if {$r eq {}} {
@@ -5912,7 +6159,8 @@ proc recent_repo_paths {} {
 	set out {}
 	# git config lists oldest first; walk newest first and dedupe by first seen.
 	foreach p [lreverse $r] {
-		if {$p eq {} || [lsearch -exact $out $p] >= 0} continue
+		if {$p eq {} || [repo_path_index $out $p] >= 0} continue
+		if {[repo_path_index $exclude $p] >= 0} continue
 		if {![file isdirectory $p]} continue
 		lappend out $p
 		if {$maxrecent > 0 && [llength $out] >= $maxrecent} break
@@ -5920,17 +6168,218 @@ proc recent_repo_paths {} {
 	return $out
 }
 
+# Index of $path in $paths, ignoring case on Windows; -1 when absent.
+proc repo_path_index {paths path} {
+	set path [file normalize $path]
+	set index 0
+	foreach p $paths {
+		set p [file normalize $p]
+		if {$p eq $path || ([is_Windows] && [string equal -nocase $p $path])} {
+			return $index
+		}
+		incr index
+	}
+	return -1
+}
+
+set pinned_repo_limit 100
+
+# Pinned repositories (global gui.pinnedrepo) in pin order, deduplicated.
+proc pinned_repo_paths {} {
+	set out {}
+	foreach p [get_global_config gui.pinnedrepo] {
+		if {$p eq {} || [repo_path_index $out $p] >= 0} continue
+		lappend out $p
+	}
+	return $out
+}
+
+proc save_pinned_repos {paths} {
+	global global_config pinned_repo_limit
+	set unique {}
+	foreach p $paths {
+		if {$p ne {} && [repo_path_index $unique $p] < 0} { lappend unique $p }
+	}
+	if {[llength $unique] > $pinned_repo_limit} {
+		error_popup [mc "At most %d repositories can be pinned." $pinned_repo_limit]
+		return 0
+	}
+	if {[catch {
+		catch {exec git config --global --unset-all gui.pinnedrepo}
+		foreach p $unique { exec git config --global --add gui.pinnedrepo $p }
+	} err]} {
+		error_popup [strcat [mc "Unable to save pinned repositories"] ":\n\n" $err]
+		return 0
+	}
+	set global_config(gui.pinnedrepo) $unique
+	return 1
+}
+
+proc current_repo_tab_path {} {
+	global tab_path
+	set tab [.repotabs select]
+	if {$tab ne {} && [info exists tab_path($tab)]} { return $tab_path($tab) }
+	return {}
+}
+
+proc toggle_pinned_repo {path} {
+	set pins [pinned_repo_paths]
+	set index [repo_path_index $pins $path]
+	if {$index >= 0} {
+		set pins [lreplace $pins $index $index]
+	} else {
+		lappend pins [file normalize $path]
+	}
+	save_pinned_repos $pins
+}
+
 proc populate_recent_tab_menu {} {
+	global recent_menu_pinned
 	set m .mbar.repository.recent
 	$m delete 0 end
-	set recent [recent_repo_paths]
-	if {[llength $recent] == 0} {
+	$m add command -label [mc "Pin / Unpin Repositories..."] -command pinned_repos_dialog
+	set current [current_repo_tab_path]
+	if {$current ne {}} {
+		if {[repo_path_index [pinned_repo_paths] $current] >= 0} {
+			set label [mc "Unpin Current Repository"]
+		} else {
+			set label [mc "Pin Current Repository"]
+		}
+		$m add command -label $label -command [list toggle_pinned_repo $current]
+	}
+	$m add separator
+	set pinned {}
+	foreach p [pinned_repo_paths] {
+		if {[file isdirectory $p]} { lappend pinned $p }
+	}
+	set recent [recent_repo_paths $pinned]
+	if {[llength $pinned] == 0 && [llength $recent] == 0} {
 		$m add command -label [mc "(no recent repositories)"] -state disabled
 		return
 	}
-	foreach p $recent {
-		$m add command -label $p -command [list open_repo_context $p]
+	# Pinned entries show a checkmark; choosing one opens it and keeps the pin.
+	array unset recent_menu_pinned
+	set index 0
+	foreach p $pinned {
+		set recent_menu_pinned($index) 1
+		$m add checkbutton -label $p -variable recent_menu_pinned($index) \
+			-command [list recent_menu_open_pinned $index $p]
+		incr index
 	}
+	if {[llength $pinned] > 0 && [llength $recent] > 0} { $m add separator }
+	foreach p $recent {
+		$m add command -label $p -command [list repo_open_or_select $p]
+	}
+}
+
+proc recent_menu_open_pinned {index path} {
+	set ::recent_menu_pinned($index) 1
+	repo_open_or_select $path
+}
+
+# Check repositories to pin and order them; pins are saved together.
+proc pinned_repos_dialog {} {
+	global tab_path pinned_repos_rows
+	set w .pinned_repos
+	if {[winfo exists $w]} { destroy $w }
+	toplevel $w
+	wm title $w [mc "Pin / Unpin Repositories"]
+	wm transient $w .
+	wm geometry $w 760x420
+	wm minsize $w 480 260
+
+	ttk::label $w.help -justify left -text [mc "Check repositories to pin them at the top of Open Recent In New Tab. Select a row and use Move Up or Move Down to order the pinned entries."]
+	bind $w.help <Configure> {%W configure -wraplength [winfo width %W]}
+	pack $w.help -side top -fill x -padx 12 -pady {10 6}
+
+	ttk::frame $w.buttons
+	ttk::button $w.buttons.save -text [mc "Save"] -default active -command [list pinned_repos_save $w]
+	ttk::button $w.buttons.cancel -text [mc "Cancel"] -command [list destroy $w]
+	pack $w.buttons.cancel $w.buttons.save -side right -padx 6
+	pack $w.buttons -side bottom -fill x -padx 6 -pady 10
+
+	ttk::frame $w.body
+	ttk::frame $w.body.order
+	ttk::button $w.body.order.up -text [mc "Move Up"] -command [list pinned_repos_move $w -1]
+	ttk::button $w.body.order.down -text [mc "Move Down"] -command [list pinned_repos_move $w 1]
+	pack $w.body.order.up $w.body.order.down -side top -fill x -pady 2
+	pack $w.body.order -side right -fill y -padx {6 0}
+	set t $w.body.list
+	ttk::treeview $t -columns {pinned path} -show headings -selectmode browse \
+		-yscrollcommand [list $w.body.sby set]
+	$t heading pinned -text [mc "Pinned"] -anchor center
+	$t heading path -text [mc "Repository"] -anchor w
+	$t column pinned -width 70 -minwidth 60 -stretch 0 -anchor center
+	$t column path -width 600 -stretch 1
+	ttk::scrollbar $w.body.sby -orient vertical -command [list $t yview]
+	pack $w.body.sby -side right -fill y
+	pack $t -side left -fill both -expand 1
+	pack $w.body -side top -fill both -expand 1 -padx 12
+
+	set pins [pinned_repo_paths]
+	array unset pinned_repos_rows
+	set candidates $pins
+	set open {}
+	foreach tab [.repotabs tabs] {
+		if {[info exists tab_path($tab)]} { lappend open $tab_path($tab) }
+	}
+	foreach p [concat [recent_repo_paths $pins] $open] {
+		if {[repo_path_index $candidates $p] < 0} { lappend candidates $p }
+	}
+	set index 0
+	foreach p $candidates {
+		set label $p
+		if {![file isdirectory $p]} { append label "  (" [mc "missing"] ")" }
+		$t insert {} end -id row$index -values [list \
+			[expr {[repo_path_index $pins $p] >= 0 ? "\u2611" : "\u2610"}] $label]
+		set pinned_repos_rows(row$index) $p
+		incr index
+	}
+	if {$index > 0} {
+		$t selection set row0
+		$t focus row0
+	}
+	bind $t <Button-1> [list pinned_repos_click $t %x %y]
+	bind $t <Key-space> [list pinned_repos_toggle $t]\;break
+	bind $w <Escape> [list destroy $w]
+	bind $w <Return> [list pinned_repos_save $w]
+	focus $t
+}
+
+proc pinned_repos_click {t x y} {
+	if {[$t identify region $x $y] ne "cell" || [$t identify column $x $y] ne "#1"} return
+	set row [$t identify row $x $y]
+	if {$row eq {}} return
+	$t selection set $row
+	$t focus $row
+	pinned_repos_toggle $t
+}
+
+proc pinned_repos_toggle {t} {
+	set row [$t focus]
+	if {$row eq {}} return
+	set mark [expr {[$t set $row pinned] eq "\u2611" ? "\u2610" : "\u2611"}]
+	$t set $row pinned $mark
+}
+
+proc pinned_repos_move {w delta} {
+	set t $w.body.list
+	set row [$t focus]
+	if {$row eq {}} return
+	set index [expr {[$t index $row] + $delta}]
+	if {$index < 0 || $index >= [llength [$t children {}]]} return
+	$t move $row {} $index
+	$t see $row
+}
+
+proc pinned_repos_save {w} {
+	global pinned_repos_rows
+	set t $w.body.list
+	set pins {}
+	foreach row [$t children {}] {
+		if {[$t set $row pinned] eq "\u2611"} { lappend pins $pinned_repos_rows($row) }
+	}
+	if {[save_pinned_repos $pins]} { destroy $w }
 }
 
 # Close the active repository tab (quit if it is the last one).

@@ -10,14 +10,15 @@ proc fetch_from {remote} {
 	if {[is_config_true gui.pruneduringfetch]} {
 		lappend cmds [list exec git remote prune $remote]
 	}
-	console::chain $w $cmds
+	console_chain_finally $w $cmds [list upstream_status_refresh $::_gitdir]
 }
 
 proc prune_from {remote} {
 	set w [console::new \
 		[mc "remote prune %s" $remote] \
 		[mc "Pruning tracking branches deleted from %s" $remote]]
-	console::exec $w [list git remote prune $remote]
+	console_chain_finally $w [list [list exec git remote prune $remote]] \
+		[list upstream_status_refresh $::_gitdir]
 }
 
 proc fetch_from_all {} {
@@ -30,7 +31,8 @@ proc fetch_from_all {} {
 		lappend cmd --prune
 	}
 
-	console::exec $w $cmd
+	console_chain_finally $w [list [concat exec $cmd]] \
+		[list upstream_status_refresh $::_gitdir]
 }
 
 proc prune_from_all {} {
@@ -46,7 +48,74 @@ proc prune_from_all {} {
 		lappend cmd $r
 	}
 
-	console::exec $w $cmd
+	console_chain_finally $w [list [concat exec $cmd]] \
+		[list upstream_status_refresh $::_gitdir]
+}
+
+# Like console::chain for a list of {exec ...} commands, but $final runs once
+# the chain ends, whether it succeeded or stopped at a failing command, so
+# partially applied remote updates are still reflected.
+proc console_chain_finally {w cmds final {ok 1}} {
+	if {$ok && [llength $cmds] > 0} {
+		console::exec $w [lrange [lindex $cmds 0] 1 end] \
+			[list console_chain_finally $w [lrange $cmds 1 end] $final]
+		return
+	}
+	catch {uplevel #0 $final}
+	console::done $w $ok
+}
+
+# Remote-tracking refs may have changed: refresh the ahead/behind status if
+# the repository that ran the command is still active.
+proc upstream_status_refresh {gitdir} {
+	if {$::_gitdir eq $gitdir} { catch load_upstream_status }
+}
+
+# Fast-forward the current branch to its configured upstream. Merges and
+# rebases are never attempted; diverged branches are left unchanged.
+proc do_pull_ff {} {
+	global current_branch commit_type upstream_info
+
+	if {$current_branch eq {}} {
+		error_popup [mc "Pull requires a checked-out branch; HEAD is detached."]
+		return
+	}
+	if {$commit_type eq {merge}} {
+		error_popup [mc "Finish or abort the merge in progress before pulling."]
+		return
+	}
+	if {[string match amend* $commit_type]} {
+		error_popup [mc "Leave Amend mode before pulling."]
+		return
+	}
+	catch load_upstream_status
+	if {$upstream_info eq {}} {
+		error_popup [mc "Branch %s has no upstream branch to pull from." $current_branch]
+		return
+	}
+	if {[dict get $upstream_info gone]} {
+		error_popup [mc "The upstream branch %s no longer exists." [dict get $upstream_info upstream]]
+		return
+	}
+
+	set upstream [dict get $upstream_info upstream]
+	set w [console::new \
+		[mc "pull %s" $upstream] \
+		[mc "Fast-forwarding %s to %s" $current_branch $upstream]]
+	console_chain_finally $w [list [list exec git pull --ff-only]] \
+		[list pull_ff_finished $::_gitdir]
+}
+
+# Even a refused pull has fetched, so refresh the status and rescan.
+proc pull_ff_finished {gitdir} {
+	if {$::_gitdir ne $gitdir} return
+	catch load_upstream_status
+	set tab [.repotabs select]
+	if {$tab ne {}} {
+		repo_tab_request_scan $tab
+	} else {
+		do_rescan
+	}
 }
 
 proc push_to {remote} {
@@ -61,7 +130,7 @@ proc push_to {remote} {
 
 proc start_push_anywhere_action {w} {
 	global push_urltype push_remote push_url push_thin push_tags
-	global push_force
+	global push_force push_force_lease
 	global repo_config
 
 	set is_mirror 0
@@ -82,6 +151,8 @@ proc start_push_anywhere_action {w} {
 	}
 	if {$push_force} {
 		lappend cmd --force
+	} elseif {$push_force_lease} {
+		lappend cmd --force-with-lease
 	}
 	if {$push_tags} {
 		lappend cmd --tags
@@ -120,7 +191,7 @@ trace add variable push_remote write \
 proc do_push_anywhere {} {
 	global all_remotes current_branch
 	global push_urltype push_remote push_url push_thin push_tags
-	global push_force
+	global push_force push_force_lease
 
 	set w .push_setup
 	toplevel $w
@@ -201,8 +272,14 @@ proc do_push_anywhere {} {
 	ttk::labelframe $w.options -text [mc "Transfer Options"]
 	ttk::checkbutton $w.options.force \
 		-text [mc "Force overwrite existing branch (may discard changes)"] \
-		-variable push_force
+		-variable push_force \
+		-command {if {$push_force} {set push_force_lease 0}}
 	grid $w.options.force -columnspan 2 -sticky w
+	ttk::checkbutton $w.options.lease \
+		-text [mc "Force with lease (overwrite only if the remote branch has not moved since your last fetch)"] \
+		-variable push_force_lease \
+		-command {if {$push_force_lease} {set push_force 0}}
+	grid $w.options.lease -columnspan 2 -sticky w
 	ttk::checkbutton $w.options.thin \
 		-text [mc "Use thin pack (for slow network connections)"] \
 		-variable push_thin
@@ -216,6 +293,7 @@ proc do_push_anywhere {} {
 
 	set push_url {}
 	set push_force 0
+	set push_force_lease 0
 	set push_thin 0
 	set push_tags 0
 

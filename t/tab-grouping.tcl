@@ -13,7 +13,7 @@ proc check {condition message} {
 if {[lindex $argv 0] eq "--startup"} {
 	proc bgerror {message} { puts stderr $::errorInfo; exit 1 }
 	proc error_popup {message} { puts stderr $message; exit 1 }
-	after 30000 { puts stderr "Timed out waiting for full application startup"; exit 1 }
+	after 90000 { puts stderr "Timed out waiting for full application startup"; exit 1 }
 	set startup_path [lindex $argv 1]
 	set argv0 [file normalize [file join [file dirname [info script]] .. git-gui.sh]]
 	set argv {}
@@ -34,6 +34,7 @@ if {[lindex $argv 0] eq "--startup"} {
 		check {$::repo_tab_grouping eq "story"} {Startup restores story grouping}
 		check {[llength [.repotabs tabs]] == 4} {Startup restores all repository tabs}
 		set selected [.repotabs select]
+		set ::startup_tab $selected
 		check {$::tab_path($selected) eq $::startup_path} {Startup restores active tab}
 		check {[repo_tab_story $selected] eq "191750"} {Startup restores manual assignment}
 		check {[$selected.story.title cget -text] eq "Story: 191750 - Example story 191750"} {Full application shows fetched story title}
@@ -151,12 +152,287 @@ if {[lindex $argv 0] eq "--startup"} {
 		repo_tab_hide_tooltip
 		set clicked [lindex [.repotabs tabs] [.repotabs index @20,10]]
 		rename tk_popup real_tk_popup
-		proc tk_popup {args} {}
+		proc tk_popup {menu x y args} { set ::popup_at [list $menu $x $y] }
 		repo_tab_right_click 20 10
+		check {[.repo_tab_menu type 0] eq "cascade" &&
+			[.repo_tab_menu entrycget 0 -menu] eq ".repo_tab_menu.worktrees"} {Context menu has a Worktrees submenu}
+		check {[.repo_tab_menu entrycget 1 -command] eq [list repo_tab_assign_story $clicked]} {Context menu assigns story to clicked tab}
+		set wt_menu .repo_tab_menu.worktrees
+		set wt_rows [repo_tab_worktree_rows $::tab_path($clicked)]
+		check {[llength $wt_rows] >= 1 && [$wt_menu index end] == [llength $wt_rows] + 1} {Worktree submenu lists every worktree}
+		check {[$wt_menu type 0] eq "radiobutton" && [string match {*(main)*} [$wt_menu entrycget 0 -label]]} {Main repository is first in the submenu}
+		check {[$wt_menu entrycget end -command] eq [list repo_tab_list_worktrees $clicked]} {Submenu links to Manage Worktrees}
+		check {[$wt_menu type [expr {[$wt_menu index end] - 1}]] eq "separator"} {Manage Worktrees is separated from the list}
+		set checked {}
+		for {set i 0} {$i < [llength $wt_rows]} {incr i} {
+			if {[$wt_menu entrycget $i -value] eq $::repo_tab_menu_worktree} { lappend checked $i }
+		}
+		check {[llength $checked] == 1 &&
+			[string equal -nocase [$wt_menu entrycget [lindex $checked 0] -value] $::tab_path($clicked)]} {Clicked tab's worktree is checked}
+		check {[lindex [$wt_menu entrycget [lindex $checked 0] -command] 0] eq "repo_open_or_select"} {Choosing a worktree opens or switches to its tab}
+		set before_tabs [llength [.repotabs tabs]]
+		$wt_menu invoke [lindex $checked 0]
+		check {[llength [.repotabs tabs]] == $before_tabs && [.repotabs select] eq $clicked} {Choosing an open worktree switches tabs without duplicating it}
+		set missing_dir [file join [file dirname $::startup_path] removed-worktree]
+		set saved_git_env [list $::env(GIT_DIR) $::env(GIT_WORK_TREE)]
+		unset ::env(GIT_DIR) ::env(GIT_WORK_TREE)
+		exec git -C $::startup_path worktree add -q -b removed $missing_dir 2>@1
+		lassign $saved_git_env ::env(GIT_DIR) ::env(GIT_WORK_TREE)
+		file delete -force $missing_dir
+		repo_tab_popup_menu $::startup_tab 0 0
+		set wt_labels {}
+		for {set i 0} {$i <= [$wt_menu index end]} {incr i} {
+			if {[$wt_menu type $i] ne "separator"} { lappend wt_labels [$wt_menu entrycget $i -label] }
+		}
+		check {[$wt_menu index end] == 5} "Startup repository lists main, two worktrees and the removed one: $wt_labels"
+		set disabled 0
+		for {set i 0} {$i <= [$wt_menu index end]} {incr i} {
+			if {[$wt_menu type $i] eq "radiobutton" && [string match *removed-worktree* [$wt_menu entrycget $i -label]]} {
+				set disabled [expr {[$wt_menu entrycget $i -state] eq "disabled"}]
+			}
+		}
+		check {$disabled} {Missing or prunable worktrees are disabled}
+		exec git -C $::startup_path worktree prune
+		check {[bind .repotabs <Shift-F10>] ne {}} {Shift+F10 is bound on the tab strip}
+		set ::popup_at {}
+		set selected_now [.repotabs select]
+		repo_tab_menu_key
+		lassign $::popup_at popup_menu popup_x popup_y
+		check {$popup_menu eq ".repo_tab_menu" &&
+			[.repo_tab_menu entrycget 1 -command] eq [list repo_tab_assign_story $selected_now]} {Menu key opens the selected tab's menu}
+		set bounds [repo_tab_bounds $selected_now]
+		check {$bounds ne {} && $popup_y == [winfo rooty .repotabs] + [lindex $bounds 1] &&
+			$popup_x == [winfo rootx .repotabs] + [lindex $bounds 0]} {Menu key anchors the menu under the selected tab}
+		check {[.repotabs index @[lindex $bounds 0],[expr {[lindex $bounds 1] - 2}]] == [.repotabs index $selected_now]} {Anchor lies on the selected tab}
 		rename tk_popup {}
 		rename real_tk_popup tk_popup
-		check {[.repo_tab_menu entrycget 0 -command] eq [list repo_tab_list_worktrees $clicked]} {Context menu preserves worktree picker for clicked tab}
-		check {[.repo_tab_menu entrycget 1 -command] eq [list repo_tab_assign_story $clicked]} {Context menu assigns story to clicked tab}
+
+		# Pinned recent repositories.
+		set pin_other {}
+		foreach tab [.repotabs tabs] {
+			if {$tab ne [.repotabs select]} { set pin_other $::tab_path($tab); break }
+		}
+		check {[toggle_pinned_repo $pin_other]} {Pin a repository}
+		check {[exec git config --global --get-all gui.pinnedrepo] eq [file normalize $pin_other]} {Pin persists in gui.pinnedrepo}
+		populate_recent_tab_menu
+		set rm .mbar.repository.recent
+		check {[$rm entrycget 0 -command] eq "pinned_repos_dialog"} {Recent menu offers the pin dialog}
+		set pinned_rows {}
+		set recent_rows {}
+		for {set i 0} {$i <= [$rm index end]} {incr i} {
+			switch -- [$rm type $i] {
+				checkbutton { lappend pinned_rows [$rm entrycget $i -label] }
+				command { lappend recent_rows [$rm entrycget $i -label] }
+			}
+		}
+		check {[llength $pinned_rows] == 1 && [repo_path_index $pinned_rows $pin_other] == 0} {Pinned repository shows a checkmark entry}
+		check {[repo_path_index $recent_rows $pin_other] < 0} {Pinned repository is not repeated among recents}
+		set pinned_entry {}
+		for {set i 0} {$i <= [$rm index end]} {incr i} {
+			if {[$rm type $i] eq "checkbutton"} { set pinned_entry $i; break }
+		}
+		set var [$rm entrycget $pinned_entry -variable]
+		check {[set ::$var] == 1} {Pinned entry is checked}
+		rename repo_open_or_select real_repo_open_or_select
+		proc repo_open_or_select {path} { set ::opened_pin $path }
+		$rm invoke $pinned_entry
+		rename repo_open_or_select {}
+		rename real_repo_open_or_select repo_open_or_select
+		check {$::opened_pin eq $pin_other && [set ::$var] == 1} {Choosing a pinned entry opens it and keeps the pin}
+		for {set i 0} {$i <= [$rm index end]} {incr i} {
+			if {[$rm type $i] eq "command" && [string match {*Current Repository} [$rm entrycget $i -label]]} {
+				check {[$rm entrycget $i -label] eq "Pin Current Repository"} {Current repository can be pinned from the menu}
+				$rm invoke $i
+			}
+		}
+		check {[llength [pinned_repo_paths]] == 2} {Pin Current Repository adds a pin}
+		pinned_repos_dialog
+		set t .pinned_repos.body.list
+		set rows [$t children {}]
+		check {[$t set [lindex $rows 0] pinned] eq "\u2611" && [$t set [lindex $rows 1] pinned] eq "\u2611"} {Dialog lists pins first and checked}
+		$t focus [lindex $rows 1]
+		pinned_repos_move .pinned_repos -1
+		$t focus [lindex $rows 0]
+		pinned_repos_toggle $t
+		pinned_repos_save .pinned_repos
+		check {![winfo exists .pinned_repos]} {Saving closes the pin dialog}
+		check {[llength [pinned_repo_paths]] == 1 &&
+			[repo_path_index [pinned_repo_paths] $pin_other] < 0} {Unchecked repository is unpinned}
+		toggle_pinned_repo $pin_other
+		pinned_repos_dialog
+		set rows [$t children {}]
+		$t focus [lindex $rows 1]
+		pinned_repos_move .pinned_repos -1
+		pinned_repos_save .pinned_repos
+		check {[repo_path_index [pinned_repo_paths] $pin_other] == 0} {Move Up reorders pins}
+		save_pinned_repos {}
+		check {[catch {exec git config --global --get-all gui.pinnedrepo}]} {Clearing pins removes gui.pinnedrepo}
+
+		# Hunk header explanations.
+		check {[diff_hunk_explain "@@ -10,4 +10,5 @@ proc demo {}"] eq
+			"Original file: lines 10-13 (4 lines)\nUpdated file: lines 10-14 (5 lines)\nContext: proc demo {}"} {Unified hunk header explained}
+		check {[diff_hunk_explain "@@ -0,0 +1 @@"] eq
+			"Original file: no lines; the added lines go at the start\nUpdated file: line 1"} {New-file hunk explained}
+		check {[diff_hunk_explain "@@ -7,2 +6,0 @@"] eq
+			"Original file: lines 7-8 (2 lines)\nUpdated file: no lines; the removed lines followed line 6"} {Deletion hunk explained}
+		check {[string match "Combined diff of 2 parents*Parent 1: lines 1-3*Parent 2: line 4*Merge result: lines 1-5*" \
+			[diff_hunk_explain "@@@ -1,3 -4 +1,5 @@@"]]} {Combined hunk header explained}
+		check {[diff_hunk_explain "@@ not a header"] eq {} && [diff_hunk_explain "+@@ -1 +1 @@"] eq {}} {Other lines are not explained}
+		set d $::ui_diff
+		$d configure -state normal
+		$d delete 1.0 end
+		$d insert end "@@ -1,2 +1,3 @@ context\n" d_@ " line\n" {}
+		$d configure -state disabled
+		update
+		set bbox [$d bbox 1.2]
+		diff_hunk_tooltip $d [lindex $bbox 0] [lindex $bbox 1]
+		set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+		check {[string match {*Original file: lines 1-2*Context: context} [lindex $tooltip_command 1]]} {Hovering a hunk header schedules its explanation}
+		check {[$d tag bind d_@ <Enter>] ne {} && [$d tag bind d_@ <Leave>] eq "diff_hunk_tooltip_hide"} {Hunk header tag has hover bindings}
+		clear_diff
+		check {$::repo_tab_hover_timer eq {} && !$::diff_hunk_tooltip} {Changing the diff hides the hunk tooltip}
+
+		# Ahead/behind status, fast-forward pull, force-with-lease and remote tags.
+		.repotabs select $::startup_tab
+		update
+		check {[dict get $::upstream_info upstream] eq "main" && [dict get $::upstream_info behind] == 1 &&
+			[dict get $::upstream_info ahead] == 0} {Startup computes upstream tracking counts}
+		check {$::upstream_status eq "\u21931"} {Branch header shows behind count}
+		check {[$::startup_tab.branch.track cget -textvariable] eq "upstream_status"} {Branch control displays upstream status}
+		repo_header_branch_tooltip
+		set tooltip_command [lindex [after info $::repo_tab_hover_timer] 0]
+		check {[string match {*Upstream main: 0 commit(s) ahead, 1 behind.*last fetch*} [lindex $tooltip_command 1]]} {Branch tooltip explains upstream counts}
+		repo_tab_hide_tooltip
+		check {[upstream_status_label [upstream_parse_track origin/x {[ahead 2, behind 3]}]] eq "\u21912 \u21933"} {Ahead and behind label}
+		check {[upstream_status_label [upstream_parse_track origin/x {[gone]}]] eq "(upstream gone)"} {Gone upstream label}
+		check {[upstream_status_label [upstream_parse_track origin/x {}]] eq {}} {In-sync upstream has no label}
+		set ::commit_type amend
+		rename error_popup real_error_popup
+		proc error_popup {message} { set ::pull_error $message }
+		set ::pull_error {}
+		do_pull_ff
+		check {[string match {*Amend*} $::pull_error]} {Pull is blocked in Amend mode}
+		set ::commit_type normal
+		rename error_popup {}
+		rename real_error_popup error_popup
+		set main_head [exec git -C $::startup_path rev-parse main]
+		do_pull_ff
+		set waited 0
+		while {[exec git -C $::startup_path rev-parse HEAD] ne $main_head && $waited < 200} {
+			after 50 {set ::pull_tick 1}
+			vwait ::pull_tick
+			incr waited
+		}
+		check {[exec git -C $::startup_path rev-parse HEAD] eq $main_head} {Fast-forward pull updates the branch}
+		set waited 0
+		while {$::upstream_status ne {} && $waited < 200} {
+			after 50 {set ::pull_tick 1}
+			vwait ::pull_tick
+			incr waited
+		}
+		check {[dict get $::upstream_info behind] == 0 && $::upstream_status eq {}} {Pull refreshes the upstream status}
+		set ::chain_final {}
+		set chain_console [console::new "chain test" "chain test"]
+		console_chain_finally $chain_console [list [list exec git rev-parse --verify refs/heads/no-such-branch]] \
+			[list set ::chain_final ran]
+		set waited 0
+		while {$::chain_final eq {} && $waited < 200} {
+			after 50 {set ::pull_tick 1}
+			vwait ::pull_tick
+			incr waited
+		}
+		check {$::chain_final eq "ran"} {Status refresh runs even when a remote command fails}
+		set waited 0
+		while {$::rescan_active > 0 && $waited < 200} {
+			after 50 {set ::pull_tick 1}
+			vwait ::pull_tick
+			incr waited
+		}
+
+		rename console::new real_console_new
+		rename console::exec real_console_exec
+		proc console::new {args} { return fake_console }
+		proc console::exec {console command args} {
+			lappend ::console_commands $command
+			if {$::console_run} { ::exec {*}$command 2>@1 }
+		}
+		set ::console_commands {}
+		set ::console_run 0
+		toplevel .fakepush
+		ttk::frame .fakepush.source
+		listbox .fakepush.source.l
+		.fakepush.source.l insert end main
+		.fakepush.source.l selection set 0
+		set ::push_urltype remote
+		set ::push_remote origin
+		set ::push_force 0
+		set ::push_force_lease 1
+		set ::push_thin 0
+		set ::push_tags 0
+		start_push_anywhere_action .fakepush
+		set push_command [lindex $::console_commands end]
+		check {"--force-with-lease" in $push_command && "--force" ni $push_command} {Push can force with lease}
+		set ::console_run 1
+
+		remote_tags::dialog
+		set rt .remote_tags
+		check {[winfo exists $rt] && $remote_tags::remote eq "origin"} {Tags dialog defaults to origin}
+		check {[lsort [$rt.lists.local.l get 0 end]] eq {v1 v2}} {Tags dialog lists local tags}
+		proc wait_remote_tags {} {
+			remote_tags::load_remote
+			set waited 0
+			while {$remote_tags::fd ne {} && $waited < 200} {
+				after 50 {set ::tag_tick 1}
+				vwait ::tag_tick
+				incr waited
+			}
+			return [.remote_tags.lists.remote.l get 0 end]
+		}
+		check {[wait_remote_tags] eq {v1}} {Remote tags load from the remote}
+		auto_load ask_popup
+		rename ask_popup real_ask_popup
+		proc ask_popup {message} { set ::tag_question $message; return yes }
+		$rt.lists.local.l selection clear 0 end
+		$rt.lists.local.l selection set [lsearch -exact [$rt.lists.local.l get 0 end] v2]
+		remote_tags::push_selected
+		check {[string match {*v2*origin*not replaced*} $::tag_question]} {Tag push asks for confirmation}
+		check {[$rt.lists.remote.l size] == 0 && [string match {*changed*refresh*} [$rt.lists.remote.status cget -text]]} {Changing remote tags invalidates the list}
+		check {[wait_remote_tags] eq {v1 v2}} {Selected local tag is pushed}
+		$rt.lists.remote.l selection set 0
+		remote_tags::delete_selected
+		check {[string match {*Delete tag v1 from remote origin*} $::tag_question]} {Remote tag deletion asks for confirmation}
+		check {[wait_remote_tags] eq {v2}} {Selected remote tag is deleted}
+		check {[exec git -C $::startup_path tag --list v1] eq "v1"} {Deleting a remote tag keeps the local tag}
+		remote_tags::load_remote
+		check {[$rt.top.load cget -state] eq "disabled"} {Load is disabled while loading}
+		remote_tags::invalidate
+		check {[$rt.top.load cget -state] eq "normal" && $remote_tags::fd eq {}} {Cancelling a load re-enables Load}
+		set no_remote_tab {}
+		set saved_git_env [list $::env(GIT_DIR) $::env(GIT_WORK_TREE)]
+		unset ::env(GIT_DIR) ::env(GIT_WORK_TREE)
+		foreach tab [.repotabs tabs] {
+			if {[catch {exec git -C $::tab_path($tab) remote} r] == 0 && $r eq {}} { set no_remote_tab $tab; break }
+		}
+		lassign $saved_git_env ::env(GIT_DIR) ::env(GIT_WORK_TREE)
+		check {$no_remote_tab ne {}} {A repository without remotes is open}
+		.repotabs select $no_remote_tab
+		update
+		rename error_popup real_error_popup
+		proc error_popup {message} { set ::tags_error $message }
+		set ::tags_error {}
+		remote_tags::dialog
+		check {$::tags_error eq "This repository has no remotes." && ![winfo exists $rt]} {Tags dialog uses the active repository's remotes}
+		rename error_popup {}
+		rename real_error_popup error_popup
+		.repotabs select $::startup_tab
+		update
+		rename ask_popup {}
+		rename real_ask_popup ask_popup
+		destroy $rt .fakepush
+		rename console::new {}
+		rename console::exec {}
+		rename real_console_new console::new
+		rename real_console_exec console::exec
 		after 50 {
 			check {![winfo exists .options_editor.global.storypath]} {Story path setting removed}
 			do_save_config .options_editor
@@ -211,7 +487,8 @@ proc load_procedure {name} {
 	error "Incomplete procedure: $name"
 }
 foreach name {
-	is_many_config load_current_branch repo_tab_save_story repo_tab_accept_story
+	is_many_config load_current_branch load_upstream_status upstream_parse_track
+	upstream_status_label repo_tab_save_story repo_tab_accept_story
 	repo_tab_assign_story repo_tab_right_click repo_tab_drag_press
 	repo_tab_drag_motion repo_tab_drag_release close_repo_tab_widget
 } { load_procedure $name }
@@ -461,6 +738,19 @@ try {
 		exec git config --global --add gui.sessionrepo $path
 	}
 	exec git config --global gui.sessionactive $wt1
+	# The startup worktree tracks local main, which gains one commit, and the
+	# repository gets a bare origin holding tag v1 (local v2 is unpushed).
+	unset -nocomplain env(GIT_DIR) env(GIT_WORK_TREE)
+	exec git -C $reports -c user.name=TabTest -c user.email=tab@example.invalid \
+		commit -q --allow-empty -m ahead
+	exec git -C $wt1 checkout -q t/191750-first
+	exec git -C $wt1 branch -q --set-upstream-to=main
+	set origin [file join $root origin.git]
+	exec git clone -q --bare $reports $origin
+	exec git -C $reports remote add origin $origin
+	exec git -C $reports tag v1
+	exec git -C $reports tag v2
+	exec git -C $reports push -q origin refs/tags/v1 2>@1
 	puts [exec [info nameofexecutable] [info script] --startup $wt1 2>@1]
 } on error {message options} {
 	puts stderr [dict get $options -errorinfo]
