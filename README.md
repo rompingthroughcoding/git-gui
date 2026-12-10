@@ -90,7 +90,8 @@ description preview. The header shows the title inside the tab in every
 grouping mode. Click the title to open its ADO card,
 **Details** to expand the description and acceptance criteria, or **Refresh**
 to fetch updated information. Hover over the title to see its full text and
-what clicking it does. Tab labels remain short.
+what clicking it does. Details omit blank lines to use less space; the cached
+story text is unchanged. Tab labels remain short.
 
 Hover over the tab controls, story buttons, diff path or change map, and
 **Stage Changed** for a short explanation of their actions. Hover over a

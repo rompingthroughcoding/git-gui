@@ -212,6 +212,7 @@ proc ado_story_render {tab} {
 			set loading 0
 			set details [dict get $result description]
 			if {$details eq {}} { set details [mc "No description or acceptance criteria."] }
+			regsub -all {\n[ \t\r]*\n([ \t\r]*\n)*} $details "\n" details
 			$tab.story.title configure -cursor hand2
 		}
 		error {

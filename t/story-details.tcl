@@ -88,7 +88,8 @@ if {[lindex $argv 0] eq "--live"} {
 		check {[dict get $result description] ne {}} {Live story has description}
 		check {[string first [dict get $result title] [.repotabs.one.story.title cget -text]] >= 0} {Live title appears inside tab}
 		check {[string first [dict get $result title] [ado_story_tooltip .repotabs.one]] >= 0} {Live title appears in tooltip}
-		check {[.repotabs.one.story_details.text get 1.0 end-1c] eq [dict get $result description]} {Full live description is available in Details}
+		set compact [regsub -all {\n[ \t\r]*\n([ \t\r]*\n)*} [dict get $result description] "\n"]
+		check {[.repotabs.one.story_details.text get 1.0 end-1c] eq $compact} {Full live description is displayed without blank lines}
 		ado_story_open .repotabs.one
 		check {$opened_url eq [dict get $result url]} {Live story link opens its ADO card}
 		puts "PASS: $checks live ADO story checks"
@@ -123,6 +124,8 @@ try {
 	check {[string match {*Description with*} [ado_story_tooltip $one]]} {Tooltip includes description}
 	check {[string first "\u00e9" [ado_story_tooltip $one]] >= 0} {UTF-8 description survives subprocess}
 	check {[string match {*Do not evaluate*} [$one.story_details.text get 1.0 end]]} {Description rendered as text, not Tcl code}
+	check {[$one.story_details.text get 1.0 end-1c] eq "Description with \u00e9 and <literal> text.\nAcceptance criteria\nDo not evaluate \[exit\]."} {Blank lines removed from story details without joining content}
+	check {[string match "*\n\nAcceptance criteria*" [dict get $ado_story_cache([ado_story_key $one]) description]]} {Original story content remains cached}
 	check {[$one.story_details.text cget -state] eq "disabled"} {Details are read-only}
 	check {[winfo manager $one.story_details] eq {}} {Long description collapsed by default}
 	$one.story.details invoke
@@ -140,6 +143,9 @@ try {
 	await_lookup $one
 	check {$launches == 2} {Refresh performs a new lookup}
 	set key [ado_story_key $one]
+	dict set ado_story_cache($key) description "First\n \t\n\nSecond\nThird"
+	ado_story_render $one
+	check {[$one.story_details.text get 1.0 end-1c] eq "First\nSecond\nThird"} {Multiple whitespace-only lines compact without changing single line breaks}
 	dict set ado_story_cache($key) description [string repeat x 1000]
 	check {[string length [lindex [split [ado_story_tooltip $one] "\n"] end]] == 600} {Tooltip preview capped at 600 characters}
 	check {[dict get $ado_story_cache($key) description] eq [string repeat x 1000]} {Preview does not truncate stored details}
