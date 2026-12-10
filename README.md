@@ -16,7 +16,9 @@ standard Git installation.
 Run `build.bat` from the repository root to build the default Win32 debug
 binary. Extra arguments are forwarded to Cargo, for example
 `build.bat --locked`. Run `run.bat` with no arguments to open this repository,
-or pass one or more repository paths to open them as tabs.
+or pass one or more repository paths to open them as tabs. If Cargo is missing,
+`build.bat` asks before downloading and running the official rustup installer
+with the stable minimal Rust toolchain.
 
 ## File-list autosizing
 
