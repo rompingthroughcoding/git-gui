@@ -18,7 +18,10 @@ binary. Extra arguments are forwarded to Cargo, for example
 `build.bat --locked`. Run `run.bat` with no arguments to open this repository,
 or pass one or more repository paths to open them as tabs. If Cargo is missing,
 `build.bat` asks before downloading and running the official rustup installer
-with the stable minimal Rust toolchain.
+with the stable minimal Rust toolchain. For an MSVC Rust toolchain, it also
+configures installed Visual Studio C++ build tools and a Windows SDK, or asks
+before installing Visual Studio 2022 Build Tools using `winget`. Installation
+may require administrator approval and a restart.
 
 ## File-list autosizing
 
